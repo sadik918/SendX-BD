@@ -1,0 +1,1093 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default deny all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Helpers
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isConfiguredOwnerEmail() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'admin@sendxbd.com';
+    }
+
+    function isVerifiedProjectOwner() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'sadikulislam45974@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isOwnerEmail() {
+      return isConfiguredOwnerEmail() || isVerifiedProjectOwner();
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'super_admin') ||
+        isVerifiedProjectOwner()
+      );
+    }
+
+    function isBackendService() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'backend@service.sendxbd.internal' &&
+        exists(/databases/$(database)/documents/serverMeta/serviceIdentity) &&
+        get(/databases/$(database)/documents/serverMeta/serviceIdentity).data.serviceUid == request.auth.uid;
+    }
+
+    function isActiveUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.isActive == true;
+    }
+
+    function isActiveGatewayDevice() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/gatewayDevices/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/gatewayDevices/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isUnpausedGatewayDevice() {
+      return isActiveGatewayDevice() &&
+        get(/databases/$(database)/documents/gatewayDevices/$(request.auth.uid)).data.paused == false;
+    }
+
+    // =========================================================================
+    // Validation Blueprints
+    // =========================================================================
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'name', 'email', 'role', 'isActive',
+          'smsBalance', 'totalCreditsGiven', 'totalSent', 'totalPending',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'name', 'email', 'role', 'isActive',
+          'planId', 'planName', 'smsBalance', 'totalCreditsGiven',
+          'totalSent', 'totalPending', 'sessionInvalidBeforeMs', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        (data.role == 'customer' || data.role == 'super_admin') &&
+        data.isActive is bool &&
+        (!('planId' in data) || data.planId == null || (data.planId is string && data.planId.size() <= 64)) &&
+        (!('planName' in data) || data.planName == null || (data.planName is string && data.planName.size() <= 80)) &&
+        data.smsBalance is int && data.smsBalance >= 0 &&
+        data.totalCreditsGiven is int && data.totalCreditsGiven >= 0 &&
+        data.totalSent is int && data.totalSent >= 0 &&
+        data.totalPending is int && data.totalPending >= 0 &&
+        (!('sessionInvalidBeforeMs' in data) || data.sessionInvalidBeforeMs == null || (data.sessionInvalidBeforeMs is int && data.sessionInvalidBeforeMs >= 0)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlan(data, planId) {
+      return data.keys().hasAll(['id', 'name', 'smsCount', 'priceBdt', 'isPopular', 'sortOrder', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'smsCount', 'priceBdt', 'isPopular', 'sortOrder', 'updatedAt']) &&
+        data.id is string && data.id == planId && isValidId(data.id) && data.id.size() <= 64 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.smsCount is int && data.smsCount > 0 && data.smsCount <= 10000000 &&
+        data.priceBdt is int && data.priceBdt > 0 && data.priceBdt <= 10000000 &&
+        data.isPopular is bool &&
+        data.sortOrder is int && data.sortOrder >= 1 && data.sortOrder <= 100 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLedgerEntry(data, userId) {
+      return data.keys().hasAll(['userId', 'type', 'amount', 'balanceAfter', 'reason', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'type', 'amount', 'balanceAfter', 'reason', 'createdBy', 'createdAt']) &&
+        data.userId is string && data.userId == userId && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        (data.type == 'credit' || data.type == 'debit') &&
+        data.amount is int && data.amount > 0 && data.amount <= 10000000 &&
+        data.balanceAfter is int && data.balanceAfter >= 0 &&
+        data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 200 &&
+        data.createdBy is string && data.createdBy == request.auth.uid && data.createdBy.size() <= 128 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPurchaseRequest(data) {
+      return data.keys().hasAll([
+          'userId', 'userName', 'userEmail', 'planId', 'planName',
+          'smsCount', 'priceBdt', 'status', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'userName', 'userEmail', 'planId', 'planName',
+          'smsCount', 'priceBdt', 'status', 'createdAt'
+        ]) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100 &&
+        data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 160 &&
+        data.planId is string && data.planId.size() >= 1 && data.planId.size() <= 64 &&
+        data.planName is string && data.planName.size() >= 1 && data.planName.size() <= 60 &&
+        data.smsCount is int && data.smsCount > 0 &&
+        data.priceBdt is int && data.priceBdt > 0 &&
+        (data.status == 'payment_pending' || data.status == 'approved' || data.status == 'cancelled') &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidApiKeyRecord(data, userId) {
+      return data.keys().hasAll(['userId', 'maskedKey', 'keyHash', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'maskedKey', 'keyHash', 'status', 'createdAt', 'updatedAt']) &&
+        data.userId is string && data.userId == userId && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.maskedKey is string && data.maskedKey.size() >= 10 && data.maskedKey.size() <= 32 &&
+        data.keyHash is string && data.keyHash.size() == 64 && data.keyHash.matches('^[a-f0-9]{64}$') &&
+        data.status == 'active' &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWebsite(data) {
+      return data.keys().hasAll(['userId', 'name', 'domain', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'name', 'domain', 'rechargeToken', 'createdAt', 'updatedAt']) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.domain is string && data.domain.size() >= 3 && data.domain.size() <= 120 &&
+        (!('rechargeToken' in data) || data.rechargeToken == null || (data.rechargeToken is string && data.rechargeToken.size() >= 16 && data.rechargeToken.size() <= 128)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp);
+    }
+
+    function isValidSmsMessage(data) {
+      return data.keys().hasAll([
+          'userId', 'userName', 'recipient', 'text',
+          'encoding', 'charCount', 'parts', 'status', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'userName', 'websiteId', 'websiteName', 'campaignId', 'campaignName', 'smsType', 'source', 'priority',
+          'recipient', 'text', 'encoding', 'charCount', 'parts', 'status',
+          'claimedByDeviceId', 'claimedByDeviceName', 'claimedAt',
+          'sentAt', 'deliveredAt', 'failedAt',
+          'simSlot', 'simNumber', 'failureReason',
+          'refunded', 'stuckReturnCount', 'lastStuckNote',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100 &&
+        (!('websiteId' in data) || data.websiteId == null || (data.websiteId is string && data.websiteId.size() <= 128)) &&
+        (!('websiteName' in data) || data.websiteName == null || (data.websiteName is string && data.websiteName.size() <= 80)) &&
+        (!('campaignId' in data) || data.campaignId == null || (data.campaignId is string && data.campaignId.size() <= 128)) &&
+        (!('campaignName' in data) || data.campaignName == null || (data.campaignName is string && data.campaignName.size() <= 100)) &&
+        (!('smsType' in data) || data.smsType == 'otp' || data.smsType == 'alert' || data.smsType == 'campaign') &&
+        (!('source' in data) || data.source == 'panel' || data.source == 'api') &&
+        (!('priority' in data) || data.priority == 'high' || data.priority == 'normal') &&
+        data.recipient is string && data.recipient.size() >= 11 && data.recipient.size() <= 15 &&
+        data.recipient.matches('^(\\+?88)?01[3-9][0-9]{8}$') &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
+        (data.encoding == 'gsm' || data.encoding == 'unicode') &&
+        data.charCount is int && data.charCount >= 1 && data.charCount <= 1000 &&
+        data.parts is int && data.parts >= 1 && data.parts <= 20 &&
+        (data.status == 'pending' || data.status == 'claimed' || data.status == 'sent' || data.status == 'delivered' || data.status == 'failed') &&
+        (!('claimedByDeviceId' in data) || data.claimedByDeviceId == null || (data.claimedByDeviceId is string && data.claimedByDeviceId.size() <= 128)) &&
+        (!('claimedByDeviceName' in data) || data.claimedByDeviceName == null || (data.claimedByDeviceName is string && data.claimedByDeviceName.size() <= 100)) &&
+        (!('claimedAt' in data) || data.claimedAt == null || data.claimedAt is timestamp) &&
+        (!('sentAt' in data) || data.sentAt == null || data.sentAt is timestamp) &&
+        (!('deliveredAt' in data) || data.deliveredAt == null || data.deliveredAt is timestamp) &&
+        (!('failedAt' in data) || data.failedAt == null || data.failedAt is timestamp) &&
+        (!('simSlot' in data) || data.simSlot == null || (data.simSlot is int && data.simSlot >= 1 && data.simSlot <= 4)) &&
+        (!('simNumber' in data) || data.simNumber == null || (data.simNumber is string && data.simNumber.size() <= 20)) &&
+        (!('failureReason' in data) || data.failureReason == null || (data.failureReason is string && data.failureReason.size() <= 240)) &&
+        (!('refunded' in data) || data.refunded is bool) &&
+        (!('stuckReturnCount' in data) || (data.stuckReturnCount is int && data.stuckReturnCount >= 0 && data.stuckReturnCount <= 5)) &&
+        (!('lastStuckNote' in data) || data.lastStuckNote == null || (data.lastStuckNote is string && data.lastStuckNote.size() <= 240)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp);
+    }
+
+    function isValidSimStockEntry(data) {
+      return data.keys().hasAll([
+          'simNumber', 'operator', 'totalSmsBought',
+          'sentSmsCount', 'expiryDate', 'createdBy', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'simNumber', 'operator', 'totalSmsBought',
+          'sentSmsCount', 'expiryDate', 'createdBy', 'createdAt'
+        ]) &&
+        data.simNumber is string && data.simNumber.size() >= 11 && data.simNumber.size() <= 15 &&
+        data.simNumber.matches('^(\\+?88)?01[3-9][0-9]{8}$') &&
+        (data.operator == 'Robi' || data.operator == 'Grameenphone' || data.operator == 'Banglalink' || data.operator == 'Teletalk') &&
+        data.totalSmsBought is int && data.totalSmsBought > 0 && data.totalSmsBought <= 10000000 &&
+        data.sentSmsCount is int && data.sentSmsCount >= 0 && data.sentSmsCount <= data.totalSmsBought &&
+        data.expiryDate is string && data.expiryDate.size() == 10 && data.expiryDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPairingCode(data) {
+      return data.keys().hasAll(['codeHint', 'status', 'expiresAt', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['codeHint', 'status', 'expiresAt', 'createdBy', 'usedByDeviceUid', 'createdAt', 'updatedAt']) &&
+        data.codeHint is string && data.codeHint.size() >= 2 && data.codeHint.size() <= 16 &&
+        (data.status == 'active' || data.status == 'used' || data.status == 'revoked') &&
+        data.expiresAt is timestamp &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+        (!('usedByDeviceUid' in data) || data.usedByDeviceUid == null || (data.usedByDeviceUid is string && data.usedByDeviceUid.size() <= 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidGatewayDevice(data, deviceUid) {
+      return data.keys().hasAll([
+          'uid', 'deviceId', 'deviceName', 'maskedKey', 'keyHash', 'pairingToken',
+          'status', 'paused', 'queuePaused', 'sims', 'todaySentCount', 'todayDate',
+          'lastAlertLevel', 'pairedAt', 'lastSeenAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'deviceId', 'deviceName', 'maskedKey', 'keyHash', 'pairingToken',
+          'status', 'paused', 'queuePaused', 'pauseReason',
+          'remotePaused', 'remotePauseUpdatedAt',
+          'licenceId', 'licenceEdition', 'licenceStatus', 'licenceExpiryIso', 'deviceFingerprint',
+          'sims', 'todaySentCount', 'todayDate',
+          'lastAlertLevel', 'pairedAt', 'lastSeenAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == deviceUid && data.uid.size() <= 128 &&
+        data.deviceId is string && data.deviceId.size() >= 4 && data.deviceId.size() <= 64 &&
+        data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 100 &&
+        data.maskedKey is string && data.maskedKey.size() >= 10 && data.maskedKey.size() <= 32 &&
+        data.keyHash is string && data.keyHash.size() == 64 && data.keyHash.matches('^[a-f0-9]{64}$') &&
+        data.pairingToken is string && data.pairingToken.size() >= 16 && data.pairingToken.size() <= 128 &&
+        (data.status == 'active' || data.status == 'disconnected') &&
+        data.paused is bool &&
+        data.queuePaused is bool &&
+        (!('pauseReason' in data) || data.pauseReason == null || (data.pauseReason is string && data.pauseReason.size() <= 200)) &&
+        (!('remotePaused' in data) || data.remotePaused is bool) &&
+        (!('remotePauseUpdatedAt' in data) || data.remotePauseUpdatedAt == null || data.remotePauseUpdatedAt is timestamp) &&
+        (!('licenceId' in data) || data.licenceId == null || (data.licenceId is string && data.licenceId.size() <= 128)) &&
+        (!('licenceEdition' in data) || data.licenceEdition == null || data.licenceEdition == 'single_user' || data.licenceEdition == 'provider') &&
+        (!('licenceStatus' in data) || data.licenceStatus == null || data.licenceStatus == 'active' || data.licenceStatus == 'expired' || data.licenceStatus == 'revoked') &&
+        (!('licenceExpiryIso' in data) || data.licenceExpiryIso == null || (data.licenceExpiryIso is string && data.licenceExpiryIso.size() <= 40)) &&
+        (!('deviceFingerprint' in data) || data.deviceFingerprint == null || (data.deviceFingerprint is string && data.deviceFingerprint.size() <= 160)) &&
+        data.sims is list && data.sims.size() <= 4 &&
+        (data.sims.size() == 0 || data.sims[0] is map) &&
+        data.todaySentCount is int && data.todaySentCount >= 0 && data.todaySentCount <= 1000000 &&
+        data.todayDate is string && data.todayDate.size() == 10 &&
+        (data.lastAlertLevel == 'ok' || data.lastAlertLevel == 'high' || data.lastAlertLevel == 'medium' || data.lastAlertLevel == 'low' || data.lastAlertLevel == 'empty') &&
+        data.pairedAt is timestamp &&
+        data.lastSeenAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidGatewayAlert(data) {
+      return data.keys().hasAll(['deviceId', 'deviceName', 'level', 'bundleRemaining', 'threshold', 'messageBn', 'createdAt']) &&
+        data.keys().hasOnly(['deviceId', 'deviceName', 'level', 'bundleRemaining', 'threshold', 'messageBn', 'createdAt']) &&
+        data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 128 &&
+        data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 100 &&
+        (data.level == 'high' || data.level == 'medium' || data.level == 'low' || data.level == 'empty') &&
+        data.bundleRemaining is int && data.bundleRemaining >= 0 &&
+        data.threshold is int && data.threshold >= 0 &&
+        data.messageBn is string && data.messageBn.size() >= 1 && data.messageBn.size() <= 240 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPublicSettings(data) {
+      return data.keys().hasAll(['contactPhone', 'contactEmail', 'contactAddress', 'updatedAt']) &&
+        data.keys().hasOnly(['contactPhone', 'contactEmail', 'contactAddress', 'updatedAt']) &&
+        data.contactPhone is string && data.contactPhone.size() <= 40 &&
+        data.contactEmail is string && data.contactEmail.size() <= 120 &&
+        data.contactAddress is string && data.contactAddress.size() <= 200 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSimAlertSettings(data) {
+      return data.keys().hasAll(['thresholdHigh', 'thresholdMedium', 'thresholdLow', 'hardStopOnEmptyStock', 'updatedAt']) &&
+        data.keys().hasOnly(['thresholdHigh', 'thresholdMedium', 'thresholdLow', 'hardStopOnEmptyStock', 'updatedAt']) &&
+        data.thresholdHigh is int && data.thresholdHigh >= 0 && data.thresholdHigh <= 1000000 &&
+        data.thresholdMedium is int && data.thresholdMedium >= 0 && data.thresholdMedium <= 1000000 &&
+        data.thresholdLow is int && data.thresholdLow >= 0 && data.thresholdLow <= 1000000 &&
+        data.hardStopOnEmptyStock is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBootstrap(data) {
+      return data.keys().hasAll(['ownerUid', 'plansSeeded', 'createdAt']) &&
+        data.keys().hasOnly(['ownerUid', 'plansSeeded', 'createdAt']) &&
+        data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128 &&
+        data.plansSeeded is bool &&
+        data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // Backend Service Identity & Server-Only Secrets
+    // =========================================================================
+    match /serverMeta/serviceIdentity {
+      allow get: if isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'backend@service.sendxbd.internal';
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'backend@service.sendxbd.internal' &&
+        !exists(/databases/$(database)/documents/serverMeta/serviceIdentity) &&
+        incoming().keys().hasAll(['serviceUid', 'createdAt']) &&
+        incoming().keys().hasOnly(['serviceUid', 'createdAt']) &&
+        incoming().serviceUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Strictly server-only secrets (PayVerify storeKey, webhookSecret, customer HMAC secrets)
+    // NEVER readable or writable by any browser user (not even Super Admin directly)
+    match /serverSecrets/{secretId} {
+      allow read, write: if isValidId(secretId) && isBackendService();
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    // 1. Users (strict PII & per-customer isolation)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin() || isActiveGatewayDevice() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().email.lower() == request.auth.token.email.lower() &&
+        incoming().isActive == true &&
+        incoming().smsBalance == 0 &&
+        incoming().totalCreditsGiven == 0 &&
+        incoming().totalSent == 0 &&
+        incoming().totalPending == 0 &&
+        (!('planId' in incoming()) || incoming().planId == null) &&
+        (!('planName' in incoming()) || incoming().planName == null) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            incoming().role == 'customer' &&
+            (
+              !exists(/databases/$(database)/documents/settings/edition) ||
+              get(/databases/$(database)/documents/settings/edition).data.mode != 'single_user'
+            )
+          ) ||
+          (
+            incoming().role == 'super_admin' &&
+            isOwnerEmail() &&
+            !exists(/databases/$(database)/documents/settings/bootstrap) &&
+            existsAfter(/databases/$(database)/documents/settings/bootstrap)
+          )
+        );
+
+      allow update: if isValidId(userId) &&
+        isSignedIn() &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().role == existing().role &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'isActive', 'smsBalance', 'totalCreditsGiven', 'planId', 'planName', 'updatedAt'
+            ])
+          ) ||
+          (
+            isOwner(userId) &&
+            existing().isActive == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+          ) ||
+          (
+            isOwner(userId) &&
+            existing().isActive == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['smsBalance', 'totalPending', 'updatedAt']) &&
+            incoming().smsBalance < existing().smsBalance &&
+            incoming().smsBalance >= 0 &&
+            incoming().totalPending == existing().totalPending + 1
+          ) ||
+          (
+            isActiveGatewayDevice() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['smsBalance', 'totalSent', 'totalPending', 'updatedAt'])
+          ) ||
+          (
+            isBackendService() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'isActive', 'smsBalance', 'totalCreditsGiven', 'totalSent', 'totalPending',
+              'planId', 'planName', 'sessionInvalidBeforeMs', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 2. Plans (public read for landing page; Super Admin only write)
+    match /plans/{planId} {
+      allow get: if isValidId(planId);
+      allow list: if true;
+
+      allow create: if isValidId(planId) &&
+        isAdmin() &&
+        isValidPlan(incoming(), planId) &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(planId) &&
+        isAdmin() &&
+        isValidPlan(incoming(), planId) &&
+        incoming().id == existing().id &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'smsCount', 'priceBdt', 'isPopular', 'sortOrder', 'updatedAt'
+        ]) &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 3. Wallets / Ledger (append-only, strict per-customer isolation)
+    match /wallets/{userId}/ledger/{entryId} {
+      allow get: if isValidId(userId) && isValidId(entryId) && (isOwner(userId) || isAdmin() || isBackendService());
+      allow list: if isValidId(userId) && (isOwner(userId) || isAdmin() || isBackendService());
+
+      allow create: if isValidId(userId) &&
+        isValidId(entryId) &&
+        isSignedIn() &&
+        isValidLedgerEntry(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/users/$(userId)) &&
+        (
+          isAdmin() ||
+          isBackendService() ||
+          (
+            isOwner(userId) &&
+            isActiveUser(userId) &&
+            incoming().type == 'debit' &&
+            getAfter(/databases/$(database)/documents/users/$(userId)).data.smsBalance == incoming().balanceAfter
+          ) ||
+          (
+            isActiveGatewayDevice() &&
+            incoming().type == 'credit' &&
+            incoming().reason == 'ব্যর্থ SMS ফেরত' &&
+            getAfter(/databases/$(database)/documents/users/$(userId)).data.smsBalance == incoming().balanceAfter
+          )
+        );
+
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 4. Legacy Purchase Requests (Prompt 01 read-only compatibility)
+    match /purchaseRequests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+
+      allow create: if isValidId(requestId) &&
+        isSignedIn() &&
+        isValidPurchaseRequest(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'payment_pending' &&
+        incoming().createdAt == request.time &&
+        isActiveUser(request.auth.uid);
+
+      allow update: if isValidId(requestId) &&
+        isAdmin() &&
+        isValidPurchaseRequest(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+
+      allow delete: if false;
+    }
+
+    // 4b. Unified PayVerify Purchases (written exclusively by trusted backend service)
+    match /purchases/{purchaseId} {
+      allow get: if isValidId(purchaseId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow create, update: if isValidId(purchaseId) && isBackendService();
+      allow delete: if false;
+    }
+
+    // 4c. Processed PayVerify Transaction IDs (backend idempotency lock)
+    match /processedTransactions/{txKey} {
+      allow read, create: if isValidId(txKey) && isBackendService();
+      allow update, delete: if false;
+    }
+
+    // 4d. Payment Audit Log (immutable; Super Admin reads, backend creates on manual mark-as-paid)
+    match /paymentAudits/{auditId} {
+      allow get: if isValidId(auditId) && (isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create: if isValidId(auditId) && isBackendService();
+      allow update, delete: if false;
+    }
+
+    // 4e. Webhook Rejections Log (Super Admin reads, backend writes without leaking secrets)
+    match /webhookRejections/{rejectionId} {
+      allow get: if isValidId(rejectionId) && (isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create: if isValidId(rejectionId) && isBackendService();
+      allow update, delete: if false;
+    }
+
+    // 5. API Keys (strictly 1 doc per customer keyed by userId)
+    match /apiKeys/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidApiKeyRecord(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isActiveUser(userId);
+
+      allow update: if isValidId(userId) &&
+        (isOwner(userId) || isAdmin()) &&
+        isValidApiKeyRecord(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            isActiveUser(userId) &&
+            incoming().createdAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['maskedKey', 'keyHash', 'status', 'createdAt', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 5b. API Send Idempotency Keys (backend-only)
+    match /apiIdempotency/{keyId} {
+      allow read, create: if isValidId(keyId) && isBackendService();
+      allow update, delete: if false;
+    }
+
+    // 5c. Customer Delivery Webhook Metadata (owner + admin read; backend writes; plaintext secret stays in serverSecrets)
+    match /customerWebhooks/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create, update: if isValidId(userId) && isBackendService();
+      allow delete: if false;
+    }
+
+    // 5d. Customer Delivery Webhook Attempt Logs (owner + admin read; backend writes)
+    match /customerWebhookLogs/{logId} {
+      allow get: if isValidId(logId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow create: if isValidId(logId) && isBackendService();
+      allow update, delete: if false;
+    }
+
+    // 6. Websites (strict per-customer isolation + rechargeToken rotation)
+    match /websites/{websiteId} {
+      allow get: if isValidId(websiteId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+
+      allow create: if isValidId(websiteId) &&
+        isSignedIn() &&
+        isValidWebsite(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isActiveUser(request.auth.uid);
+
+      allow update: if isValidId(websiteId) &&
+        isSignedIn() &&
+        isValidWebsite(incoming()) &&
+        existing().userId == request.auth.uid &&
+        isActiveUser(request.auth.uid) &&
+        incoming().userId == existing().userId &&
+        incoming().name == existing().name &&
+        incoming().domain == existing().domain &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['rechargeToken', 'updatedAt']) &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(websiteId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // 7. Messages / Queue (strict per-customer isolation + Super Admin + active gateway phone + backend API)
+    match /messages/{messageId} {
+      allow get: if isValidId(messageId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isActiveGatewayDevice() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isActiveGatewayDevice() || isBackendService()
+      );
+
+      allow create: if isValidId(messageId) &&
+        isSignedIn() &&
+        isValidSmsMessage(incoming()) &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        (
+          isBackendService() ||
+          (
+            incoming().userId == request.auth.uid &&
+            isActiveUser(request.auth.uid) &&
+            getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.smsBalance ==
+              get(/databases/$(database)/documents/users/$(request.auth.uid)).data.smsBalance - incoming().parts
+          )
+        );
+
+      allow update: if isValidId(messageId) &&
+        isSignedIn() &&
+        isValidSmsMessage(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().userName == existing().userName &&
+        incoming().recipient == existing().recipient &&
+        incoming().text == existing().text &&
+        incoming().parts == existing().parts &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          (
+            isUnpausedGatewayDevice() &&
+            existing().status == 'pending' &&
+            incoming().status == 'claimed' &&
+            incoming().claimedByDeviceId == request.auth.uid &&
+            incoming().claimedAt == request.time &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'claimedByDeviceId', 'claimedByDeviceName', 'claimedAt', 'updatedAt'
+            ])
+          ) ||
+          (
+            isActiveGatewayDevice() &&
+            (existing().status == 'claimed' || existing().status == 'sent') &&
+            (incoming().status == 'sent' || incoming().status == 'delivered' || incoming().status == 'failed') &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'sentAt', 'deliveredAt', 'failedAt',
+              'simSlot', 'simNumber', 'failureReason', 'refunded', 'updatedAt'
+            ])
+          ) ||
+          (
+            isActiveGatewayDevice() &&
+            existing().status == 'claimed' &&
+            (incoming().status == 'pending' || incoming().status == 'failed') &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'claimedByDeviceId', 'claimedByDeviceName', 'claimedAt',
+              'stuckReturnCount', 'lastStuckNote', 'failedAt', 'failureReason', 'refunded', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 8. SIM Stock (Super Admin ONLY)
+    match /simStock/{stockId} {
+      allow get: if isValidId(stockId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(stockId) &&
+        isAdmin() &&
+        isValidSimStockEntry(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().sentSmsCount == 0 &&
+        incoming().createdAt == request.time;
+
+      allow update: if isValidId(stockId) &&
+        isAdmin() &&
+        isValidSimStockEntry(incoming()) &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['totalSmsBought', 'sentSmsCount', 'expiryDate']);
+
+      allow delete: if isValidId(stockId) && isAdmin();
+    }
+
+    // 9. Pairing Codes
+    match /pairingCodes/{pairingToken} {
+      allow get: if isValidId(pairingToken) && isSignedIn();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(pairingToken) &&
+        isAdmin() &&
+        isValidPairingCode(incoming()) &&
+        incoming().status == 'active' &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(pairingToken) &&
+        isSignedIn() &&
+        isValidPairingCode(incoming()) &&
+        incoming().codeHint == existing().codeHint &&
+        incoming().expiresAt == existing().expiresAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          (
+            existing().status == 'active' &&
+            request.time < existing().expiresAt &&
+            incoming().status == 'used' &&
+            incoming().usedByDeviceUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'usedByDeviceUid', 'updatedAt']) &&
+            existsAfter(/databases/$(database)/documents/gatewayDevices/$(request.auth.uid))
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 10. Gateway Devices
+    match /gatewayDevices/{deviceUid} {
+      allow get: if isValidId(deviceUid) && (isAdmin() || isOwner(deviceUid) || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+
+      allow create: if isValidId(deviceUid) &&
+        isOwner(deviceUid) &&
+        isValidGatewayDevice(incoming(), deviceUid) &&
+        incoming().status == 'active' &&
+        incoming().paused == false &&
+        incoming().todaySentCount == 0 &&
+        incoming().pairedAt == request.time &&
+        incoming().lastSeenAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/pairingCodes/$(incoming().pairingToken)) &&
+        get(/databases/$(database)/documents/pairingCodes/$(incoming().pairingToken)).data.status == 'active' &&
+        getAfter(/databases/$(database)/documents/pairingCodes/$(incoming().pairingToken)).data.status == 'used' &&
+        getAfter(/databases/$(database)/documents/pairingCodes/$(incoming().pairingToken)).data.usedByDeviceUid == request.auth.uid;
+
+      allow update: if isValidId(deviceUid) &&
+        isSignedIn() &&
+        isValidGatewayDevice(incoming(), deviceUid) &&
+        incoming().uid == existing().uid &&
+        incoming().deviceId == existing().deviceId &&
+        incoming().maskedKey == existing().maskedKey &&
+        incoming().keyHash == existing().keyHash &&
+        incoming().pairingToken == existing().pairingToken &&
+        incoming().pairedAt == existing().pairedAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paused', 'deviceName', 'updatedAt'])
+          ) ||
+          (
+            isOwner(deviceUid) &&
+            existing().status == 'active' &&
+            incoming().status == 'active' &&
+            incoming().paused == existing().paused &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'sims', 'lastSeenAt', 'queuePaused', 'pauseReason',
+              'todaySentCount', 'todayDate', 'lastAlertLevel', 'updatedAt'
+            ])
+          ) ||
+          (
+            isBackendService() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'remotePaused', 'remotePauseUpdatedAt',
+              'licenceId', 'licenceEdition', 'licenceStatus', 'licenceExpiryIso', 'deviceFingerprint',
+              'lastSeenAt', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 11. Gateway Alerts
+    match /gatewayAlerts/{alertId} {
+      allow get: if isValidId(alertId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(alertId) &&
+        (isActiveGatewayDevice() || isAdmin()) &&
+        isValidGatewayAlert(incoming()) &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(alertId) && isAdmin();
+    }
+
+    // 12. Settings
+    match /settings/public {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isAdmin() &&
+        isValidPublicSettings(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /settings/paymentPublic {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isBackendService();
+      allow delete: if false;
+    }
+
+    match /settings/paymentConfig {
+      allow get: if isAdmin() || isBackendService();
+      allow list: if false;
+      allow create, update: if isBackendService();
+      allow delete: if false;
+    }
+
+    match /settings/simAlerts {
+      allow get: if isAdmin() || isActiveGatewayDevice() || isBackendService();
+      allow list: if false;
+      allow create, update: if isAdmin() &&
+        isValidSimAlertSettings(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /settings/bootstrap {
+      allow get: if isOwnerEmail() || isAdmin();
+      allow list: if false;
+      allow create: if isOwnerEmail() &&
+        !exists(/databases/$(database)/documents/settings/bootstrap) &&
+        isValidBootstrap(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if isAdmin() &&
+        isValidBootstrap(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['plansSeeded']);
+      allow delete: if false;
+    }
+
+    // 13. Prompt 04: White-Label Branding & Edition Mode
+    match /settings/branding {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isBackendService();
+      allow delete: if false;
+    }
+
+    match /settings/edition {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isBackendService();
+      allow delete: if false;
+    }
+
+    match /editionAudits/{auditId} {
+      allow get: if isValidId(auditId) && (isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create: if isValidId(auditId) && isBackendService();
+      allow update, delete: if false;
+    }
+
+    // 14. Prompt 04: Licences & Licence Audits (Strictly Super Admin + Backend ONLY)
+    match /licences/{licenceId} {
+      allow get: if isValidId(licenceId) && (isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create, update: if isValidId(licenceId) && isBackendService();
+      allow delete: if false;
+    }
+
+    match /licenceAudits/{auditId} {
+      allow get: if isValidId(auditId) && (isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create: if isValidId(auditId) && isBackendService();
+      allow update, delete: if false;
+    }
+
+    // 15. Prompt 04: Gateway Phone Remote Control Commands (Super Admin + Backend ONLY)
+    match /gatewayCommands/{commandId} {
+      allow get: if isValidId(commandId) && (isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create, update: if isValidId(commandId) && isBackendService();
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 16. Prompt 05: Contacts, Contact Groups, Templates, Campaigns, Alerts & CMS
+    // =========================================================================
+
+    function isValidContact(data) {
+      return data.keys().hasAll(['userId', 'name', 'phone', 'groupIds', 'optedOut', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'name', 'phone', 'groupIds', 'optedOut', 'createdAt', 'updatedAt']) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.phone is string && data.phone.size() == 11 && data.phone.matches('^01[3-9][0-9]{8}$') &&
+        data.groupIds is list && data.groupIds.size() <= 50 &&
+        data.optedOut is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidContactGroup(data) {
+      return data.keys().hasAll(['userId', 'name', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'name', 'createdAt', 'updatedAt']) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSmsTemplate(data) {
+      return data.keys().hasAll(['userId', 'title', 'body', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'title', 'body', 'createdAt', 'updatedAt']) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /contacts/{contactId} {
+      allow get: if isValidId(contactId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow create: if isValidId(contactId) && isSignedIn() &&
+        isValidContact(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isActiveUser(request.auth.uid);
+      allow update: if isValidId(contactId) && isSignedIn() &&
+        isValidContact(incoming()) &&
+        existing().userId == request.auth.uid &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isActiveUser(request.auth.uid);
+      allow delete: if isValidId(contactId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+    }
+
+    match /contactGroups/{groupId} {
+      allow get: if isValidId(groupId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow create: if isValidId(groupId) && isSignedIn() &&
+        isValidContactGroup(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isActiveUser(request.auth.uid);
+      allow update: if isValidId(groupId) && isSignedIn() &&
+        isValidContactGroup(incoming()) &&
+        existing().userId == request.auth.uid &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isActiveUser(request.auth.uid);
+      allow delete: if isValidId(groupId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+    }
+
+    match /templates/{templateId} {
+      allow get: if isValidId(templateId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow create: if isValidId(templateId) && isSignedIn() &&
+        isValidSmsTemplate(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isActiveUser(request.auth.uid);
+      allow update: if isValidId(templateId) && isSignedIn() &&
+        isValidSmsTemplate(incoming()) &&
+        existing().userId == request.auth.uid &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isActiveUser(request.auth.uid);
+      allow delete: if isValidId(templateId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+    }
+
+    // Campaigns: strict owner/admin read, backend-only transactional writes (wallet & schedule safety)
+    match /campaigns/{campaignId} {
+      allow get: if isValidId(campaignId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow create, update: if isValidId(campaignId) && isBackendService();
+      allow delete: if false;
+    }
+
+    // Owner proactive alerts + configurable thresholds
+    match /ownerAlerts/{alertId} {
+      allow get: if isValidId(alertId) && (isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create, update: if isValidId(alertId) && isBackendService();
+      allow delete: if false;
+    }
+
+    match /settings/ownerAlertRules {
+      allow get: if isAdmin() || isBackendService();
+      allow list: if false;
+      allow create, update: if isBackendService();
+      allow delete: if false;
+    }
+
+    // Unified immutable Admin Audit Log
+    match /adminAudits/{auditId} {
+      allow get: if isValidId(auditId) && (isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create: if isValidId(auditId) && isBackendService();
+      allow update, delete: if false;
+    }
+
+    // Public CMS FAQ + Legal Policy pages
+    match /settings/publicSite {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isBackendService();
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,472 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Customer or Super Admin account profile with wallet balance and plan status.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "role": { "type": "string", "enum": ["customer", "super_admin"] },
+        "isActive": { "type": "boolean" },
+        "planId": { "type": "string", "maxLength": 64 },
+        "planName": { "type": "string", "maxLength": 80 },
+        "smsBalance": { "type": "integer" },
+        "totalCreditsGiven": { "type": "integer" },
+        "totalSent": { "type": "integer" },
+        "totalPending": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid", "name", "email", "role", "isActive",
+        "smsBalance", "totalCreditsGiven", "totalSent", "totalPending",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "Plan": {
+      "title": "Plan",
+      "description": "Paid SMS bundle plan configured by Super Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "smsCount": { "type": "integer" },
+        "priceBdt": { "type": "integer" },
+        "isPopular": { "type": "boolean" },
+        "sortOrder": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "smsCount", "priceBdt", "isPopular", "sortOrder", "updatedAt"]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Immutable wallet credit or debit transaction entry.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["credit", "debit"] },
+        "amount": { "type": "integer" },
+        "balanceAfter": { "type": "integer" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "type", "amount", "balanceAfter", "reason", "createdBy", "createdAt"]
+    },
+    "PurchaseRequest": {
+      "title": "PurchaseRequest",
+      "description": "Customer plan purchase request awaiting payment integration.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "userEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "planId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "planName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "smsCount": { "type": "integer" },
+        "priceBdt": { "type": "integer" },
+        "status": { "type": "string", "enum": ["payment_pending", "approved", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "userName", "userEmail", "planId", "planName",
+        "smsCount", "priceBdt", "status", "createdAt"
+      ]
+    },
+    "ApiKeyRecord": {
+      "title": "ApiKeyRecord",
+      "description": "Single active API key metadata per customer (stored masked + SHA-256 hash).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "maskedKey": { "type": "string", "minLength": 10, "maxLength": 32 },
+        "keyHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "status": { "type": "string", "enum": ["active"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "maskedKey", "keyHash", "status", "createdAt", "updatedAt"]
+    },
+    "Website": {
+      "title": "Website",
+      "description": "Customer registered website linked to their account.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "domain": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "domain", "createdAt"]
+    },
+    "SmsMessage": {
+      "title": "SmsMessage",
+      "description": "SMS message tracked across pending, claimed, sent, delivered, and failed states.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "websiteName": { "type": "string", "maxLength": 80 },
+        "priority": { "type": "string", "enum": ["high", "normal"] },
+        "recipient": { "type": "string", "minLength": 11, "maxLength": 15, "pattern": "^(\\+?88)?01[3-9][0-9]{8}$" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "encoding": { "type": "string", "enum": ["gsm", "unicode"] },
+        "charCount": { "type": "integer" },
+        "parts": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending", "claimed", "sent", "delivered", "failed"] },
+        "claimedByDeviceId": { "type": "string", "maxLength": 128 },
+        "claimedByDeviceName": { "type": "string", "maxLength": 100 },
+        "claimedAt": { "type": "string", "format": "date-time" },
+        "sentAt": { "type": "string", "format": "date-time" },
+        "deliveredAt": { "type": "string", "format": "date-time" },
+        "failedAt": { "type": "string", "format": "date-time" },
+        "simSlot": { "type": "integer" },
+        "simNumber": { "type": "string", "maxLength": 20 },
+        "failureReason": { "type": "string", "maxLength": 240 },
+        "refunded": { "type": "boolean" },
+        "stuckReturnCount": { "type": "integer" },
+        "lastStuckNote": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "userName", "recipient", "text",
+        "encoding", "charCount", "parts", "status", "createdAt"
+      ]
+    },
+    "SimStockEntry": {
+      "title": "SimStockEntry",
+      "description": "Owner SIM bundle inventory entry.",
+      "type": "object",
+      "properties": {
+        "simNumber": { "type": "string", "minLength": 11, "maxLength": 15, "pattern": "^(\\+?88)?01[3-9][0-9]{8}$" },
+        "operator": { "type": "string", "enum": ["Robi", "Grameenphone", "Banglalink", "Teletalk"] },
+        "totalSmsBought": { "type": "integer" },
+        "sentSmsCount": { "type": "integer" },
+        "expiryDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "simNumber", "operator", "totalSmsBought",
+        "sentSmsCount", "expiryDate", "createdBy", "createdAt"
+      ]
+    },
+    "PairingCode": {
+      "title": "PairingCode",
+      "description": "One-time 10-minute pairing token created by Super Admin to pair an Android gateway phone.",
+      "type": "object",
+      "properties": {
+        "codeHint": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "status": { "type": "string", "enum": ["active", "used", "revoked"] },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "usedByDeviceUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["codeHint", "status", "expiresAt", "createdBy", "createdAt", "updatedAt"]
+    },
+    "GatewayDevice": {
+      "title": "GatewayDevice",
+      "description": "Paired Android gateway phone record with masked device key, SIM status, and heartbeat.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "deviceId": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "deviceName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "maskedKey": { "type": "string", "minLength": 10, "maxLength": 32 },
+        "keyHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "pairingToken": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "disconnected"] },
+        "paused": { "type": "boolean" },
+        "queuePaused": { "type": "boolean" },
+        "pauseReason": { "type": "string", "maxLength": 200 },
+        "sims": { "type": "array" },
+        "todaySentCount": { "type": "integer" },
+        "todayDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "lastAlertLevel": { "type": "string", "enum": ["ok", "high", "medium", "low", "empty"] },
+        "pairedAt": { "type": "string", "format": "date-time" },
+        "lastSeenAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid", "deviceId", "deviceName", "maskedKey", "keyHash", "pairingToken",
+        "status", "paused", "queuePaused", "sims", "todaySentCount", "todayDate",
+        "lastAlertLevel", "pairedAt", "lastSeenAt", "updatedAt"
+      ]
+    },
+    "GatewayAlert": {
+      "title": "GatewayAlert",
+      "description": "Recorded low-bundle or empty-stock alert from gateway phone heartbeat.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "deviceName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "level": { "type": "string", "enum": ["high", "medium", "low", "empty"] },
+        "bundleRemaining": { "type": "integer" },
+        "threshold": { "type": "integer" },
+        "messageBn": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["deviceId", "deviceName", "level", "bundleRemaining", "threshold", "messageBn", "createdAt"]
+    },
+    "PublicSettings": {
+      "title": "PublicSettings",
+      "description": "Public contact information shown in the landing footer.",
+      "type": "object",
+      "properties": {
+        "contactPhone": { "type": "string", "maxLength": 40 },
+        "contactEmail": { "type": "string", "maxLength": 120 },
+        "contactAddress": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["contactPhone", "contactEmail", "contactAddress", "updatedAt"]
+    },
+    "SimAlertSettings": {
+      "title": "SimAlertSettings",
+      "description": "Super Admin SIM stock low-balance alert thresholds and hard-stop switch.",
+      "type": "object",
+      "properties": {
+        "thresholdHigh": { "type": "integer" },
+        "thresholdMedium": { "type": "integer" },
+        "thresholdLow": { "type": "integer" },
+        "hardStopOnEmptyStock": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["thresholdHigh", "thresholdMedium", "thresholdLow", "hardStopOnEmptyStock", "updatedAt"]
+    },
+    "BootstrapSentinel": {
+      "title": "BootstrapSentinel",
+      "description": "Tracks one-time Super Admin claim and plan seeding.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "plansSeeded": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "plansSeeded", "createdAt"]
+    },
+    "Purchase": {
+      "title": "Purchase",
+      "description": "Unified plan purchase and custom top-up record settled via PayVerify webhook or audited manual mark-as-paid.",
+      "type": "object",
+      "properties": {
+        "reference": { "type": "string", "minLength": 6, "maxLength": 64 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "userEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "type": { "type": "string", "enum": ["plan", "topup"] },
+        "planId": { "type": "string", "maxLength": 64 },
+        "planName": { "type": "string", "maxLength": 60 },
+        "smsCount": { "type": "integer" },
+        "amountBdt": { "type": "number" },
+        "status": { "type": "string", "enum": ["payment_pending", "paid", "expired", "amount_mismatch"] },
+        "source": { "type": "string", "enum": ["panel", "recharge_link"] },
+        "websiteId": { "type": "string", "maxLength": 128 },
+        "websiteName": { "type": "string", "maxLength": 80 },
+        "checkoutUrl": { "type": "string", "maxLength": 600 },
+        "transactionId": { "type": "string", "maxLength": 128 },
+        "paidAmountBdt": { "type": "number" },
+        "paidAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "manualMarkReason": { "type": "string", "maxLength": 240 },
+        "manualMarkedBy": { "type": "string", "maxLength": 128 },
+        "manualMarkedByName": { "type": "string", "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reference", "userId", "userName", "userEmail", "type", "smsCount", "amountBdt", "status", "source", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "CustomerWebhook": {
+      "title": "CustomerWebhook",
+      "description": "Customer delivery webhook URL and masked secret metadata (plaintext secret kept server-side only).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "url": { "type": "string", "maxLength": 300 },
+        "maskedSecret": { "type": "string", "maxLength": 40 },
+        "secretSavedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "updatedAt"]
+    },
+    "CustomerWebhookLog": {
+      "title": "CustomerWebhookLog",
+      "description": "Delivery attempt log for customer webhooks.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "messageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "event": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "url": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "attempt": { "type": "integer" },
+        "ok": { "type": "boolean" },
+        "httpStatus": { "type": "integer" },
+        "errorMessage": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "messageId", "event", "url", "attempt", "ok", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Customer and Super Admin accounts with wallet balance counters."
+    },
+    "/plans/{planId}": {
+      "schema": { "$ref": "#/entities/Plan" },
+      "description": "Paid SMS plans displayed on landing page and customer recharge page."
+    },
+    "/wallets/{userId}/ledger/{entryId}": {
+      "schema": { "$ref": "#/entities/LedgerEntry" },
+      "description": "Per-customer immutable wallet transaction ledger."
+    },
+    "/purchaseRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/PurchaseRequest" },
+      "description": "Legacy pending plan purchase requests from Prompt 01."
+    },
+    "/purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/Purchase" },
+      "description": "Unified plan and top-up purchases processed via PayVerify."
+    },
+    "/processedTransactions/{txKey}": {
+      "schema": { "type": "object" },
+      "description": "Backend-only idempotency registry for processed PayVerify transaction IDs."
+    },
+    "/paymentAudits/{auditId}": {
+      "schema": { "type": "object" },
+      "description": "Immutable Super Admin audit trail for manual mark-as-paid actions."
+    },
+    "/webhookRejections/{rejectionId}": {
+      "schema": { "type": "object" },
+      "description": "Log of rejected unverified PayVerify webhook attempts without leaking secrets."
+    },
+    "/apiKeys/{userId}": {
+      "schema": { "$ref": "#/entities/ApiKeyRecord" },
+      "description": "Single active API key metadata per customer."
+    },
+    "/apiIdempotency/{keyId}": {
+      "schema": { "type": "object" },
+      "description": "Backend-only API send idempotency records."
+    },
+    "/customerWebhooks/{userId}": {
+      "schema": { "$ref": "#/entities/CustomerWebhook" },
+      "description": "Customer delivery webhook URL and masked secret metadata."
+    },
+    "/customerWebhookLogs/{logId}": {
+      "schema": { "$ref": "#/entities/CustomerWebhookLog" },
+      "description": "Per-customer webhook delivery attempt logs."
+    },
+    "/websites/{websiteId}": {
+      "schema": { "$ref": "#/entities/Website" },
+      "description": "Websites registered by each customer including unguessable recharge link tokens."
+    },
+    "/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/SmsMessage" },
+      "description": "Queued and processed SMS messages across customers."
+    },
+    "/simStock/{stockId}": {
+      "schema": { "$ref": "#/entities/SimStockEntry" },
+      "description": "Owner SIM SMS bundle stock entries."
+    },
+    "/pairingCodes/{pairingToken}": {
+      "schema": { "$ref": "#/entities/PairingCode" },
+      "description": "Single-use 10-minute pairing tokens for gateway phones."
+    },
+    "/gatewayDevices/{deviceUid}": {
+      "schema": { "$ref": "#/entities/GatewayDevice" },
+      "description": "Paired Android gateway phones with masked keys and live SIM heartbeat."
+    },
+    "/gatewayAlerts/{alertId}": {
+      "schema": { "$ref": "#/entities/GatewayAlert" },
+      "description": "Low-bundle and empty-stock alerts recorded from gateway phone heartbeats."
+    },
+    "/serverMeta/serviceIdentity": {
+      "schema": { "type": "object" },
+      "description": "Immutable sentinel pinning the backend service UID."
+    },
+    "/serverSecrets/{secretId}": {
+      "schema": { "type": "object" },
+      "description": "Strictly server-only secrets (PayVerify storeKey/webhookSecret, customer webhook secrets). Never browser-readable."
+    },
+    "/settings/public": {
+      "schema": { "$ref": "#/entities/PublicSettings" },
+      "description": "Public contact placeholders for landing page footer."
+    },
+    "/settings/paymentPublic": {
+      "schema": { "type": "object" },
+      "description": "Public custom top-up rate and minimum SMS count."
+    },
+    "/settings/paymentConfig": {
+      "schema": { "type": "object" },
+      "description": "Super Admin masked PayVerify metadata (no plaintext secrets)."
+    },
+    "/settings/simAlerts": {
+      "schema": { "$ref": "#/entities/SimAlertSettings" },
+      "description": "SIM low-stock alert thresholds and hard-stop switch."
+    },
+    "/settings/bootstrap": {
+      "schema": { "$ref": "#/entities/BootstrapSentinel" },
+      "description": "Sentinel preventing duplicate Super Admin claims or plan overwrites."
+    },
+    "/settings/branding": {
+      "schema": { "type": "object" },
+      "description": "White-label branding settings (brand name, uploaded logo, preset accent color, support contact, app versions)."
+    },
+    "/settings/edition": {
+      "schema": { "type": "object" },
+      "description": "Edition mode configuration (provider vs single_user)."
+    },
+    "/editionAudits/{auditId}": {
+      "schema": { "type": "object" },
+      "description": "Immutable Super Admin audit log of Provider/Single-User edition mode switches."
+    },
+    "/licences/{licenceId}": {
+      "schema": { "type": "object" },
+      "description": "Super Admin only software licences (key stored hashed + masked, domain and phone bindings)."
+    },
+    "/licenceAudits/{auditId}": {
+      "schema": { "type": "object" },
+      "description": "Immutable activation and admin action audit trail for licences."
+    },
+    "/gatewayCommands/{commandId}": {
+      "schema": { "type": "object" },
+      "description": "Super Admin remote control command queue and history per gateway phone (never stores raw recipient numbers or keys)."
+    },
+    "/contacts/{contactId}": {
+      "schema": { "type": "object" },
+      "description": "Per-customer/owner saved phonebook contacts with group tags and opt-out flag."
+    },
+    "/contactGroups/{groupId}": {
+      "schema": { "type": "object" },
+      "description": "Per-customer/owner contact group labels."
+    },
+    "/templates/{templateId}": {
+      "schema": { "type": "object" },
+      "description": "Per-customer/owner reusable SMS templates supporting {name} and {number}."
+    },
+    "/campaigns/{campaignId}": {
+      "schema": { "type": "object" },
+      "description": "Bulk SMS and Asia/Dhaka scheduled campaigns managed transactionally by backend."
+    },
+    "/ownerAlerts/{alertId}": {
+      "schema": { "type": "object" },
+      "description": "Proactive deduplicated Super Admin system health, stock, mismatch, and expiry alerts."
+    },
+    "/settings/ownerAlertRules": {
+      "schema": { "type": "object" },
+      "description": "Editable thresholds for proactive owner alerts."
+    },
+    "/adminAudits/{auditId}": {
+      "schema": { "type": "object" },
+      "description": "Unified immutable Super Admin audit log across money, customer status, licences, edition, branding, and gateway remote commands."
+    },
+    "/settings/publicSite": {
+      "schema": { "type": "object" },
+      "description": "CMS-editable public FAQ items and Terms, Privacy, and Refund policy pages."
+    }
+  }
+}

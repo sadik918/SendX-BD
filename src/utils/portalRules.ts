@@ -1,0 +1,355 @@
+// =============================================================================
+// Pure Portal Routing, Deep-Link & Access Control Rules (Prompt 07)
+// =============================================================================
+
+export type PortalContext = 'public' | 'merchant' | 'admin' | 'recharge';
+
+export const MERCHANT_TABS = [
+  'dashboard',
+  'send',
+  'campaigns',
+  'contacts',
+  'templates',
+  'plans',
+  'apikey',
+  'websites',
+  'history',
+  'ledger',
+  'settings',
+] as const;
+
+export type MerchantTabId = (typeof MERCHANT_TABS)[number];
+
+export const ADMIN_TABS = [
+  'dashboard',
+  'alerts',
+  'gateway',
+  'payments',
+  'reports',
+  'customers',
+  'plans',
+  'simstock',
+  'queue',
+  'licences',
+  'branding',
+  'audits',
+  'guide',
+] as const;
+
+export type AdminTabId = (typeof ADMIN_TABS)[number];
+
+export type LegalDocRoute = 'terms' | 'privacy' | 'refund';
+
+export interface ResolvedPortalRoute {
+  portal: PortalContext;
+  merchantTab: MerchantTabId;
+  merchantApiSubTab: 'key' | 'webhook' | 'docs' | null;
+  adminTab: AdminTabId;
+  legalDoc: LegalDocRoute | null;
+  rechargeToken: string | null;
+  authMode: 'login' | 'register' | 'reset';
+  paymentReturnRef: string | null;
+}
+
+export function normalizePathname(pathname: string): string {
+  const clean = (pathname || '/').split('?')[0].split('#')[0].trim();
+  if (!clean || clean === '/') return '/';
+  return clean.endsWith('/') && clean.length > 1 ? clean.slice(0, -1) : clean;
+}
+
+export function isAdminPortalPath(pathname: string): boolean {
+  const p = normalizePathname(pathname).toLowerCase();
+  return p === '/admin' || p.startsWith('/admin/');
+}
+
+export function isMerchantPortalPath(pathname: string): boolean {
+  const p = normalizePathname(pathname).toLowerCase();
+  return p === '/login' || p.startsWith('/login/');
+}
+
+export function parseMerchantTabFromPath(pathname: string): {
+  tab: MerchantTabId;
+  apiSubTab: 'key' | 'webhook' | 'docs' | null;
+} {
+  const p = normalizePathname(pathname).toLowerCase();
+  if (p === '/login' || p === '/login/dashboard') {
+    return { tab: 'dashboard', apiSubTab: null };
+  }
+  if (p === '/login/docs') {
+    return { tab: 'apikey', apiSubTab: 'docs' };
+  }
+  if (p === '/login/webhook') {
+    return { tab: 'apikey', apiSubTab: 'webhook' };
+  }
+  if (p.startsWith('/login/')) {
+    const seg = p.slice('/login/'.length).split('/')[0];
+    if ((MERCHANT_TABS as readonly string[]).includes(seg)) {
+      return { tab: seg as MerchantTabId, apiSubTab: null };
+    }
+  }
+  return { tab: 'dashboard', apiSubTab: null };
+}
+
+export function parseAdminTabFromPath(pathname: string): AdminTabId {
+  const p = normalizePathname(pathname).toLowerCase();
+  if (p === '/admin' || p === '/admin/dashboard') return 'dashboard';
+  if (p.startsWith('/admin/')) {
+    const seg = p.slice('/admin/'.length).split('/')[0];
+    if ((ADMIN_TABS as readonly string[]).includes(seg)) {
+      return seg as AdminTabId;
+    }
+  }
+  return 'dashboard';
+}
+
+export function buildMerchantTabPath(tab: MerchantTabId): string {
+  return tab === 'dashboard' ? '/login' : `/login/${tab}`;
+}
+
+export function buildAdminTabPath(tab: AdminTabId): string {
+  return tab === 'dashboard' ? '/admin' : `/admin/${tab}`;
+}
+
+export function isSafePortalRedirectPath(
+  candidate: string | null | undefined,
+  portal: 'merchant' | 'admin'
+): boolean {
+  if (!candidate || typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return false;
+  if (portal === 'admin') {
+    return isAdminPortalPath(trimmed);
+  }
+  return isMerchantPortalPath(trimmed);
+}
+
+export function resolvePortalFromLocation(
+  pathname: string,
+  search: string = ''
+): ResolvedPortalRoute {
+  const norm = normalizePathname(pathname);
+  const lower = norm.toLowerCase();
+  const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  const paymentReturnRef =
+    params.get('payment') === 'return' && params.get('ref') ? params.get('ref') : null;
+  const modeParam = params.get('mode');
+  const authMode: 'login' | 'register' | 'reset' =
+    modeParam === 'register' ? 'register' : modeParam === 'reset' ? 'reset' : 'login';
+
+  const rechargeMatch = /^\/recharge\/([^/?#]+)$/i.exec(norm);
+  if (rechargeMatch) {
+    return {
+      portal: 'recharge',
+      merchantTab: 'dashboard',
+      merchantApiSubTab: null,
+      adminTab: 'dashboard',
+      legalDoc: null,
+      rechargeToken: decodeURIComponent(rechargeMatch[1]),
+      authMode: 'login',
+      paymentReturnRef,
+    };
+  }
+
+  if (isAdminPortalPath(lower)) {
+    return {
+      portal: 'admin',
+      merchantTab: 'dashboard',
+      merchantApiSubTab: null,
+      adminTab: parseAdminTabFromPath(lower),
+      legalDoc: null,
+      rechargeToken: null,
+      authMode: authMode === 'reset' ? 'reset' : 'login',
+      paymentReturnRef: null,
+    };
+  }
+
+  if (isMerchantPortalPath(lower)) {
+    const parsed = parseMerchantTabFromPath(lower);
+    return {
+      portal: 'merchant',
+      merchantTab: paymentReturnRef ? 'plans' : parsed.tab,
+      merchantApiSubTab: parsed.apiSubTab,
+      adminTab: 'dashboard',
+      legalDoc: null,
+      rechargeToken: null,
+      authMode,
+      paymentReturnRef,
+    };
+  }
+
+  // Payment gateway return fallback onto root maps to merchant plans portal
+  if (paymentReturnRef) {
+    return {
+      portal: 'merchant',
+      merchantTab: 'plans',
+      merchantApiSubTab: null,
+      adminTab: 'dashboard',
+      legalDoc: null,
+      rechargeToken: null,
+      authMode: 'login',
+      paymentReturnRef,
+    };
+  }
+
+  const legalDoc: LegalDocRoute | null =
+    lower === '/terms'
+      ? 'terms'
+      : lower === '/privacy'
+        ? 'privacy'
+        : lower === '/refund'
+          ? 'refund'
+          : null;
+
+  return {
+    portal: 'public',
+    merchantTab: 'dashboard',
+    merchantApiSubTab: null,
+    adminTab: 'dashboard',
+    legalDoc,
+    rechargeToken: null,
+    authMode: 'login',
+    paymentReturnRef: null,
+  };
+}
+
+// =============================================================================
+// Role, SUPER_ADMIN_EMAILS & Portal Eligibility Helpers
+// =============================================================================
+
+export function isEmailInSuperAdminList(
+  email: string | null | undefined,
+  superAdminEmails: readonly string[]
+): boolean {
+  if (!email) return false;
+  const target = email.trim().toLowerCase();
+  if (!target) return false;
+  return superAdminEmails.some((e) => e.trim().toLowerCase() === target);
+}
+
+export function isSessionRevokedByTimestamp(
+  tokenAuthTimeMs: number | null,
+  sessionInvalidBeforeMs: number | null | undefined
+): boolean {
+  if (
+    typeof sessionInvalidBeforeMs !== 'number' ||
+    !Number.isFinite(sessionInvalidBeforeMs) ||
+    sessionInvalidBeforeMs <= 0
+  ) {
+    return false;
+  }
+  if (typeof tokenAuthTimeMs !== 'number' || !Number.isFinite(tokenAuthTimeMs)) {
+    return false;
+  }
+  return tokenAuthTimeMs < sessionInvalidBeforeMs;
+}
+
+export function evaluateServerAdminEligibility(params: {
+  email: string | null | undefined;
+  emailVerified?: boolean;
+  storedRole: string | null | undefined;
+  superAdminEmails: readonly string[];
+  verifiedProjectOwnerEmail?: string;
+  sessionInvalidBeforeMs?: number | null;
+  tokenAuthTimeMs?: number | null;
+}): {
+  allowed: boolean;
+  sessionRevoked: boolean;
+  errorCode: string | null;
+  messageBn: string | null;
+} {
+  if (isSessionRevokedByTimestamp(params.tokenAuthTimeMs ?? null, params.sessionInvalidBeforeMs)) {
+    return {
+      allowed: false,
+      sessionRevoked: true,
+      errorCode: 'SESSION_REVOKED',
+      messageBn: 'আপনার সেশন সব ডিভাইস থেকে লগআউট করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।',
+    };
+  }
+
+  const emailLower = (params.email ?? '').trim().toLowerCase();
+  const inList = isEmailInSuperAdminList(emailLower, params.superAdminEmails);
+  const isVerifiedProjectOwner =
+    Boolean(params.verifiedProjectOwnerEmail) &&
+    emailLower === params.verifiedProjectOwnerEmail!.trim().toLowerCase() &&
+    Boolean(params.emailVerified);
+
+  const roleIsAdmin = params.storedRole === 'super_admin';
+
+  // Single source of truth: SUPER_ADMIN_EMAILS + stored role (or verified project owner)
+  // Notice: customer deactivation (isActive === false) NEVER blocks a Super Admin at /admin.
+  if (!inList || (!roleIsAdmin && !isVerifiedProjectOwner)) {
+    return {
+      allowed: false,
+      sessionRevoked: false,
+      errorCode: 'NOT_SUPER_ADMIN',
+      messageBn: 'এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই',
+    };
+  }
+
+  return {
+    allowed: true,
+    sessionRevoked: false,
+    errorCode: null,
+    messageBn: null,
+  };
+}
+
+export function evaluateServerMerchantEligibility(params: {
+  isActive: boolean;
+  editionMode: 'provider' | 'single_user';
+  ownerUid: string | null;
+  uid: string;
+  isSuperAdmin: boolean;
+  sessionInvalidBeforeMs?: number | null;
+  tokenAuthTimeMs?: number | null;
+}): {
+  allowed: boolean;
+  sessionRevoked: boolean;
+  singleUserBlocked: boolean;
+  deactivated: boolean;
+  errorCode: string | null;
+  messageBn: string | null;
+} {
+  if (isSessionRevokedByTimestamp(params.tokenAuthTimeMs ?? null, params.sessionInvalidBeforeMs)) {
+    return {
+      allowed: false,
+      sessionRevoked: true,
+      singleUserBlocked: false,
+      deactivated: false,
+      errorCode: 'SESSION_REVOKED',
+      messageBn: 'আপনার সেশন সব ডিভাইস থেকে লগআউট করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।',
+    };
+  }
+
+  if (!params.isActive) {
+    return {
+      allowed: false,
+      sessionRevoked: false,
+      singleUserBlocked: false,
+      deactivated: true,
+      errorCode: 'ACCOUNT_DISABLED',
+      messageBn: 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। পুনরায় চালু করতে সাপোর্টে যোগাযোগ করুন।',
+    };
+  }
+
+  const isDesignatedOwner = params.isSuperAdmin || (params.ownerUid !== null && params.ownerUid === params.uid);
+  if (params.editionMode === 'single_user' && !isDesignatedOwner) {
+    return {
+      allowed: false,
+      sessionRevoked: false,
+      singleUserBlocked: true,
+      deactivated: false,
+      errorCode: 'SINGLE_USER_BLOCKED',
+      messageBn: 'এই সিস্টেমটি Single-User মোডে চালু আছে — শুধুমাত্র মালিক লগইন করতে পারবেন।',
+    };
+  }
+
+  return {
+    allowed: true,
+    sessionRevoked: false,
+    singleUserBlocked: false,
+    deactivated: false,
+    errorCode: null,
+    messageBn: null,
+  };
+}

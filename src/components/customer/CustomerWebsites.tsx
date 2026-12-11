@@ -1,0 +1,387 @@
+import React, { useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  Code2,
+  Copy,
+  ExternalLink,
+  Globe,
+  Link2,
+  Plus,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
+import {
+  addCustomerWebsite,
+  deleteCustomerWebsite,
+  rotateWebsiteRechargeToken,
+} from '../../services/firestoreService';
+import type { UserProfile, WebsiteRecord } from '../../types/models';
+import { buildRechargeButtonSnippet } from '../../utils/paymentClientUtils';
+import { formatDateOnly } from '../../utils/smsUtils';
+import { Modal } from '../Modal';
+
+interface CustomerWebsitesProps {
+  user: UserProfile;
+  websites: WebsiteRecord[];
+  hideRechargeLinks?: boolean;
+}
+
+export function CustomerWebsites({
+  user,
+  websites,
+  hideRechargeLinks = false,
+}: CustomerWebsitesProps) {
+  const [modalOpen, setModalOpen] = useState(false);
+  const [name, setName] = useState('');
+  const [domain, setDomain] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Recharge link actions
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [snippetSite, setSnippetSite] = useState<WebsiteRecord | null>(null);
+  const [rotateTarget, setRotateTarget] = useState<WebsiteRecord | null>(null);
+  const [rotatingId, setRotatingId] = useState<string | null>(null);
+
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  const getRechargeUrl = (site: WebsiteRecord) =>
+    site.rechargeToken ? `${origin}/recharge/${site.rechargeToken}` : '';
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    try {
+      await addCustomerWebsite(user.uid, name, domain);
+      setName('');
+      setDomain('');
+      setModalOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ওয়েবসাইট যোগ করা যায়নি।');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setDeletingId(id);
+    try {
+      await deleteCustomerWebsite(id);
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const handleCopy = async (text: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(key);
+      setTimeout(() => setCopiedId(null), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleGenerateOrRotateToken = async (site: WebsiteRecord) => {
+    setRotatingId(site.id);
+    try {
+      await rotateWebsiteRechargeToken(site.id);
+      setRotateTarget(null);
+    } finally {
+      setRotatingId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">ওয়েবসাইটসমূহ</h1>
+        <button
+          type="button"
+          disabled={!user.isActive}
+          onClick={() => {
+            setError(null);
+            setModalOpen(true);
+          }}
+          className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center gap-2 hover:bg-[#0B564A] disabled:opacity-60 transition-colors cursor-pointer"
+        >
+          <Plus className="w-4 h-4" />
+          ওয়েবসাইট যোগ করুন
+        </button>
+      </div>
+
+      {websites.length === 0 ? (
+        <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-3">
+          <div className="w-12 h-12 rounded-2xl bg-[#EEF6F4] text-[#0E6B5C] mx-auto flex items-center justify-center">
+            <Globe className="w-6 h-6" />
+          </div>
+          <p className="text-base font-semibold text-[#122622]">এখনও কোনো ওয়েবসাইট যোগ করা হয়নি</p>
+          <p className="text-sm text-[#5A6A65]">
+            {hideRechargeLinks
+              ? 'আপনার নিজস্ব ওয়েবসাইট যুক্ত করলে প্রতিটি সাইট অনুযায়ী SMS ও রিপোর্ট আলাদা করে দেখতে পারবেন।'
+              : 'আপনার ওয়েবসাইট যুক্ত করলে প্রতিটি সাইটের জন্য একটি আলাদা SMS রিচার্জ লিংক ও বাটন কোড পাবেন।'}
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {websites.map((site) => {
+            const rechargeUrl = getRechargeUrl(site);
+            return (
+              <div
+                key={site.id}
+                className="card-surface p-5 border border-[#ECE5DA] space-y-4"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className="font-bold text-base text-[#122622] truncate">{site.name}</div>
+                    <div className="font-mono text-sm text-[#0E6B5C] truncate">{site.domain}</div>
+                    <div className="text-xs text-[#6B7A75] tabular-nums">
+                      যোগ হয়েছে: {formatDateOnly(site.createdAt)}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={deletingId === site.id}
+                    onClick={() => handleDelete(site.id)}
+                    aria-label={`${site.name} মুছে ফেলুন`}
+                    className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#8A3A3A] hover:bg-[#FDF2F2] transition-colors shrink-0 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Per-Website Recharge Link Box (Hidden in Single-User Edition mode) */}
+                {!hideRechargeLinks && (
+                <div className="pt-3 border-t border-[#F0EAE1] space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#3B4B46]">
+                      <Link2 className="w-3.5 h-3.5 text-[#0E6B5C]" />
+                      রিচার্জ লিংক (লগইন ছাড়াই রিচার্জ করা যাবে)
+                    </span>
+                  </div>
+
+                  {rechargeUrl ? (
+                    <>
+                      <input
+                        type="text"
+                        readOnly
+                        aria-label={`${site.name} রিচার্জ লিংক`}
+                        value={rechargeUrl}
+                        className="w-full min-h-[40px] px-3 py-1.5 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-xs text-[#2A3A35] select-all"
+                      />
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(rechargeUrl, `link_${site.id}`)}
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#0E6B5C] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#0B564A] cursor-pointer"
+                        >
+                          {copiedId === `link_${site.id}` ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          {copiedId === `link_${site.id}` ? 'কপি হয়েছে' : 'লিংক কপি করুন'}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setSnippetSite(site)}
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Code2 className="w-3.5 h-3.5" />
+                          HTML বাটন কোড
+                        </button>
+
+                        <a
+                          href={rechargeUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#0E6B5C] hover:bg-[#EEF6F4] inline-flex items-center gap-1"
+                        >
+                          খুলুন
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+
+                        <button
+                          type="button"
+                          disabled={rotatingId === site.id || !user.isActive}
+                          onClick={() => setRotateTarget(site)}
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold text-[#5A6A65] hover:text-[#122622] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          নতুন লিংক
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={rotatingId === site.id || !user.isActive}
+                      onClick={() => void handleGenerateOrRotateToken(site)}
+                      className="min-h-[40px] px-4 py-2 rounded-xl border border-[#0E6B5C]/30 text-[#0E6B5C] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#EEF6F4] cursor-pointer"
+                    >
+                      <Link2 className="w-4 h-4" />
+                      {rotatingId === site.id ? 'তৈরি হচ্ছে...' : 'রিচার্জ লিংক তৈরি করুন'}
+                    </button>
+                  )}
+                </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Add Website Popup */}
+      <Modal
+        open={modalOpen}
+        title="ওয়েবসাইট যোগ করুন"
+        onClose={() => !submitting && setModalOpen(false)}
+      >
+        <form onSubmit={handleAdd} className="space-y-4" noValidate>
+          <div className="space-y-1.5">
+            <label htmlFor="website-name" className="block text-sm font-medium text-[#2A3A35]">
+              ওয়েবসাইটের নাম
+            </label>
+            <input
+              id="website-name"
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="যেমন: আমার ই-কমার্স স্টোর"
+              maxLength={80}
+              required
+              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-[15px] focus:outline-none focus:border-[#0E6B5C]"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="website-domain" className="block text-sm font-medium text-[#2A3A35]">
+              ডোমেইন
+            </label>
+            <input
+              id="website-domain"
+              type="text"
+              value={domain}
+              onChange={(e) => setDomain(e.target.value)}
+              placeholder="myshopbd.com"
+              maxLength={120}
+              required
+              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm focus:outline-none focus:border-[#0E6B5C]"
+            />
+          </div>
+
+          {error && (
+            <div role="alert" className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3.5 py-2.5 text-sm text-[#9B1C1C]">
+              {error}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-3 pt-2">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => setModalOpen(false)}
+              className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#3B4B46] hover:bg-[#FAF6F0] cursor-pointer"
+            >
+              বাতিল
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+            >
+              {submitting ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* HTML Button Embed Snippet Modal */}
+      <Modal
+        open={Boolean(snippetSite)}
+        title="ওয়েবসাইটে বসানোর রিচার্জ বাটন কোড"
+        onClose={() => setSnippetSite(null)}
+      >
+        {snippetSite && (
+          <div className="space-y-4">
+            <p className="text-sm text-[#4E5E59] leading-relaxed">
+              এই HTML কোডটি আপনার ওয়েবসাইটের অ্যাডমিন প্যানেলে বসালে সেখান থেকেই এক ক্লিকে <strong>{snippetSite.name}</strong>-এর SMS রিচার্জ করা যাবে।
+            </p>
+            <pre className="p-3.5 rounded-xl bg-[#122622] text-[#EEF6F4] text-xs overflow-x-auto whitespace-pre-wrap break-all">
+              <code>{buildRechargeButtonSnippet(getRechargeUrl(snippetSite), snippetSite.name)}</code>
+            </pre>
+            <div className="flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setSnippetSite(null)}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              >
+                বন্ধ করুন
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCopy(
+                    buildRechargeButtonSnippet(getRechargeUrl(snippetSite), snippetSite.name),
+                    `snip_${snippetSite.id}`
+                  )
+                }
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {copiedId === `snip_${snippetSite.id}` ? (
+                  <Check className="w-4 h-4" />
+                ) : (
+                  <Copy className="w-4 h-4" />
+                )}
+                {copiedId === `snip_${snippetSite.id}` ? 'কপি হয়েছে' : 'কোড কপি করুন'}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Rotate Recharge Token Confirmation Modal */}
+      <Modal
+        open={Boolean(rotateTarget)}
+        title="নতুন রিচার্জ লিংক তৈরি করবেন?"
+        onClose={() => !rotatingId && setRotateTarget(null)}
+      >
+        {rotateTarget && (
+          <div className="space-y-5">
+            <div className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] p-4 flex items-start gap-3 text-sm text-[#8A5A00]">
+              <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+              <p className="leading-relaxed">
+                নতুন লিংক তৈরি করলে <strong>{rotateTarget.name}</strong>-এর পুরোনো রিচার্জ লিংকটি সাথে সাথেই অকার্যকর হয়ে যাবে।
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={Boolean(rotatingId)}
+                onClick={() => setRotateTarget(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              >
+                বাতিল
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(rotatingId)}
+                onClick={() => void handleGenerateOrRotateToken(rotateTarget)}
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+              >
+                {rotatingId ? 'তৈরি হচ্ছে...' : 'হ্যাঁ, নতুন লিংক তৈরি করুন'}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}

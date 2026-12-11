@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Hind Siliguri", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-serif: "Noto Serif Bengali", Georgia, serif;
+  --color-teal-primary: #0E6B5C;
+  --color-teal-hover: #0B564A;
+  --color-teal-soft: #EEF6F4;
+  --color-marigold: #E9A426;
+  --color-marigold-dark: #A66E0A;
+  --color-ivory: #FAF6F0;
+}
+
+:root {
+  --brand-primary: #0E6B5C;
+  --brand-hover: #0B564A;
+  --brand-soft: #EEF6F4;
+}
+
+@layer base {
+  html {
+    font-family: "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;
+    scroll-behavior: smooth;
+    background-color: #FAF6F0;
+    color: #1A2421;
+  }
+
+  h1, h2, .font-heading {
+    font-family: "Noto Serif Bengali", Georgia, serif;
+    text-wrap: balance;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.card-surface {
+  background-color: #FFFFFF;
+  border-radius: 16px;
+  box-shadow: 0 2px 12px rgba(14, 107, 92, 0.06);
+}
+
+/* Dynamic brand accent utilities backed by CSS variables (Deep Teal default) */
+.brand-bg {
+  background-color: var(--brand-primary);
+}
+.brand-bg:hover {
+  background-color: var(--brand-hover);
+}
+.brand-text {
+  color: var(--brand-primary);
+}
+.brand-soft-bg {
+  background-color: var(--brand-soft);
+}
+.brand-border {
+  border-color: var(--brand-primary);
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background-color: #FFFFFF !important;
+  }
+}
+

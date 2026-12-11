@@ -1,0 +1,1337 @@
+import crypto from 'node:crypto';
+import type { Express, Request, Response } from 'express';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+  type Firestore,
+} from 'firebase/firestore';
+import { DEFAULT_SIM_ALERT_SETTINGS } from '../config/appConfig';
+import type { AdminAuditCategory } from '../types/models';
+import type { ExtendedSmsStatus } from '../utils/gatewayRules';
+import {
+  computeCampaignBalancePlan,
+  DEFAULT_PUBLIC_SITE_CONTENT,
+  evaluateOwnerAlertConditions,
+  parseDhakaDateTimeToUtcMs,
+  prepareCampaignRecipients,
+  summarizeCampaignProgressFromMessages,
+  validateScheduleFutureMs,
+  type BasicContactInfo,
+  type CampaignStatusType,
+  type FaqItem,
+} from '../utils/prompt05Rules';
+import {
+  evaluateSingleUserSendOnServer,
+  getEditionModeAndOwner,
+  type BackendSvcContext,
+} from './licenceAndBrandingRoutes';
+
+function randomDocId(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(10).toString('hex')}`;
+}
+
+function toMillisSafe(ts: unknown): number | null {
+  if (!ts) return null;
+  if (ts instanceof Timestamp) return ts.toMillis();
+  if (
+    typeof ts === 'object' &&
+    'toMillis' in ts &&
+    typeof (ts as { toMillis: unknown }).toMillis === 'function'
+  ) {
+    return (ts as { toMillis: () => number }).toMillis();
+  }
+  return null;
+}
+
+export const DEFAULT_OWNER_ALERT_RULES = {
+  offlineMinutesThreshold: 15,
+  failureSpikePerHourThreshold: 20,
+  licenceExpiryWarningDays: 7,
+};
+
+// =============================================================================
+// Shared Helpers: Unified Admin Audit Log, Campaign Progress Sync & Owner Alerts
+// =============================================================================
+
+export async function writeAdminAudit(
+  db: Firestore,
+  entry: {
+    category: AdminAuditCategory;
+    action: string;
+    detailBn: string;
+    reason?: string | null;
+    targetId?: string | null;
+    adminUid: string;
+    adminName: string;
+    adminEmail: string;
+  }
+): Promise<void> {
+  try {
+    const auditId = randomDocId('aud');
+    await setDoc(doc(db, 'adminAudits', auditId), {
+      category: entry.category,
+      action: entry.action.slice(0, 80),
+      detailBn: entry.detailBn.slice(0, 400),
+      reason: entry.reason ? entry.reason.slice(0, 240) : null,
+      targetId: entry.targetId ? entry.targetId.slice(0, 128) : null,
+      adminUid: entry.adminUid,
+      adminName: entry.adminName.slice(0, 100),
+      adminEmail: entry.adminEmail.slice(0, 160),
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Audit write should never crash primary operations
+  }
+}
+
+export async function syncCampaignProgressById(db: Firestore, campaignId: string): Promise<void> {
+  if (!campaignId) return;
+  try {
+    const campRef = doc(db, 'campaigns', campaignId);
+    const campSnap = await getDoc(campRef);
+    if (!campSnap.exists()) return;
+    const campData = campSnap.data();
+    const curStatus = String(campData.status) as CampaignStatusType;
+    if (curStatus === 'scheduled' || curStatus === 'cancelled' || curStatus === 'failed_to_queue') {
+      return;
+    }
+
+    const msgSnap = await getDocs(
+      query(collection(db, 'messages'), where('campaignId', '==', campaignId), limit(600))
+    );
+    if (msgSnap.empty) return;
+
+    const summary = summarizeCampaignProgressFromMessages(
+      msgSnap.docs.map((d) => ({ status: d.data().status as ExtendedSmsStatus })),
+      curStatus
+    );
+
+    await updateDoc(campRef, {
+      pendingCount: summary.pendingCount,
+      sentCount: summary.sentCount,
+      deliveredCount: summary.deliveredCount,
+      failedCount: summary.failedCount,
+      status: summary.nextStatus,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function evaluateAndSyncOwnerAlerts(
+  db: Firestore,
+  nowMs: number = Date.now()
+): Promise<number> {
+  // Load alert rules
+  let rules = { ...DEFAULT_OWNER_ALERT_RULES };
+  try {
+    const ruleSnap = await getDoc(doc(db, 'settings', 'ownerAlertRules'));
+    if (ruleSnap.exists()) {
+      const d = ruleSnap.data();
+      rules = {
+        offlineMinutesThreshold:
+          typeof d.offlineMinutesThreshold === 'number' && d.offlineMinutesThreshold >= 1
+            ? Math.floor(d.offlineMinutesThreshold)
+            : DEFAULT_OWNER_ALERT_RULES.offlineMinutesThreshold,
+        failureSpikePerHourThreshold:
+          typeof d.failureSpikePerHourThreshold === 'number' && d.failureSpikePerHourThreshold >= 1
+            ? Math.floor(d.failureSpikePerHourThreshold)
+            : DEFAULT_OWNER_ALERT_RULES.failureSpikePerHourThreshold,
+        licenceExpiryWarningDays:
+          typeof d.licenceExpiryWarningDays === 'number' && d.licenceExpiryWarningDays >= 1
+            ? Math.floor(d.licenceExpiryWarningDays)
+            : DEFAULT_OWNER_ALERT_RULES.licenceExpiryWarningDays,
+      };
+    }
+  } catch {
+    // Use defaults
+  }
+
+  let simThresholds = {
+    thresholdHigh: DEFAULT_SIM_ALERT_SETTINGS.thresholdHigh,
+    thresholdMedium: DEFAULT_SIM_ALERT_SETTINGS.thresholdMedium,
+    thresholdLow: DEFAULT_SIM_ALERT_SETTINGS.thresholdLow,
+  };
+  try {
+    const simSnap = await getDoc(doc(db, 'settings', 'simAlerts'));
+    if (simSnap.exists()) {
+      const sd = simSnap.data();
+      simThresholds = {
+        thresholdHigh:
+          typeof sd.thresholdHigh === 'number' ? sd.thresholdHigh : simThresholds.thresholdHigh,
+        thresholdMedium:
+          typeof sd.thresholdMedium === 'number' ? sd.thresholdMedium : simThresholds.thresholdMedium,
+        thresholdLow:
+          typeof sd.thresholdLow === 'number' ? sd.thresholdLow : simThresholds.thresholdLow,
+      };
+    }
+  } catch {
+    // Use defaults
+  }
+
+  const edition = await getEditionModeAndOwner(db);
+
+  const [devSnap, usersSnap, stockSnap, msgSnap, purSnap, licSnap, campSnap, existingAlertSnap] =
+    await Promise.all([
+      getDocs(query(collection(db, 'gatewayDevices'), limit(50))),
+      getDocs(query(collection(db, 'users'), limit(200))),
+      getDocs(query(collection(db, 'simStock'), limit(100))),
+      getDocs(query(collection(db, 'messages'), where('status', '==', 'failed'), limit(150))),
+      getDocs(
+        query(collection(db, 'purchases'), where('status', '==', 'amount_mismatch'), limit(50))
+      ),
+      getDocs(query(collection(db, 'licences'), where('status', '==', 'active'), limit(100))),
+      getDocs(
+        query(collection(db, 'campaigns'), where('status', '==', 'failed_to_queue'), limit(50))
+      ),
+      getDocs(query(collection(db, 'ownerAlerts'), where('status', '==', 'active'), limit(100))),
+    ]);
+
+  const devices = devSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      uid: d.id,
+      deviceName: String(data.deviceName || 'Gateway Phone'),
+      status: (data.status === 'disconnected' ? 'disconnected' : 'active') as
+        | 'active'
+        | 'disconnected',
+      lastSeenAtMs: toMillisSafe(data.lastSeenAt),
+      sims: Array.isArray(data.sims)
+        ? data.sims.map((s: { bundleRemaining?: unknown }) => ({
+            bundleRemaining: typeof s?.bundleRemaining === 'number' ? s.bundleRemaining : 0,
+          }))
+        : [],
+    };
+  });
+
+  const totalCreditsSold = usersSnap.docs
+    .filter((d) => d.data().role === 'customer')
+    .reduce((sum, d) => sum + Number(d.data().totalCreditsGiven || 0), 0);
+
+  const manualSimStockRemaining = stockSnap.docs.reduce((sum, d) => {
+    const data = d.data();
+    const bought = Number(data.totalSmsBought || 0);
+    const sent = Number(data.sentSmsCount || 0);
+    return sum + Math.max(0, bought - sent);
+  }, 0);
+
+  const oneHourAgoMs = nowMs - 60 * 60 * 1000;
+  const recentMessagesLastHour = msgSnap.docs
+    .filter((d) => {
+      const refMs = toMillisSafe(d.data().failedAt) ?? toMillisSafe(d.data().createdAt);
+      return refMs !== null && refMs >= oneHourAgoMs;
+    })
+    .map((d) => ({ status: d.data().status as ExtendedSmsStatus }));
+
+  const mismatchPurchases = purSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      id: d.id,
+      reference: String(data.reference || d.id),
+      userName: String(data.userName || 'গ্রাহক'),
+      amountBdt: Number(data.amountBdt || 0),
+      paidAmountBdt: typeof data.paidAmountBdt === 'number' ? data.paidAmountBdt : null,
+    };
+  });
+
+  const licences = licSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      id: d.id,
+      buyerName: String(data.buyerName || ''),
+      boundDomain: String(data.boundDomain || ''),
+      status: (data.status === 'revoked' ? 'revoked' : 'active') as 'active' | 'revoked',
+      isLifetime: Boolean(data.isLifetime),
+      expiresAtMs: toMillisSafe(data.expiresAt),
+    };
+  });
+
+  const failedScheduledCampaigns = campSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      id: d.id,
+      name: String(data.name || 'ক্যাম্পেইন'),
+      failureReason: typeof data.failureReason === 'string' ? data.failureReason : null,
+    };
+  });
+
+  const evaluated = evaluateOwnerAlertConditions({
+    nowMs,
+    editionMode: edition.mode,
+    offlineMinutesThreshold: rules.offlineMinutesThreshold,
+    failureSpikePerHourThreshold: rules.failureSpikePerHourThreshold,
+    licenceExpiryWarningDays: rules.licenceExpiryWarningDays,
+    simThresholds,
+    devices,
+    totalCreditsSold,
+    manualSimStockRemaining,
+    recentMessagesLastHour,
+    mismatchPurchases,
+    licences,
+    failedScheduledCampaigns,
+  });
+
+  const activeByConditionKey = new Map<string, { id: string; messageBn: string; severity: string }>();
+  for (const d of existingAlertSnap.docs) {
+    const data = d.data();
+    const key = String(data.conditionKey || '');
+    if (key) {
+      activeByConditionKey.set(key, {
+        id: d.id,
+        messageBn: String(data.messageBn || ''),
+        severity: String(data.severity || 'warning'),
+      });
+    }
+  }
+
+  const nextConditionKeys = new Set(evaluated.map((e) => e.conditionKey));
+  const batch = writeBatch(db);
+  let writes = 0;
+
+  // Resolve cleared alerts automatically
+  for (const [condKey, existing] of activeByConditionKey.entries()) {
+    if (!nextConditionKeys.has(condKey)) {
+      batch.update(doc(db, 'ownerAlerts', existing.id), {
+        status: 'resolved',
+        resolvedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      writes += 1;
+    }
+  }
+
+  // Upsert 1 active alert per conditionKey
+  for (const cond of evaluated) {
+    const existing = activeByConditionKey.get(cond.conditionKey);
+    if (existing) {
+      if (existing.messageBn !== cond.messageBn || existing.severity !== cond.severity) {
+        batch.update(doc(db, 'ownerAlerts', existing.id), {
+          severity: cond.severity,
+          titleBn: cond.titleBn,
+          messageBn: cond.messageBn,
+          targetTab: cond.targetTab,
+          updatedAt: serverTimestamp(),
+        });
+        writes += 1;
+      }
+    } else {
+      const alertId = randomDocId('oa');
+      batch.set(doc(db, 'ownerAlerts', alertId), {
+        conditionKey: cond.conditionKey,
+        type: cond.type,
+        severity: cond.severity,
+        titleBn: cond.titleBn,
+        messageBn: cond.messageBn,
+        targetTab: cond.targetTab,
+        status: 'active',
+        isRead: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        resolvedAt: null,
+      });
+      writes += 1;
+    }
+  }
+
+  if (writes > 0) {
+    await batch.commit();
+  }
+
+  return evaluated.length;
+}
+
+// =============================================================================
+// Campaign Queuing Helper (Used by both "Now" and Scheduled Execution)
+// =============================================================================
+
+async function queueCampaignMessages(params: {
+  db: Firestore;
+  svcUid: string;
+  campaignId: string;
+  campaignName: string;
+  userId: string;
+  userName: string;
+  recipients: Array<{
+    phone: string;
+    renderedText: string;
+    encoding: 'gsm' | 'unicode';
+    charCount: number;
+    parts: number;
+  }>;
+}): Promise<void> {
+  const { db, campaignId, campaignName, userId, userName, recipients } = params;
+
+  // Write messages in chunks <= 400 per Firestore batch
+  const chunkSize = 400;
+  for (let i = 0; i < recipients.length; i += chunkSize) {
+    const slice = recipients.slice(i, i + chunkSize);
+    const batch = writeBatch(db);
+    for (const r of slice) {
+      const msgId = randomDocId('msg');
+      batch.set(doc(db, 'messages', msgId), {
+        userId,
+        userName,
+        websiteId: null,
+        websiteName: null,
+        campaignId,
+        campaignName,
+        smsType: 'campaign',
+        source: 'panel',
+        priority: 'normal',
+        recipient: r.phone,
+        text: r.renderedText,
+        encoding: r.encoding,
+        charCount: r.charCount,
+        parts: r.parts,
+        status: 'pending',
+        refunded: false,
+        stuckReturnCount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  }
+
+  // Update user.totalPending cleanly
+  const userRef = doc(db, 'users', userId);
+  await runTransaction(db, async (tx) => {
+    const uSnap = await tx.get(userRef);
+    if (!uSnap.exists()) return;
+    const curPending = Number(uSnap.data().totalPending || 0);
+    tx.update(userRef, {
+      totalPending: curPending + recipients.length,
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  await updateDoc(doc(db, 'campaigns', campaignId), {
+    status: 'running',
+    pendingCount: recipients.length,
+    queuedAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+let schedulerRunning = false;
+
+export async function processDueScheduledCampaigns(
+  getBackendService: () => Promise<BackendSvcContext>
+): Promise<number> {
+  if (schedulerRunning) return 0;
+  schedulerRunning = true;
+
+  try {
+    const { db, uid: svcUid } = await getBackendService();
+    const nowMs = Date.now();
+    const schedSnap = await getDocs(
+      query(collection(db, 'campaigns'), where('status', '==', 'scheduled'), limit(30))
+    );
+    if (schedSnap.empty) return 0;
+
+    let processed = 0;
+
+    for (const docSnap of schedSnap.docs) {
+      const data = docSnap.data();
+      const scheduledAtMs = typeof data.scheduledAtMs === 'number' ? data.scheduledAtMs : null;
+      if (!scheduledAtMs || scheduledAtMs > nowMs) continue;
+
+      const campRef = doc(db, 'campaigns', docSnap.id);
+
+      // Atomically claim scheduled -> queuing
+      const claimed = await runTransaction(db, async (tx) => {
+        const fresh = await tx.get(campRef);
+        if (!fresh.exists()) return null;
+        const fd = fresh.data();
+        if (fd.status !== 'scheduled') return null;
+        tx.update(campRef, {
+          status: 'queuing',
+          updatedAt: serverTimestamp(),
+        });
+        return fd;
+      });
+
+      if (!claimed) continue;
+
+      const userId = String(claimed.userId || '');
+      const userName = String(claimed.userName || 'গ্রাহক');
+      const campaignName = String(claimed.name || 'ক্যাম্পেইন');
+      const singleUserMode = Boolean(claimed.singleUserMode);
+      const reservedParts = Number(claimed.reservedParts || 0);
+      const recipients = Array.isArray(claimed.recipientsSnapshot)
+        ? (claimed.recipientsSnapshot as Array<{
+            phone: string;
+            renderedText: string;
+            encoding: 'gsm' | 'unicode';
+            charCount: number;
+            parts: number;
+          }>)
+        : [];
+
+      try {
+        if (singleUserMode) {
+          const gate = await evaluateSingleUserSendOnServer(db, userId, 'super_admin');
+          if (!gate.allowed) {
+            throw new Error(gate.reasonBn || 'SIM বান্ডেল শেষ থাকায় শিডিউল ক্যাম্পেইন কিউ করা যায়নি।');
+          }
+        }
+
+        if (recipients.length === 0) {
+          throw new Error('প্রাপকের তালিকা খালি।');
+        }
+
+        await queueCampaignMessages({
+          db,
+          svcUid,
+          campaignId: docSnap.id,
+          campaignName,
+          userId,
+          userName,
+          recipients,
+        });
+        processed += 1;
+      } catch (err) {
+        const reason =
+          err instanceof Error ? err.message : 'শিডিউল করা ক্যাম্পেইন কিউ করা সম্ভব হয়নি।';
+
+        // Refund reserved wallet parts if Provider mode
+        await runTransaction(db, async (tx) => {
+          const fresh = await tx.get(campRef);
+          if (!fresh.exists()) return;
+          const userRef = doc(db, 'users', userId);
+          const uSnap = await tx.get(userRef);
+
+          tx.update(campRef, {
+            status: 'failed_to_queue',
+            failureReason: reason.slice(0, 240),
+            reservedParts: 0,
+            updatedAt: serverTimestamp(),
+          });
+
+          if (!singleUserMode && reservedParts > 0 && uSnap.exists()) {
+            const curBal = Number(uSnap.data().smsBalance || 0);
+            const nextBal = curBal + reservedParts;
+            tx.update(userRef, {
+              smsBalance: nextBal,
+              updatedAt: serverTimestamp(),
+            });
+            tx.set(doc(db, 'wallets', userId, 'ledger', randomDocId('ref')), {
+              userId,
+              type: 'credit',
+              amount: reservedParts,
+              balanceAfter: nextBal,
+              reason: `শিডিউল ক্যাম্পেইন ব্যর্থ ফেরত: ${campaignName}`,
+              createdBy: svcUid,
+              createdAt: serverTimestamp(),
+            });
+          }
+        }).catch(() => {});
+
+        await evaluateAndSyncOwnerAlerts(db).catch(() => {});
+      }
+    }
+
+    return processed;
+  } catch {
+    return 0;
+  } finally {
+    schedulerRunning = false;
+  }
+}
+
+// =============================================================================
+// Route Registration
+// =============================================================================
+
+export function registerPrompt05Routes(params: {
+  app: Express;
+  getBackendService: () => Promise<BackendSvcContext>;
+  verifyCustomerBearerToken: (idToken: string) => Promise<{ uid: string; email: string } | null>;
+  verifySuperAdminBearerToken: (idToken: string) => Promise<{ uid: string; email: string } | null>;
+}): void {
+  const { app, getBackendService, verifyCustomerBearerToken, verifySuperAdminBearerToken } = params;
+
+  const extractBearer = (req: Request): string => {
+    const authHeader = req.header('Authorization') ?? '';
+    return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  };
+
+  async function resolveUserName(db: Firestore, uid: string, fallback: string): Promise<string> {
+    try {
+      const snap = await getDoc(doc(db, 'users', uid));
+      if (snap.exists() && typeof snap.data().name === 'string' && snap.data().name.trim()) {
+        return snap.data().name.trim();
+      }
+    } catch {
+      // Fallback
+    }
+    return fallback;
+  }
+
+  async function loadAccountContacts(db: Firestore, uid: string): Promise<BasicContactInfo[]> {
+    const snap = await getDocs(
+      query(collection(db, 'contacts'), where('userId', '==', uid), limit(1000))
+    );
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        name: String(data.name || ''),
+        phone: String(data.phone || ''),
+        groupIds: Array.isArray(data.groupIds) ? data.groupIds.map(String) : [],
+        optedOut: Boolean(data.optedOut),
+      };
+    });
+  }
+
+  async function authenticateCampaignUser(
+    req: Request,
+    res: Response
+  ): Promise<{ uid: string; email: string; role: 'customer' | 'super_admin' } | null> {
+    const token = extractBearer(req);
+    if (!token) {
+      res.status(401).json({ ok: false, errorCode: 'UNAUTHORIZED', message: 'আগে লগইন করুন।' });
+      return null;
+    }
+
+    const admin = await verifySuperAdminBearerToken(token);
+    if (admin) {
+      return { ...admin, role: 'super_admin' };
+    }
+
+    const cust = await verifyCustomerBearerToken(token);
+    if (!cust) {
+      res.status(401).json({ ok: false, errorCode: 'UNAUTHORIZED', message: 'লগইন সেশন সঠিক নয়।' });
+      return null;
+    }
+    return { ...cust, role: 'customer' };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1. CAMPAIGNS — CREATE (NOW OR SCHEDULED IN ASIA/DHAKA)
+  // ---------------------------------------------------------------------------
+  app.post('/api/campaigns', async (req, res) => {
+    const actor = await authenticateCampaignUser(req, res);
+    if (!actor) return;
+
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 100) : '';
+    const messageBody = typeof req.body?.messageBody === 'string' ? req.body.messageBody : '';
+    const templateId =
+      typeof req.body?.templateId === 'string' && req.body.templateId.trim()
+        ? req.body.templateId.trim().slice(0, 128)
+        : null;
+    const selectedGroupIds: string[] = Array.isArray(req.body?.selectedGroupIds)
+      ? req.body.selectedGroupIds.map(String).slice(0, 50)
+      : [];
+    const selectedContactIds: string[] = Array.isArray(req.body?.selectedContactIds)
+      ? req.body.selectedContactIds.map(String).slice(0, 500)
+      : [];
+    const pastedNumbersText =
+      typeof req.body?.pastedNumbersText === 'string' ? req.body.pastedNumbersText.slice(0, 20000) : '';
+    const mode = req.body?.mode === 'scheduled' ? 'scheduled' : 'now';
+    const scheduleDate = typeof req.body?.scheduleDate === 'string' ? req.body.scheduleDate : '';
+    const scheduleTime = typeof req.body?.scheduleTime === 'string' ? req.body.scheduleTime : '';
+
+    if (!name) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_NAME', message: 'ক্যাম্পেইনের নাম লিখুন।' });
+      return;
+    }
+
+    let scheduledAtMs: number | null = null;
+    if (mode === 'scheduled') {
+      scheduledAtMs = parseDhakaDateTimeToUtcMs(scheduleDate, scheduleTime);
+      const schedCheck = validateScheduleFutureMs(scheduledAtMs);
+      if (!schedCheck.valid) {
+        res.status(400).json({
+          ok: false,
+          errorCode: 'INVALID_SCHEDULE',
+          message: schedCheck.reasonBn || 'সঠিক শিডিউল সময় নির্বাচন করুন।',
+        });
+        return;
+      }
+    }
+
+    try {
+      const { db, uid: svcUid } = await getBackendService();
+      const edition = await getEditionModeAndOwner(db);
+
+      if (edition.mode === 'single_user' && actor.role !== 'super_admin') {
+        res.status(403).json({
+          ok: false,
+          errorCode: 'SINGLE_USER_BLOCKED',
+          message: 'Single-User মোডে সাধারণ গ্রাহকের ক্যাম্পেইন পাঠানো বন্ধ আছে।',
+        });
+        return;
+      }
+
+      const singleUserOwnerMode = edition.mode === 'single_user' && actor.role === 'super_admin';
+
+      if (singleUserOwnerMode && mode === 'now') {
+        const gate = await evaluateSingleUserSendOnServer(db, actor.uid, 'super_admin');
+        if (!gate.allowed) {
+          res.status(403).json({
+            ok: false,
+            errorCode: gate.errorCode || 'SEND_BLOCKED',
+            message: gate.reasonBn || 'এই মুহূর্তে SMS পাঠানো বন্ধ আছে।',
+          });
+          return;
+        }
+      }
+
+      const allContacts = await loadAccountContacts(db, actor.uid);
+      const groupSet = new Set(selectedGroupIds);
+      const contactSet = new Set(selectedContactIds);
+
+      const selectedContacts = allContacts.filter(
+        (c) => contactSet.has(c.id) || c.groupIds.some((gid) => groupSet.has(gid))
+      );
+
+      const prep = prepareCampaignRecipients({
+        selectedContacts,
+        pastedNumbersText,
+        allAccountContacts: allContacts,
+        messageBody,
+      });
+
+      if (!prep.valid) {
+        res.status(400).json({
+          ok: false,
+          errorCode: 'INVALID_CAMPAIGN',
+          message: prep.errorBn || 'ক্যাম্পেইনের তথ্য সঠিক নয়।',
+        });
+        return;
+      }
+
+      const campaignId = randomDocId('cmp');
+      const campRef = doc(db, 'campaigns', campaignId);
+      const userRef = doc(db, 'users', actor.uid);
+      const ledgerRef = doc(db, 'wallets', actor.uid, 'ledger', randomDocId('cmp'));
+
+      const txOutcome = await runTransaction(db, async (tx) => {
+        const uSnap = await tx.get(userRef);
+        if (!uSnap.exists()) {
+          return { ok: false as const, status: 404, message: 'ব্যবহারকারীর অ্যাকাউন্ট পাওয়া যায়নি।' };
+        }
+        const uData = uSnap.data();
+        if (!uData.isActive) {
+          return { ok: false as const, status: 403, message: 'আপনার অ্যাকাউন্ট নিষ্ক্রিয় রয়েছে।' };
+        }
+
+        const currentBalance = Number(uData.smsBalance || 0);
+        const plan = computeCampaignBalancePlan({
+          currentBalance,
+          previousReservedParts: 0,
+          nextTotalParts: prep.totalParts,
+          singleUserMode: singleUserOwnerMode,
+        });
+
+        if (!plan.allowed) {
+          return {
+            ok: false as const,
+            status: 402,
+            message: plan.reasonBn || 'পর্যাপ্ত SMS ব্যালেন্স নেই।',
+          };
+        }
+
+        const userName = String(uData.name || actor.email);
+
+        if (!singleUserOwnerMode && plan.balanceDelta > 0) {
+          tx.update(userRef, {
+            smsBalance: plan.balanceAfter,
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(ledgerRef, {
+            userId: actor.uid,
+            type: 'debit',
+            amount: plan.balanceDelta,
+            balanceAfter: plan.balanceAfter,
+            reason:
+              mode === 'scheduled'
+                ? `শিডিউল ক্যাম্পেইন রিজার্ভ: ${name} (${prep.uniqueValidCount} প্রাপক)`
+                : `ক্যাম্পেইন: ${name} (${prep.uniqueValidCount} প্রাপক)`,
+            createdBy: svcUid,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        tx.set(campRef, {
+          userId: actor.uid,
+          userName,
+          name,
+          templateId,
+          messageBody: messageBody.trim(),
+          selectedGroupIds,
+          selectedContactIds,
+          pastedNumbersText,
+          mode,
+          status: mode === 'scheduled' ? 'scheduled' : 'queuing',
+          singleUserMode: singleUserOwnerMode,
+          totalRecipients: prep.uniqueValidCount,
+          optedOutExcludedCount: prep.optedOutExcludedCount,
+          duplicatesRemoved: prep.duplicatesRemoved,
+          totalParts: prep.totalParts,
+          reservedParts: singleUserOwnerMode ? 0 : prep.totalParts,
+          pendingCount: mode === 'now' ? prep.uniqueValidCount : 0,
+          sentCount: 0,
+          deliveredCount: 0,
+          failedCount: 0,
+          scheduledAtMs,
+          queuedAt: null,
+          cancelledAt: null,
+          failureReason: null,
+          recipientsSnapshot: prep.perRecipient.map((r) => ({
+            phone: r.phone,
+            name: r.name,
+            renderedText: r.renderedText,
+            encoding: r.encoding,
+            charCount: r.charCount,
+            parts: r.parts,
+          })),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        return { ok: true as const, userName };
+      });
+
+      if (!txOutcome.ok) {
+        res.status(txOutcome.status).json({
+          ok: false,
+          errorCode: 'CAMPAIGN_REJECTED',
+          message: txOutcome.message,
+        });
+        return;
+      }
+
+      if (mode === 'now') {
+        await queueCampaignMessages({
+          db,
+          svcUid,
+          campaignId,
+          campaignName: name,
+          userId: actor.uid,
+          userName: txOutcome.userName,
+          recipients: prep.perRecipient,
+        });
+      }
+
+      res.status(201).json({
+        ok: true,
+        campaignId,
+        status: mode === 'scheduled' ? 'scheduled' : 'running',
+        totalRecipients: prep.uniqueValidCount,
+        totalParts: prep.totalParts,
+        optedOutExcludedCount: prep.optedOutExcludedCount,
+        message:
+          mode === 'scheduled'
+            ? 'ক্যাম্পেইনটি নির্ধারিত বাংলাদেশ সময়ের জন্য শিডিউল করা হয়েছে।'
+            : `ক্যাম্পেইনটি শুরু হয়েছে এবং ${prep.uniqueValidCount}টি SMS কিউতে "অপেক্ষমাণ" অবস্থায় যোগ হয়েছে।`,
+      });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'CAMPAIGN_CREATE_FAILED',
+        message: 'ক্যাম্পেইন তৈরি করা সম্ভব হয়নি।',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 2. CAMPAIGNS — EDIT SCHEDULED CAMPAIGN
+  // ---------------------------------------------------------------------------
+  app.put('/api/campaigns/:id', async (req, res) => {
+    const actor = await authenticateCampaignUser(req, res);
+    if (!actor) return;
+
+    const campaignId = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(campaignId)) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_ID', message: 'সঠিক ক্যাম্পেইন ID নয়।' });
+      return;
+    }
+
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 100) : '';
+    const messageBody = typeof req.body?.messageBody === 'string' ? req.body.messageBody : '';
+    const templateId =
+      typeof req.body?.templateId === 'string' && req.body.templateId.trim()
+        ? req.body.templateId.trim().slice(0, 128)
+        : null;
+    const selectedGroupIds: string[] = Array.isArray(req.body?.selectedGroupIds)
+      ? req.body.selectedGroupIds.map(String).slice(0, 50)
+      : [];
+    const selectedContactIds: string[] = Array.isArray(req.body?.selectedContactIds)
+      ? req.body.selectedContactIds.map(String).slice(0, 500)
+      : [];
+    const pastedNumbersText =
+      typeof req.body?.pastedNumbersText === 'string' ? req.body.pastedNumbersText.slice(0, 20000) : '';
+    const scheduleDate = typeof req.body?.scheduleDate === 'string' ? req.body.scheduleDate : '';
+    const scheduleTime = typeof req.body?.scheduleTime === 'string' ? req.body.scheduleTime : '';
+
+    if (!name) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_NAME', message: 'ক্যাম্পেইনের নাম লিখুন।' });
+      return;
+    }
+
+    const scheduledAtMs = parseDhakaDateTimeToUtcMs(scheduleDate, scheduleTime);
+    const schedCheck = validateScheduleFutureMs(scheduledAtMs);
+    if (!schedCheck.valid) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_SCHEDULE',
+        message: schedCheck.reasonBn || 'সঠিক শিডিউল সময় নির্বাচন করুন।',
+      });
+      return;
+    }
+
+    try {
+      const { db, uid: svcUid } = await getBackendService();
+      const allContacts = await loadAccountContacts(db, actor.uid);
+      const groupSet = new Set(selectedGroupIds);
+      const contactSet = new Set(selectedContactIds);
+      const selectedContacts = allContacts.filter(
+        (c) => contactSet.has(c.id) || c.groupIds.some((gid) => groupSet.has(gid))
+      );
+
+      const prep = prepareCampaignRecipients({
+        selectedContacts,
+        pastedNumbersText,
+        allAccountContacts: allContacts,
+        messageBody,
+      });
+
+      if (!prep.valid) {
+        res.status(400).json({
+          ok: false,
+          errorCode: 'INVALID_CAMPAIGN',
+          message: prep.errorBn || 'ক্যাম্পেইনের তথ্য সঠিক নয়।',
+        });
+        return;
+      }
+
+      const campRef = doc(db, 'campaigns', campaignId);
+      const userRef = doc(db, 'users', actor.uid);
+      const ledgerRef = doc(db, 'wallets', actor.uid, 'ledger', randomDocId('ced'));
+
+      const txRes = await runTransaction(db, async (tx) => {
+        const [campSnap, uSnap] = await Promise.all([tx.get(campRef), tx.get(userRef)]);
+        if (!campSnap.exists()) {
+          return { ok: false as const, status: 404, message: 'ক্যাম্পেইন পাওয়া যায়নি।' };
+        }
+        const camp = campSnap.data();
+        if (camp.userId !== actor.uid) {
+          return { ok: false as const, status: 403, message: 'অনুমোদিত নয়।' };
+        }
+        if (camp.status !== 'scheduled') {
+          return {
+            ok: false as const,
+            status: 400,
+            message: 'শুধুমাত্র নির্ধারিত (শিডিউলড) ক্যাম্পেইন সম্পাদনা করা যাবে।',
+          };
+        }
+
+        const singleUserMode = Boolean(camp.singleUserMode);
+        const prevReserved = Number(camp.reservedParts || 0);
+        const currentBalance = uSnap.exists() ? Number(uSnap.data().smsBalance || 0) : 0;
+
+        const plan = computeCampaignBalancePlan({
+          currentBalance,
+          previousReservedParts: prevReserved,
+          nextTotalParts: prep.totalParts,
+          singleUserMode,
+        });
+
+        if (!plan.allowed) {
+          return { ok: false as const, status: 402, message: plan.reasonBn || 'পর্যাপ্ত ব্যালেন্স নেই।' };
+        }
+
+        if (!singleUserMode && plan.balanceDelta !== 0 && uSnap.exists()) {
+          tx.update(userRef, {
+            smsBalance: plan.balanceAfter,
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(ledgerRef, {
+            userId: actor.uid,
+            type: plan.balanceDelta > 0 ? 'debit' : 'credit',
+            amount: Math.abs(plan.balanceDelta),
+            balanceAfter: plan.balanceAfter,
+            reason: `শিডিউল ক্যাম্পেইন সংশোধন: ${name}`,
+            createdBy: svcUid,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        tx.update(campRef, {
+          name,
+          templateId,
+          messageBody: messageBody.trim(),
+          selectedGroupIds,
+          selectedContactIds,
+          pastedNumbersText,
+          totalRecipients: prep.uniqueValidCount,
+          optedOutExcludedCount: prep.optedOutExcludedCount,
+          duplicatesRemoved: prep.duplicatesRemoved,
+          totalParts: prep.totalParts,
+          reservedParts: singleUserMode ? 0 : prep.totalParts,
+          scheduledAtMs,
+          recipientsSnapshot: prep.perRecipient.map((r) => ({
+            phone: r.phone,
+            name: r.name,
+            renderedText: r.renderedText,
+            encoding: r.encoding,
+            charCount: r.charCount,
+            parts: r.parts,
+          })),
+          updatedAt: serverTimestamp(),
+        });
+
+        return { ok: true as const };
+      });
+
+      if (!txRes.ok) {
+        res.status(txRes.status).json({ ok: false, errorCode: 'EDIT_FAILED', message: txRes.message });
+        return;
+      }
+
+      res.json({ ok: true, message: 'শিডিউল করা ক্যাম্পেইন আপডেট হয়েছে।' });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'EDIT_ERROR',
+        message: 'ক্যাম্পেইন আপডেট করা সম্ভব হয়নি।',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 3. CAMPAIGNS — CANCEL SCHEDULED CAMPAIGN (+ FULL REFUND)
+  // ---------------------------------------------------------------------------
+  app.post('/api/campaigns/:id/cancel', async (req, res) => {
+    const actor = await authenticateCampaignUser(req, res);
+    if (!actor) return;
+
+    const campaignId = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(campaignId)) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_ID', message: 'সঠিক ক্যাম্পেইন ID নয়।' });
+      return;
+    }
+
+    try {
+      const { db, uid: svcUid } = await getBackendService();
+      const campRef = doc(db, 'campaigns', campaignId);
+
+      const txRes = await runTransaction(db, async (tx) => {
+        const campSnap = await tx.get(campRef);
+        if (!campSnap.exists()) {
+          return { ok: false as const, status: 404, message: 'ক্যাম্পেইন পাওয়া যায়নি।' };
+        }
+        const camp = campSnap.data();
+        if (camp.userId !== actor.uid && actor.role !== 'super_admin') {
+          return { ok: false as const, status: 403, message: 'অনুমোদিত নয়।' };
+        }
+        if (camp.status !== 'scheduled') {
+          return {
+            ok: false as const,
+            status: 400,
+            message: 'শুধুমাত্র অপেক্ষমাণ শিডিউল ক্যাম্পেইন বাতিল করা যাবে।',
+          };
+        }
+
+        const ownerId = String(camp.userId);
+        const singleUserMode = Boolean(camp.singleUserMode);
+        const reservedParts = Number(camp.reservedParts || 0);
+        const userRef = doc(db, 'users', ownerId);
+        const uSnap = await tx.get(userRef);
+
+        tx.update(campRef, {
+          status: 'cancelled',
+          reservedParts: 0,
+          cancelledAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        if (!singleUserMode && reservedParts > 0 && uSnap.exists()) {
+          const curBal = Number(uSnap.data().smsBalance || 0);
+          const nextBal = curBal + reservedParts;
+          tx.update(userRef, {
+            smsBalance: nextBal,
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(doc(db, 'wallets', ownerId, 'ledger', randomDocId('can')), {
+            userId: ownerId,
+            type: 'credit',
+            amount: reservedParts,
+            balanceAfter: nextBal,
+            reason: `শিডিউল ক্যাম্পেইন বাতিল ফেরত: ${String(camp.name || '')}`,
+            createdBy: svcUid,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        return { ok: true as const, refunded: singleUserMode ? 0 : reservedParts };
+      });
+
+      if (!txRes.ok) {
+        res.status(txRes.status).json({ ok: false, errorCode: 'CANCEL_FAILED', message: txRes.message });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        message:
+          txRes.refunded > 0
+            ? `ক্যাম্পেইন বাতিল হয়েছে এবং ${txRes.refunded} SMS ওয়ালেটে ফেরত দেওয়া হয়েছে।`
+            : 'শিডিউল করা ক্যাম্পেইন বাতিল হয়েছে।',
+      });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'CANCEL_ERROR',
+        message: 'ক্যাম্পেইন বাতিল করা সম্ভব হয়নি।',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4. OWNER PROACTIVE ALERTS & RULES
+  // ---------------------------------------------------------------------------
+  app.post('/api/admin/alerts/evaluate', async (req, res) => {
+    const admin = await verifySuperAdminBearerToken(extractBearer(req));
+    if (!admin) {
+      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
+      return;
+    }
+
+    try {
+      const { db } = await getBackendService();
+      const activeCount = await evaluateAndSyncOwnerAlerts(db);
+      res.json({ ok: true, activeCount });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'ALERT_EVAL_FAILED',
+        message: 'সিস্টেম অ্যালার্ট যাচাই করা যায়নি।',
+      });
+    }
+  });
+
+  app.post('/api/admin/alerts/:id/read', async (req, res) => {
+    const admin = await verifySuperAdminBearerToken(extractBearer(req));
+    if (!admin) {
+      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
+      return;
+    }
+
+    const alertId = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(alertId)) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_ID', message: 'সঠিক অ্যালার্ট ID নয়।' });
+      return;
+    }
+
+    try {
+      const { db } = await getBackendService();
+      await updateDoc(doc(db, 'ownerAlerts', alertId), {
+        isRead: true,
+        updatedAt: serverTimestamp(),
+      });
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ ok: false, errorCode: 'UPDATE_FAILED', message: 'আপডেট করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/admin/alerts/mark-all-read', async (req, res) => {
+    const admin = await verifySuperAdminBearerToken(extractBearer(req));
+    if (!admin) {
+      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
+      return;
+    }
+
+    try {
+      const { db } = await getBackendService();
+      const snap = await getDocs(
+        query(collection(db, 'ownerAlerts'), where('isRead', '==', false), limit(100))
+      );
+      if (!snap.empty) {
+        const batch = writeBatch(db);
+        for (const d of snap.docs) {
+          batch.update(d.ref, { isRead: true, updatedAt: serverTimestamp() });
+        }
+        await batch.commit();
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ ok: false, errorCode: 'UPDATE_FAILED', message: 'আপডেট করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/admin/alert-rules', async (req, res) => {
+    const admin = await verifySuperAdminBearerToken(extractBearer(req));
+    if (!admin) {
+      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
+      return;
+    }
+
+    const offlineMinutesThreshold = Math.max(
+      1,
+      Math.min(1440, Math.floor(Number(req.body?.offlineMinutesThreshold ?? 15)))
+    );
+    const failureSpikePerHourThreshold = Math.max(
+      1,
+      Math.min(10000, Math.floor(Number(req.body?.failureSpikePerHourThreshold ?? 20)))
+    );
+    const licenceExpiryWarningDays = Math.max(
+      1,
+      Math.min(90, Math.floor(Number(req.body?.licenceExpiryWarningDays ?? 7)))
+    );
+
+    try {
+      const { db } = await getBackendService();
+      await setDoc(doc(db, 'settings', 'ownerAlertRules'), {
+        offlineMinutesThreshold,
+        failureSpikePerHourThreshold,
+        licenceExpiryWarningDays,
+        updatedAt: serverTimestamp(),
+      });
+      await evaluateAndSyncOwnerAlerts(db);
+      res.json({ ok: true, message: 'অ্যালার্ট নিয়ম সংরক্ষিত হয়েছে।' });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'RULES_SAVE_FAILED',
+        message: 'অ্যালার্ট নিয়ম সংরক্ষণ করা যায়নি।',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 5. UNIFIED ADMIN AUDIT LOG ENDPOINT
+  // ---------------------------------------------------------------------------
+  app.post('/api/admin/audit', async (req, res) => {
+    const admin = await verifySuperAdminBearerToken(extractBearer(req));
+    if (!admin) {
+      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
+      return;
+    }
+
+    const rawCat = String(req.body?.category || 'customer');
+    const validCategories: AdminAuditCategory[] = [
+      'money',
+      'customer',
+      'licence',
+      'edition',
+      'branding',
+      'gateway',
+    ];
+    const category = validCategories.includes(rawCat as AdminAuditCategory)
+      ? (rawCat as AdminAuditCategory)
+      : 'customer';
+    const action = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
+    const detailBn = typeof req.body?.detailBn === 'string' ? req.body.detailBn.trim() : '';
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim() ? req.body.reason.trim() : null;
+    const targetId =
+      typeof req.body?.targetId === 'string' && req.body.targetId.trim()
+        ? req.body.targetId.trim()
+        : null;
+
+    if (!action || !detailBn) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_AUDIT', message: 'অডিট তথ্য অসম্পূর্ণ।' });
+      return;
+    }
+
+    try {
+      const { db } = await getBackendService();
+      const adminName = await resolveUserName(db, admin.uid, admin.email);
+      await writeAdminAudit(db, {
+        category,
+        action,
+        detailBn,
+        reason,
+        targetId,
+        adminUid: admin.uid,
+        adminName,
+        adminEmail: admin.email,
+      });
+      res.status(201).json({ ok: true });
+    } catch {
+      res.status(500).json({ ok: false, errorCode: 'AUDIT_FAILED', message: 'অডিট সংরক্ষণ ব্যর্থ।' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 6. PUBLIC CMS (FAQ + TERMS / PRIVACY / REFUND)
+  // ---------------------------------------------------------------------------
+  app.post('/api/admin/public-site', async (req, res) => {
+    const admin = await verifySuperAdminBearerToken(extractBearer(req));
+    if (!admin) {
+      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
+      return;
+    }
+
+    const rawFaqs = Array.isArray(req.body?.faqs) ? req.body.faqs : [];
+    const faqs: FaqItem[] = rawFaqs
+      .slice(0, 30)
+      .map((item: { id?: unknown; question?: unknown; answer?: unknown }, idx: number) => ({
+        id:
+          typeof item?.id === 'string' && item.id.trim()
+            ? item.id.trim().slice(0, 64)
+            : `faq_${idx + 1}`,
+        question: typeof item?.question === 'string' ? item.question.trim().slice(0, 240) : '',
+        answer: typeof item?.answer === 'string' ? item.answer.trim().slice(0, 2000) : '',
+      }))
+      .filter((f: FaqItem) => f.question.length > 0 && f.answer.length > 0);
+
+    const termsText =
+      typeof req.body?.termsText === 'string' && req.body.termsText.trim()
+        ? req.body.termsText.trim().slice(0, 12000)
+        : DEFAULT_PUBLIC_SITE_CONTENT.termsText;
+    const privacyText =
+      typeof req.body?.privacyText === 'string' && req.body.privacyText.trim()
+        ? req.body.privacyText.trim().slice(0, 12000)
+        : DEFAULT_PUBLIC_SITE_CONTENT.privacyText;
+    const refundText =
+      typeof req.body?.refundText === 'string' && req.body.refundText.trim()
+        ? req.body.refundText.trim().slice(0, 12000)
+        : DEFAULT_PUBLIC_SITE_CONTENT.refundText;
+
+    try {
+      const { db } = await getBackendService();
+      await setDoc(doc(db, 'settings', 'publicSite'), {
+        faqs,
+        termsText,
+        privacyText,
+        refundText,
+        updatedAt: serverTimestamp(),
+      });
+
+      const adminName = await resolveUserName(db, admin.uid, admin.email);
+      await writeAdminAudit(db, {
+        category: 'branding',
+        action: 'public_cms_updated',
+        detailBn: `পাবলিক FAQ (${faqs.length}টি) এবং নীতিমালা পেজ আপডেট করা হয়েছে।`,
+        adminUid: admin.uid,
+        adminName,
+        adminEmail: admin.email,
+      });
+
+      res.json({ ok: true, message: 'পাবলিক FAQ ও নীতিমালা পেজ সংরক্ষিত হয়েছে।' });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'CMS_SAVE_FAILED',
+        message: 'পাবলিক কন্টেন্ট সংরক্ষণ করা সম্ভব হয়নি।',
+      });
+    }
+  });
+}

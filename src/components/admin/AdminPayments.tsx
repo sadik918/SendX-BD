@@ -1,0 +1,992 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  Edit3,
+  Info,
+  Lock,
+  ShieldAlert,
+  ShieldCheck,
+  Wifi,
+} from 'lucide-react';
+import {
+  fetchAdminPaymentSettings,
+  markPurchasePaidManually,
+  saveAdminPaymentSettings,
+  testAdminPayVerifyConnection,
+  type AdminPaymentSettingsDto,
+} from '../../services/firestoreService';
+import type {
+  PaymentAuditRecord,
+  PurchaseRecord,
+  WebhookRejectionRecord,
+} from '../../types/models';
+import {
+  DEFAULT_MIN_TOPUP_SMS,
+  DEFAULT_TOPUP_RATE_BDT,
+  formatBdtAmount,
+  getPurchaseStatusLabelBn,
+  type PurchaseStatusV3,
+} from '../../utils/paymentClientUtils';
+import { formatDateTime, formatNumber } from '../../utils/smsUtils';
+import { Modal } from '../Modal';
+
+interface AdminPaymentsProps {
+  purchases: PurchaseRecord[];
+  audits: PaymentAuditRecord[];
+  rejections: WebhookRejectionRecord[];
+}
+
+type PaymentSubTab = 'settings' | 'purchases' | 'audits';
+type StatusFilter = 'all' | PurchaseStatusV3;
+
+function formatIsoDate(iso: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return formatDateTime(d);
+}
+
+export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsProps) {
+  const [subTab, setSubTab] = useState<PaymentSubTab>('settings');
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [config, setConfig] = useState<AdminPaymentSettingsDto>({
+    baseUrl: '',
+    storeKeyMasked: null,
+    storeKeySavedAt: null,
+    webhookSecretMasked: null,
+    webhookSecretSavedAt: null,
+    topUpRateBdt: DEFAULT_TOPUP_RATE_BDT,
+    minTopUpSms: DEFAULT_MIN_TOPUP_SMS,
+    updatedAt: null,
+  });
+  const [webhookUrl, setWebhookUrl] = useState('');
+  const [copiedWebhook, setCopiedWebhook] = useState(false);
+
+  // PayVerify credentials form (locked until Edit)
+  const [editingPv, setEditingPv] = useState(false);
+  const [pvBaseUrl, setPvBaseUrl] = useState('');
+  const [pvStoreKey, setPvStoreKey] = useState('');
+  const [pvWebhookSecret, setPvWebhookSecret] = useState('');
+  const [savingPv, setSavingPv] = useState(false);
+  const [pvNotice, setPvNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Connection test state
+  const [testingConn, setTestingConn] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Top-up rate & minimum SMS form (locked until Edit)
+  const [editingRate, setEditingRate] = useState(false);
+  const [rateInput, setRateInput] = useState(String(DEFAULT_TOPUP_RATE_BDT));
+  const [minSmsInput, setMinSmsInput] = useState(String(DEFAULT_MIN_TOPUP_SMS));
+  const [savingRate, setSavingRate] = useState(false);
+  const [rateNotice, setRateNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Purchases filter & manual mark-as-paid popup
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [manualTarget, setManualTarget] = useState<PurchaseRecord | null>(null);
+  const [manualReason, setManualReason] = useState('');
+  const [manualBusy, setManualBusy] = useState(false);
+  const [manualError, setManualError] = useState<string | null>(null);
+  const [manualSuccess, setManualSuccess] = useState<string | null>(null);
+
+  const loadSettings = async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const res = await fetchAdminPaymentSettings();
+      setConfig(res.config);
+      setWebhookUrl(res.webhookEndpointUrl);
+      setPvBaseUrl(res.config.baseUrl);
+      setRateInput(String(res.config.topUpRateBdt));
+      setMinSmsInput(String(res.config.minTopUpSms));
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'পেমেন্ট সেটিংস লোড করা যায়নি।');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadSettings();
+  }, []);
+
+  const handleCopyWebhookUrl = async () => {
+    if (!webhookUrl) return;
+    try {
+      await navigator.clipboard.writeText(webhookUrl);
+      setCopiedWebhook(true);
+      setTimeout(() => setCopiedWebhook(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleStartEditPv = () => {
+    setPvBaseUrl(config.baseUrl);
+    setPvStoreKey('');
+    setPvWebhookSecret('');
+    setPvNotice(null);
+    setEditingPv(true);
+  };
+
+  const handleSavePv = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingPv(true);
+    setPvNotice(null);
+    setTestResult(null);
+    try {
+      const payload: { baseUrl: string; storeKey?: string; webhookSecret?: string } = {
+        baseUrl: pvBaseUrl.trim(),
+      };
+      if (pvStoreKey.trim()) payload.storeKey = pvStoreKey.trim();
+      if (pvWebhookSecret.trim()) payload.webhookSecret = pvWebhookSecret.trim();
+
+      const res = await saveAdminPaymentSettings(payload);
+      setConfig(res.config);
+      setPvStoreKey('');
+      setPvWebhookSecret('');
+      setEditingPv(false);
+      setPvNotice({ ok: true, text: res.message });
+    } catch (err) {
+      setPvNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'PayVerify সেটিংস সংরক্ষণ করা যায়নি।',
+      });
+    } finally {
+      setSavingPv(false);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    setTestingConn(true);
+    setTestResult(null);
+    try {
+      const res = await testAdminPayVerifyConnection();
+      setTestResult({ ok: res.ok, text: res.messageBn });
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        text: err instanceof Error ? err.message : 'সংযোগ পরীক্ষা ব্যর্থ হয়েছে।',
+      });
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
+  const handleStartEditRate = () => {
+    setRateInput(String(config.topUpRateBdt));
+    setMinSmsInput(String(config.minTopUpSms));
+    setRateNotice(null);
+    setEditingRate(true);
+  };
+
+  const handleSaveRate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingRate(true);
+    setRateNotice(null);
+    try {
+      const parsedRate = Number(rateInput);
+      const parsedMin = Math.floor(Number(minSmsInput));
+      const res = await saveAdminPaymentSettings({
+        topUpRateBdt: parsedRate,
+        minTopUpSms: parsedMin,
+      });
+      setConfig(res.config);
+      setRateInput(String(res.config.topUpRateBdt));
+      setMinSmsInput(String(res.config.minTopUpSms));
+      setEditingRate(false);
+      setRateNotice({ ok: true, text: 'টপ-আপ রেট ও সর্বনিম্ন SMS সংখ্যা সংরক্ষিত হয়েছে।' });
+    } catch (err) {
+      setRateNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'রেট সংরক্ষণ করা যায়নি।',
+      });
+    } finally {
+      setSavingRate(false);
+    }
+  };
+
+  const handleConfirmManualPaid = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualTarget) return;
+    setManualError(null);
+    if (manualReason.trim().length < 3) {
+      setManualError('কারণ লেখা বাধ্যতামূলক (কমপক্ষে ৩ অক্ষর)।');
+      return;
+    }
+    setManualBusy(true);
+    try {
+      const res = await markPurchasePaidManually(manualTarget.id, manualReason.trim());
+      setManualSuccess(res.message);
+      setManualTarget(null);
+      setManualReason('');
+    } catch (err) {
+      setManualError(err instanceof Error ? err.message : 'ম্যানুয়াল পেমেন্ট নিশ্চিত করা যায়নি।');
+    } finally {
+      setManualBusy(false);
+    }
+  };
+
+  const filteredPurchases =
+    statusFilter === 'all' ? purchases : purchases.filter((p) => p.status === statusFilter);
+
+  const pendingCount = purchases.filter((p) => p.status === 'payment_pending').length;
+  const paidCount = purchases.filter((p) => p.status === 'paid').length;
+  const mismatchCount = purchases.filter((p) => p.status === 'amount_mismatch').length;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">পেমেন্ট সেটিংস</h1>
+        <div
+          role="tablist"
+          aria-label="পেমেন্ট সেকশন"
+          className="inline-flex rounded-xl bg-white border border-[#E5DED3] p-1 gap-1"
+        >
+          {[
+            { id: 'settings' as const, label: 'PayVerify ও রেট' },
+            { id: 'purchases' as const, label: `অর্ডার (${formatNumber(purchases.length)})` },
+            { id: 'audits' as const, label: `অডিট (${formatNumber(audits.length + rejections.length)})` },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={subTab === tab.id}
+              onClick={() => setSubTab(tab.id)}
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                subTab === tab.id
+                  ? 'bg-[#0E6B5C] text-white'
+                  : 'text-[#4E5E59] hover:text-[#122622]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {subTab === 'settings' && (
+        <div className="space-y-6 max-w-3xl">
+          {/* Honest PayVerify Single Source of Truth Line */}
+          <div className="card-surface p-4 border border-[#ECE5DA] flex items-start gap-3">
+            <Info className="w-5 h-5 text-[#0E6B5C] shrink-0 mt-0.5" />
+            <p className="text-sm text-[#3B4B46] leading-relaxed">
+              bKash, Nagad, Rocket ও Upay পেমেন্ট নম্বর PayVerify-এর ভেতর থেকেই পরিচালিত হয় — এখানে কোনো পেমেন্ট নম্বর দিতে হবে না।
+            </p>
+          </div>
+
+          {loadError && (
+            <div
+              role="alert"
+              className="rounded-[16px] bg-[#FDF2F2] border border-[#F5C6C6] p-4 text-sm text-[#9B1C1C]"
+            >
+              {loadError}
+            </div>
+          )}
+
+          {/* PayVerify Credentials Form (Locked until Edit) */}
+          <div className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <h2 className="text-lg font-bold text-[#122622]">PayVerify কনফিগারেশন</h2>
+                {!editingPv && (
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
+                    <Lock className="w-3.5 h-3.5" />
+                    লক করা
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {!editingPv && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={testingConn || loading}
+                      onClick={handleTestConnection}
+                      className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#0E6B5C]/30 text-[#0E6B5C] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-[#EEF6F4] disabled:opacity-60 cursor-pointer"
+                    >
+                      <Wifi className="w-4 h-4" />
+                      {testingConn ? 'পরীক্ষা চলছে...' : 'সংযোগ পরীক্ষা করুন'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={handleStartEditPv}
+                      className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0E6B5C] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+                    >
+                      <Edit3 className="w-4 h-4" />
+                      সম্পাদনা করুন
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {pvNotice && (
+              <div
+                role="status"
+                className={`rounded-xl px-4 py-3 text-sm border ${
+                  pvNotice.ok
+                    ? 'bg-[#EEF6F4] border-[#BBDAD3] text-[#0E6B5C]'
+                    : 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
+                }`}
+              >
+                {pvNotice.text}
+              </div>
+            )}
+
+            {testResult && (
+              <div
+                role="status"
+                data-testid="payverify-test-result"
+                className={`rounded-xl px-4 py-3 text-sm border flex items-start gap-2.5 ${
+                  testResult.ok
+                    ? 'bg-[#EEF6F4] border-[#BBDAD3] text-[#0E6B5C]'
+                    : 'bg-[#FFF8EB] border-[#F3D79B] text-[#8A5A00]'
+                }`}
+              >
+                {testResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span>{testResult.text}</span>
+              </div>
+            )}
+
+            {loading ? (
+              <div className="space-y-3 animate-pulse">
+                <div className="h-11 bg-[#ECE5DA] rounded-xl" />
+                <div className="h-11 bg-[#ECE5DA] rounded-xl" />
+                <div className="h-11 bg-[#ECE5DA] rounded-xl" />
+              </div>
+            ) : !editingPv ? (
+              <div className="space-y-4">
+                <div className="space-y-1">
+                  <div className="text-xs font-medium text-[#5A6A65]">PayVerify Base URL</div>
+                  <input
+                    type="text"
+                    readOnly
+                    disabled
+                    aria-label="সংরক্ষিত PayVerify Base URL"
+                    value={config.baseUrl || 'সেট করা হয়নি'}
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-sm text-[#2A3A35] cursor-not-allowed"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[#5A6A65]">Store Key</span>
+                      {config.storeKeyMasked ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
+                          <Lock className="w-3 h-3" />
+                          সংরক্ষিত
+                        </span>
+                      ) : (
+                        <span className="text-xs font-medium text-[#A66E0A]">সংরক্ষিত নয়</span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      readOnly
+                      disabled
+                      aria-label="সংরক্ষিত Store Key"
+                      value={config.storeKeyMasked || '—'}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-sm text-[#2A3A35] cursor-not-allowed"
+                    />
+                    {config.storeKeySavedAt && (
+                      <div className="text-[11px] text-[#6B7A75] tabular-nums">
+                        সংরক্ষণের তারিখ: {formatIsoDate(config.storeKeySavedAt)}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[#5A6A65]">Webhook Secret</span>
+                      {config.webhookSecretMasked ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
+                          <Lock className="w-3 h-3" />
+                          সংরক্ষিত
+                        </span>
+                      ) : (
+                        <span className="text-xs font-medium text-[#A66E0A]">সংরক্ষিত নয়</span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      readOnly
+                      disabled
+                      aria-label="সংরক্ষিত Webhook Secret"
+                      value={config.webhookSecretMasked || '—'}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-sm text-[#2A3A35] cursor-not-allowed"
+                    />
+                    {config.webhookSecretSavedAt && (
+                      <div className="text-[11px] text-[#6B7A75] tabular-nums">
+                        সংরক্ষণের তারিখ: {formatIsoDate(config.webhookSecretSavedAt)}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleSavePv} className="space-y-4">
+                <div className="space-y-1.5">
+                  <label htmlFor="pv-base-url" className="block text-sm font-medium text-[#2A3A35]">
+                    PayVerify Base URL
+                  </label>
+                  <input
+                    id="pv-base-url"
+                    type="url"
+                    value={pvBaseUrl}
+                    onChange={(e) => setPvBaseUrl(e.target.value)}
+                    placeholder="https://pay.payverify.com"
+                    maxLength={300}
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm focus:outline-none focus:border-[#0E6B5C]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label htmlFor="pv-store-key" className="block text-sm font-medium text-[#2A3A35]">
+                      নতুন Store Key
+                    </label>
+                    <input
+                      id="pv-store-key"
+                      type="password"
+                      autoComplete="new-password"
+                      value={pvStoreKey}
+                      onChange={(e) => setPvStoreKey(e.target.value)}
+                      placeholder={
+                        config.storeKeyMasked
+                          ? 'অপরিবর্তিত রাখতে খালি রাখুন'
+                          : 'PayVerify Store Key লিখুন'
+                      }
+                      maxLength={200}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm focus:outline-none focus:border-[#0E6B5C]"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="pv-webhook-secret"
+                      className="block text-sm font-medium text-[#2A3A35]"
+                    >
+                      নতুন Webhook Secret
+                    </label>
+                    <input
+                      id="pv-webhook-secret"
+                      type="password"
+                      autoComplete="new-password"
+                      value={pvWebhookSecret}
+                      onChange={(e) => setPvWebhookSecret(e.target.value)}
+                      placeholder={
+                        config.webhookSecretMasked
+                          ? 'অপরিবর্তিত রাখতে খালি রাখুন'
+                          : 'PayVerify Webhook Secret লিখুন'
+                      }
+                      maxLength={200}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm focus:outline-none focus:border-[#0E6B5C]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2.5 pt-2">
+                  <button
+                    type="button"
+                    disabled={savingPv}
+                    onClick={() => setEditingPv(false)}
+                    className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+                  >
+                    বাতিল
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingPv}
+                    className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+                  >
+                    {savingPv ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Webhook Endpoint Copy Box */}
+            {webhookUrl && (
+              <div className="pt-4 border-t border-[#F0EAE1] space-y-1.5">
+                <div className="text-xs font-semibold text-[#4E5E59]">
+                  PayVerify ড্যাশবোর্ডে বসানোর Webhook URL
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    aria-label="PayVerify Webhook URL"
+                    value={webhookUrl}
+                    className="flex-1 min-h-[42px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-xs text-[#2A3A35] select-all"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCopyWebhookUrl}
+                    className="min-h-[42px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedWebhook ? <Check className="w-4 h-4 text-[#0E6B5C]" /> : <Copy className="w-4 h-4" />}
+                    {copiedWebhook ? 'কপি হয়েছে' : 'কপি করুন'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Top-up Rate & Minimum SMS Card (Locked until Edit) */}
+          <div className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <h2 className="text-lg font-bold text-[#122622]">কাস্টম টপ-আপ রেট</h2>
+                {!editingRate && (
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
+                    <Lock className="w-3.5 h-3.5" />
+                    লক করা
+                  </span>
+                )}
+              </div>
+
+              {!editingRate && (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={handleStartEditRate}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#0E6B5C]/30 text-[#0E6B5C] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-[#EEF6F4] cursor-pointer"
+                >
+                  <Edit3 className="w-4 h-4" />
+                  সম্পাদনা করুন
+                </button>
+              )}
+            </div>
+
+            {rateNotice && (
+              <div
+                role="status"
+                className={`rounded-xl px-4 py-3 text-sm border ${
+                  rateNotice.ok
+                    ? 'bg-[#EEF6F4] border-[#BBDAD3] text-[#0E6B5C]'
+                    : 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
+                }`}
+              >
+                {rateNotice.text}
+              </div>
+            )}
+
+            {!editingRate ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] p-4 space-y-1">
+                  <div className="text-xs font-medium text-[#5A6A65]">প্রতি SMS মূল্য (কাস্টম রিচার্জ)</div>
+                  <div
+                    data-testid="saved-topup-rate"
+                    className="text-2xl font-bold text-[#0E6B5C] tabular-nums"
+                  >
+                    ৳{formatBdtAmount(config.topUpRateBdt)}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] p-4 space-y-1">
+                  <div className="text-xs font-medium text-[#5A6A65]">সর্বনিম্ন টপ-আপ SMS</div>
+                  <div
+                    data-testid="saved-min-topup"
+                    className="text-2xl font-bold text-[#122622] tabular-nums"
+                  >
+                    {formatNumber(config.minTopUpSms)} SMS
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleSaveRate} className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label htmlFor="topup-rate-input" className="block text-sm font-medium text-[#2A3A35]">
+                      প্রতি SMS মূল্য (৳)
+                    </label>
+                    <input
+                      id="topup-rate-input"
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      max="1000"
+                      required
+                      value={rateInput}
+                      onChange={(e) => setRateInput(e.target.value)}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm tabular-nums focus:outline-none focus:border-[#0E6B5C]"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label htmlFor="min-topup-input" className="block text-sm font-medium text-[#2A3A35]">
+                      সর্বনিম্ন টপ-আপ SMS
+                    </label>
+                    <input
+                      id="min-topup-input"
+                      type="number"
+                      step="1"
+                      min="1"
+                      max="1000000"
+                      required
+                      value={minSmsInput}
+                      onChange={(e) => setMinSmsInput(e.target.value)}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm tabular-nums focus:outline-none focus:border-[#0E6B5C]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2.5 pt-2">
+                  <button
+                    type="button"
+                    disabled={savingRate}
+                    onClick={() => setEditingRate(false)}
+                    className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+                  >
+                    বাতিল
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingRate}
+                    className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+                  >
+                    {savingRate ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {subTab === 'purchases' && (
+        <div className="space-y-5">
+          {manualSuccess && (
+            <div
+              role="status"
+              className="rounded-[16px] bg-[#EEF6F4] border border-[#BBDAD3] p-4 text-sm text-[#0E6B5C] flex items-center gap-2.5"
+            >
+              <CheckCircle2 className="w-5 h-5 shrink-0" />
+              <span>{manualSuccess}</span>
+            </div>
+          )}
+
+          {/* Summary KPI strip */}
+          <div className="grid grid-cols-3 gap-4">
+            <div className="card-surface p-4 border border-[#ECE5DA]">
+              <div className="text-xs text-[#5A6A65]">পরিশোধিত</div>
+              <div className="text-2xl font-bold text-[#0E6B5C] tabular-nums">{formatNumber(paidCount)}</div>
+            </div>
+            <div className="card-surface p-4 border border-[#ECE5DA]">
+              <div className="text-xs text-[#5A6A65]">পেমেন্ট বাকি</div>
+              <div className="text-2xl font-bold text-[#A66E0A] tabular-nums">{formatNumber(pendingCount)}</div>
+            </div>
+            <div className="card-surface p-4 border border-[#ECE5DA]">
+              <div className="text-xs text-[#5A6A65]">পরিমাণ মেলেনি</div>
+              <div className="text-2xl font-bold text-[#9B1C1C] tabular-nums">{formatNumber(mismatchCount)}</div>
+            </div>
+          </div>
+
+          {/* Filter Row */}
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                { id: 'all', label: 'সব' },
+                { id: 'payment_pending', label: 'পেমেন্ট বাকি' },
+                { id: 'paid', label: 'পরিশোধিত' },
+                { id: 'amount_mismatch', label: 'পরিমাণ মেলেনি' },
+                { id: 'expired', label: 'মেয়াদ শেষ' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setStatusFilter(f.id)}
+                className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                  statusFilter === f.id
+                    ? 'bg-[#0E6B5C] text-white border-[#0E6B5C]'
+                    : 'bg-white text-[#4E5E59] border-[#E5DED3] hover:bg-[#FAF6F0]'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          {filteredPurchases.length === 0 ? (
+            <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-1.5">
+              <p className="text-base font-semibold text-[#122622]">কোনো পেমেন্ট অর্ডার পাওয়া যায়নি</p>
+              <p className="text-sm text-[#5A6A65]">
+                গ্রাহকরা প্ল্যান বা টপ-আপ অর্ডার করলে তা এখানে তালিকাভুক্ত হবে।
+              </p>
+            </div>
+          ) : (
+            <div className="card-surface border border-[#ECE5DA] overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                    <tr>
+                      <th className="px-4 py-3 font-semibold">রেফারেন্স</th>
+                      <th className="px-4 py-3 font-semibold">গ্রাহক</th>
+                      <th className="px-4 py-3 font-semibold">বিবরণ</th>
+                      <th className="px-4 py-3 font-semibold text-right">SMS / টাকা</th>
+                      <th className="px-4 py-3 font-semibold">অবস্থা</th>
+                      <th className="px-4 py-3 font-semibold">অ্যাকশন</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#F0EAE1]">
+                    {filteredPurchases.map((p) => {
+                      const statusColor =
+                        p.status === 'paid'
+                          ? 'text-[#0E6B5C]'
+                          : p.status === 'amount_mismatch'
+                            ? 'text-[#9B1C1C]'
+                            : p.status === 'expired'
+                              ? 'text-[#6B7A75]'
+                              : 'text-[#A66E0A]';
+                      return (
+                        <tr key={p.id} className="hover:bg-[#FAF6F0]/50 align-top">
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <div className="font-mono text-xs font-bold text-[#122622]">
+                              {p.reference}
+                            </div>
+                            <div className="text-[11px] text-[#6B7A75] tabular-nums mt-0.5">
+                              {formatDateTime(p.createdAt)}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="font-semibold text-[#122622]">{p.userName}</div>
+                            <div className="text-xs text-[#5A6A65]">{p.userEmail}</div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="font-medium text-[#122622]">
+                              {p.type === 'plan' ? p.planName || 'প্ল্যান' : 'কাস্টম টপ-আপ'}
+                            </div>
+                            {p.websiteName && (
+                              <div className="text-xs text-[#0E6B5C]">রিচার্জ লিংক: {p.websiteName}</div>
+                            )}
+                            {p.transactionId && (
+                              <div className="font-mono text-[11px] text-[#5A6A65]">
+                                TrxID: {p.transactionId}
+                              </div>
+                            )}
+                            {p.manualMarkReason && (
+                              <div className="text-xs text-[#8A5A00] mt-0.5">
+                                ম্যানুয়াল: {p.manualMarkReason}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap tabular-nums">
+                            <div className="font-bold text-[#122622]">{formatNumber(p.smsCount)} SMS</div>
+                            <div className="text-xs text-[#0E6B5C] font-semibold">
+                              ৳{formatBdtAmount(p.amountBdt)}
+                            </div>
+                            {p.status === 'amount_mismatch' && p.paidAmountBdt !== null && (
+                              <div className="text-[11px] text-[#9B1C1C]">
+                                প্রাপ্ত: ৳{formatBdtAmount(p.paidAmountBdt)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <span className={`inline-flex items-center gap-1 text-xs font-bold ${statusColor}`}>
+                              {p.status === 'payment_pending' && <Clock className="w-3.5 h-3.5" />}
+                              {p.status === 'paid' && <CheckCircle2 className="w-3.5 h-3.5" />}
+                              {p.status === 'amount_mismatch' && <AlertTriangle className="w-3.5 h-3.5" />}
+                              {getPurchaseStatusLabelBn(p.status)}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            {p.status !== 'paid' ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setManualTarget(p);
+                                  setManualReason('');
+                                  setManualError(null);
+                                  setManualSuccess(null);
+                                }}
+                                className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#0E6B5C]/30 text-xs font-semibold text-[#0E6B5C] hover:bg-[#EEF6F4] cursor-pointer"
+                              >
+                                পরিশোধিত চিহ্নিত করুন
+                              </button>
+                            ) : (
+                              <span className="text-xs text-[#6B7A75]">সম্পন্ন</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {subTab === 'audits' && (
+        <div className="space-y-6">
+          {/* Manual Mark-as-Paid Audit Log */}
+          <div className="space-y-3">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-5 h-5 text-[#0E6B5C]" />
+              <h2 className="text-lg font-bold text-[#122622]">ম্যানুয়াল পেমেন্ট অডিট লগ</h2>
+            </div>
+
+            {audits.length === 0 ? (
+              <div className="card-surface p-6 border border-[#ECE5DA] text-center text-sm text-[#5A6A65]">
+                এখনও কোনো ম্যানুয়াল পেমেন্ট নিশ্চিত করা হয়নি।
+              </div>
+            ) : (
+              <div className="card-surface border border-[#ECE5DA] overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">তারিখ</th>
+                        <th className="px-4 py-3 font-semibold">রেফারেন্স / গ্রাহক</th>
+                        <th className="px-4 py-3 font-semibold text-right">SMS / টাকা</th>
+                        <th className="px-4 py-3 font-semibold">কারণ</th>
+                        <th className="px-4 py-3 font-semibold">অ্যাডমিন</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#F0EAE1]">
+                      {audits.map((a) => (
+                        <tr key={a.id} className="hover:bg-[#FAF6F0]/50">
+                          <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
+                            {formatDateTime(a.createdAt)}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="font-mono text-xs font-bold text-[#122622]">{a.reference}</div>
+                            <div className="text-xs text-[#5A6A65]">{a.userName}</div>
+                          </td>
+                          <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap">
+                            <div className="font-bold text-[#0E6B5C]">+{formatNumber(a.smsCount)} SMS</div>
+                            <div className="text-xs text-[#5A6A65]">৳{formatBdtAmount(a.amountBdt)}</div>
+                          </td>
+                          <td className="px-4 py-3 text-sm text-[#1A2421]">{a.reason}</td>
+                          <td className="px-4 py-3 text-xs text-[#5A6A65]">{a.adminName}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Rejected Webhook Attempts */}
+          <div className="space-y-3">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="w-5 h-5 text-[#A66E0A]" />
+              <h2 className="text-lg font-bold text-[#122622]">প্রত্যাখ্যাত Webhook লগ</h2>
+            </div>
+
+            {rejections.length === 0 ? (
+              <div className="card-surface p-6 border border-[#ECE5DA] text-center text-sm text-[#5A6A65]">
+                কোনো অযাচাইকৃত Webhook প্রচেষ্টা রেকর্ড হয়নি।
+              </div>
+            ) : (
+              <div className="card-surface border border-[#ECE5DA] overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">সময়</th>
+                        <th className="px-4 py-3 font-semibold">রেফারেন্স</th>
+                        <th className="px-4 py-3 font-semibold">প্রত্যাখ্যানের কারণ</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#F0EAE1]">
+                      {rejections.map((r) => (
+                        <tr key={r.id}>
+                          <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
+                            {formatDateTime(r.createdAt)}
+                          </td>
+                          <td className="px-4 py-3 font-mono text-xs text-[#122622]">
+                            {r.referenceHint || '—'}
+                          </td>
+                          <td className="px-4 py-3 text-sm text-[#9B1C1C]">{r.reason}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Manual Mark-as-Paid Modal */}
+      <Modal
+        open={Boolean(manualTarget)}
+        title="ম্যানুয়াল পেমেন্ট নিশ্চিত করুন"
+        onClose={() => !manualBusy && setManualTarget(null)}
+      >
+        {manualTarget && (
+          <form onSubmit={handleConfirmManualPaid} className="space-y-4">
+            <div className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] p-4 space-y-1 text-sm text-[#7A4F00]">
+              <div className="font-bold">
+                রেফারেন্স: <span className="font-mono">{manualTarget.reference}</span>
+              </div>
+              <p className="tabular-nums">
+                গ্রাহক <strong>{manualTarget.userName}</strong>-এর ওয়ালেটে{' '}
+                <strong>{formatNumber(manualTarget.smsCount)} SMS</strong> (মূল্য ৳
+                {formatBdtAmount(manualTarget.amountBdt)}) সাথে সাথে যোগ হবে এবং অডিট লগে সংরক্ষিত হবে।
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="manual-paid-reason" className="block text-sm font-medium text-[#2A3A35]">
+                নিশ্চিত করার কারণ (বাধ্যতামূলক)
+              </label>
+              <input
+                id="manual-paid-reason"
+                type="text"
+                required
+                maxLength={240}
+                value={manualReason}
+                onChange={(e) => setManualReason(e.target.value)}
+                placeholder="যেমন: bKash TrxID 9AB12CD যাচাই করে নিশ্চিত করা হলো"
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm focus:outline-none focus:border-[#0E6B5C]"
+              />
+            </div>
+
+            {manualError && (
+              <div role="alert" className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3.5 py-2.5 text-sm text-[#9B1C1C]">
+                {manualError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={manualBusy}
+                onClick={() => setManualTarget(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              >
+                বাতিল
+              </button>
+              <button
+                type="submit"
+                disabled={manualBusy}
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+              >
+                {manualBusy ? 'প্রসেস হচ্ছে...' : 'পরিশোধিত নিশ্চিত করুন'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+    </div>
+  );
+}

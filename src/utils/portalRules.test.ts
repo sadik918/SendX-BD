@@ -1,0 +1,157 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildAdminTabPath,
+  buildMerchantTabPath,
+  evaluateServerAdminEligibility,
+  evaluateServerMerchantEligibility,
+  isAdminPortalPath,
+  isEmailInSuperAdminList,
+  isMerchantPortalPath,
+  isSafePortalRedirectPath,
+  resolvePortalFromLocation,
+} from './portalRules';
+
+const TEST_ADMINS = ['admin@sendxbd.com', 'sadikulislam45974@gmail.com'] as const;
+
+test('portal route resolver cleanly separates public, /login merchant, /admin, and /recharge', () => {
+  const pub = resolvePortalFromLocation('/');
+  assert.equal(pub.portal, 'public');
+
+  const terms = resolvePortalFromLocation('/terms');
+  assert.equal(terms.portal, 'public');
+  assert.equal(terms.legalDoc, 'terms');
+
+  const merchLogin = resolvePortalFromLocation('/login');
+  assert.equal(merchLogin.portal, 'merchant');
+  assert.equal(merchLogin.merchantTab, 'dashboard');
+  assert.equal(merchLogin.authMode, 'login');
+
+  const merchDeep = resolvePortalFromLocation('/login/apikey');
+  assert.equal(merchDeep.portal, 'merchant');
+  assert.equal(merchDeep.merchantTab, 'apikey');
+
+  const merchDocs = resolvePortalFromLocation('/login/docs');
+  assert.equal(merchDocs.portal, 'merchant');
+  assert.equal(merchDocs.merchantTab, 'apikey');
+  assert.equal(merchDocs.merchantApiSubTab, 'docs');
+
+  const merchRegister = resolvePortalFromLocation('/login', '?mode=register');
+  assert.equal(merchRegister.portal, 'merchant');
+  assert.equal(merchRegister.authMode, 'register');
+
+  const adminRoot = resolvePortalFromLocation('/admin');
+  assert.equal(adminRoot.portal, 'admin');
+  assert.equal(adminRoot.adminTab, 'dashboard');
+
+  const adminDeep = resolvePortalFromLocation('/admin/customers/');
+  assert.equal(adminDeep.portal, 'admin');
+  assert.equal(adminDeep.adminTab, 'customers');
+
+  const recharge = resolvePortalFromLocation('/recharge/tok_abc123');
+  assert.equal(recharge.portal, 'recharge');
+  assert.equal(recharge.rechargeToken, 'tok_abc123');
+});
+
+test('portal deep-link builders and same-portal guards never cross between /login and /admin', () => {
+  assert.equal(buildMerchantTabPath('dashboard'), '/login');
+  assert.equal(buildMerchantTabPath('websites'), '/login/websites');
+  assert.equal(buildAdminTabPath('dashboard'), '/admin');
+  assert.equal(buildAdminTabPath('licences'), '/admin/licences');
+
+  assert.equal(isAdminPortalPath('/admin/reports'), true);
+  assert.equal(isAdminPortalPath('/login/reports'), false);
+  assert.equal(isMerchantPortalPath('/login/campaigns'), true);
+  assert.equal(isMerchantPortalPath('/admin'), false);
+
+  assert.equal(isSafePortalRedirectPath('/admin/customers', 'admin'), true);
+  assert.equal(isSafePortalRedirectPath('/login/plans', 'admin'), false);
+  assert.equal(isSafePortalRedirectPath('/login/plans', 'merchant'), true);
+  assert.equal(isSafePortalRedirectPath('/admin', 'merchant'), false);
+  assert.equal(isSafePortalRedirectPath('//evil.com/admin', 'admin'), false);
+});
+
+test('SUPER_ADMIN_EMAILS + stored role gate rejects non-admins and spoofed client flags', () => {
+  assert.equal(isEmailInSuperAdminList('ADMIN@sendxbd.com', TEST_ADMINS), true);
+  assert.equal(isEmailInSuperAdminList('merchant@example.com', TEST_ADMINS), false);
+
+  // Regular merchant rejected at /admin
+  const merchantAtAdmin = evaluateServerAdminEligibility({
+    email: 'merchant@example.com',
+    storedRole: 'customer',
+    superAdminEmails: TEST_ADMINS,
+  });
+  assert.equal(merchantAtAdmin.allowed, false);
+  assert.equal(merchantAtAdmin.messageBn, 'এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই');
+
+  // Even if storedRole were somehow tampered outside SUPER_ADMIN_EMAILS, still rejected!
+  const nonListedAdminRole = evaluateServerAdminEligibility({
+    email: 'hacker@example.com',
+    storedRole: 'super_admin',
+    superAdminEmails: TEST_ADMINS,
+  });
+  assert.equal(nonListedAdminRole.allowed, false);
+
+  // Legitimate Super Admin succeeds even if customer-side isActive were toggled
+  const validAdmin = evaluateServerAdminEligibility({
+    email: 'admin@sendxbd.com',
+    storedRole: 'super_admin',
+    superAdminEmails: TEST_ADMINS,
+  });
+  assert.equal(validAdmin.allowed, true);
+});
+
+test('merchant portal blocks deactivated customers and non-owners in single-user mode, and enforces logout-all timestamps', () => {
+  const deactivatedCustomer = evaluateServerMerchantEligibility({
+    isActive: false,
+    editionMode: 'provider',
+    ownerUid: null,
+    uid: 'cust_1',
+    isSuperAdmin: false,
+  });
+  assert.equal(deactivatedCustomer.allowed, false);
+  assert.equal(deactivatedCustomer.deactivated, true);
+
+  const nonOwnerSingleUser = evaluateServerMerchantEligibility({
+    isActive: true,
+    editionMode: 'single_user',
+    ownerUid: 'owner_1',
+    uid: 'cust_2',
+    isSuperAdmin: false,
+  });
+  assert.equal(nonOwnerSingleUser.allowed, false);
+  assert.equal(nonOwnerSingleUser.singleUserBlocked, true);
+
+  // Dual-role owner / Super Admin can access merchant portal cleanly in single-user mode
+  const ownerAtLogin = evaluateServerMerchantEligibility({
+    isActive: true,
+    editionMode: 'single_user',
+    ownerUid: 'owner_1',
+    uid: 'owner_1',
+    isSuperAdmin: true,
+  });
+  assert.equal(ownerAtLogin.allowed, true);
+
+  // All-device logout invalidates older auth_time sessions on both merchant and admin
+  const revokedMerchant = evaluateServerMerchantEligibility({
+    isActive: true,
+    editionMode: 'provider',
+    ownerUid: null,
+    uid: 'cust_1',
+    isSuperAdmin: false,
+    tokenAuthTimeMs: 1_700_000_000_000,
+    sessionInvalidBeforeMs: 1_700_000_050_000,
+  });
+  assert.equal(revokedMerchant.allowed, false);
+  assert.equal(revokedMerchant.sessionRevoked, true);
+
+  const revokedAdmin = evaluateServerAdminEligibility({
+    email: 'admin@sendxbd.com',
+    storedRole: 'super_admin',
+    superAdminEmails: TEST_ADMINS,
+    tokenAuthTimeMs: 1_700_000_000_000,
+    sessionInvalidBeforeMs: 1_700_000_050_000,
+  });
+  assert.equal(revokedAdmin.allowed, false);
+  assert.equal(revokedAdmin.sessionRevoked, true);
+});

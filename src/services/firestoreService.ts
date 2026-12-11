@@ -1,0 +1,2788 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+  type Unsubscribe,
+  onSnapshot,
+} from 'firebase/firestore';
+import {
+  createUserWithEmailAndPassword,
+  GoogleAuthProvider,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type User,
+} from 'firebase/auth';
+import {
+  DEFAULT_PUBLIC_SETTINGS,
+  DEFAULT_SIM_ALERT_SETTINGS,
+  INITIAL_SEED_PLANS,
+  OWNER_EMAIL,
+  PROJECT_OWNER_GOOGLE_EMAIL,
+  SUPER_ADMIN_EMAILS,
+  type BdOperator,
+} from '../config/appConfig';
+import { isEmailInSuperAdminList } from '../utils/portalRules';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import type {
+  AdminAuditCategory,
+  AdminAuditRecord,
+  ApiKeyRecord,
+  BrandingSettings,
+  CampaignRecord,
+  ContactGroupRecord,
+  ContactRecord,
+  CustomerWebhookConfig,
+  CustomerWebhookLog,
+  EditionAuditRecord,
+  EditionSettings,
+  GatewayAlertRecord,
+  GatewayDeviceRecord,
+  GatewayRemoteCommandRecord,
+  LedgerEntry,
+  LicenceAuditRecord,
+  LicenceRecord,
+  OwnerAlertRecord,
+  OwnerAlertRuleSettings,
+  PaymentAuditRecord,
+  PaymentPublicSettings,
+  PlanRecord,
+  PublicFaqItem,
+  PublicSettings,
+  PublicSiteContent,
+  PurchaseRecord,
+  PurchaseRequest,
+  SimAlertSettings,
+  SimStockEntry,
+  SmsMessageRecord,
+  SmsTemplateRecord,
+  UserProfile,
+  WebhookRejectionRecord,
+  WebsiteRecord,
+} from '../types/models';
+import type { MessagePriority } from '../utils/gatewayRules';
+import {
+  DEFAULT_ACCENT_PRESET,
+  DEFAULT_BRAND_NAME,
+  resolveAccentPreset,
+  type EditionMode,
+  type LicenceEdition,
+  type RemoteCommandType,
+} from '../utils/prompt04Rules';
+import { DEFAULT_PUBLIC_SITE_CONTENT } from '../utils/prompt05Rules';
+import {
+  DEFAULT_MIN_TOPUP_SMS,
+  DEFAULT_TOPUP_RATE_BDT,
+  generateRechargeTokenBrowser,
+} from '../utils/paymentClientUtils';
+import {
+  analyzeSmsText,
+  canSendSms,
+  generateRawApiKey,
+  maskApiKey,
+  normalizeAndValidateDomain,
+  sha256Hex,
+  validateBdPhone,
+} from '../utils/smsUtils';
+
+function createRandomDocId(prefix: string): string {
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `${prefix}_${hex}`;
+}
+
+export async function ensureOrBootstrapUserProfile(
+  fbUser: User,
+  fallbackName?: string
+): Promise<UserProfile> {
+  const uid = fbUser.uid;
+  const userRef = doc(db, 'users', uid);
+  const existingSnap = await getDoc(userRef);
+  if (existingSnap.exists()) {
+    return existingSnap.data() as UserProfile;
+  }
+
+  const cleanEmail = (fbUser.email || '').trim().toLowerCase().slice(0, 160);
+  const cleanName = (fallbackName || fbUser.displayName || cleanEmail.split('@')[0] || 'ব্যবহারকারী')
+    .trim()
+    .slice(0, 100);
+
+  const isConfiguredOwner =
+    cleanEmail === OWNER_EMAIL.trim().toLowerCase() ||
+    (isEmailInSuperAdminList(cleanEmail, SUPER_ADMIN_EMAILS) &&
+      (cleanEmail !== PROJECT_OWNER_GOOGLE_EMAIL.trim().toLowerCase() || fbUser.emailVerified));
+
+  let assignedRole: 'customer' | 'super_admin' = 'customer';
+
+  if (isConfiguredOwner) {
+    try {
+      const bootstrapSnap = await getDoc(doc(db, 'settings', 'bootstrap'));
+      if (!bootstrapSnap.exists()) {
+        assignedRole = 'super_admin';
+      }
+    } catch {
+      assignedRole = 'customer';
+    }
+  }
+
+  const userPayload = {
+    uid,
+    name: cleanName,
+    email: cleanEmail,
+    role: assignedRole,
+    isActive: true,
+    planId: null,
+    planName: null,
+    smsBalance: 0,
+    totalCreditsGiven: 0,
+    totalSent: 0,
+    totalPending: 0,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (assignedRole === 'super_admin') {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'settings', 'bootstrap'), {
+        ownerUid: uid,
+        plansSeeded: false,
+        createdAt: serverTimestamp(),
+      });
+      batch.set(userRef, userPayload);
+      await batch.commit();
+
+      await seedInitialAdminDataIfEmpty();
+    } else {
+      await setDoc(userRef, userPayload);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `users/${uid}`);
+  }
+
+  const savedSnap = await getDoc(userRef);
+  return savedSnap.data() as UserProfile;
+}
+
+export async function registerAccount(
+  name: string,
+  email: string,
+  password: string
+): Promise<UserProfile> {
+  const cleanName = name.trim().slice(0, 100);
+  const cleanEmail = email.trim().toLowerCase().slice(0, 160);
+
+  if (!cleanName) {
+    throw new Error('আপনার নাম লিখুন।');
+  }
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    throw new Error('সঠিক ইমেইল ঠিকানা লিখুন।');
+  }
+  if (password.length < 6) {
+    throw new Error('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
+  }
+
+  // Respect Single-User mode cleanly before creating an Auth account
+  try {
+    const editionSnap = await getDoc(doc(db, 'settings', 'edition'));
+    if (editionSnap.exists() && editionSnap.data().mode === 'single_user') {
+      throw new Error('এই সিস্টেমটি Single-User মোডে চালু আছে — নতুন পাবলিক অ্যাকাউন্ট খোলা বন্ধ রয়েছে।');
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Single-User')) {
+      throw err;
+    }
+  }
+
+  const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+  try {
+    await updateProfile(cred.user, { displayName: cleanName });
+  } catch {
+    // Non-fatal profile display name error
+  }
+
+  return ensureOrBootstrapUserProfile(cred.user, cleanName);
+}
+
+export async function loginAccount(email: string, password: string): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !password) {
+    throw new Error('ইমেইল এবং পাসওয়ার্ড লিখুন।');
+  }
+  const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+  await ensureOrBootstrapUserProfile(cred.user);
+}
+
+export async function loginOnlyCredentials(email: string, password: string): Promise<User> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !password) {
+    throw new Error('ইমেইল এবং পাসওয়ার্ড লিখুন।');
+  }
+  const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+  return cred.user;
+}
+
+export async function loginWithGoogle(): Promise<void> {
+  const provider = new GoogleAuthProvider();
+  const cred = await signInWithPopup(auth, provider);
+  await ensureOrBootstrapUserProfile(cred.user);
+}
+
+export async function loginGoogleOnly(): Promise<User> {
+  const provider = new GoogleAuthProvider();
+  const cred = await signInWithPopup(auth, provider);
+  return cred.user;
+}
+
+export async function sendPortalPasswordResetEmail(
+  email: string,
+  portal: 'merchant' | 'admin'
+): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    throw new Error('সঠিক ইমেইল ঠিকানা লিখুন।');
+  }
+
+  const returnPath = portal === 'admin' ? '/admin' : '/login';
+  const continueUrl = `${window.location.origin}${returnPath}`;
+  try {
+    await sendPasswordResetEmail(auth, cleanEmail, {
+      url: continueUrl,
+      handleCodeInApp: false,
+    });
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    // Never reveal whether an email/admin account exists
+    if (code === 'auth/user-not-found' || code === 'auth/unauthorized-continue-uri') {
+      if (code === 'auth/unauthorized-continue-uri') {
+        try {
+          await sendPasswordResetEmail(auth, cleanEmail);
+        } catch {
+          return;
+        }
+      }
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function updateCustomerProfileName(uid: string, name: string): Promise<string> {
+  const cleanName = name.trim().slice(0, 100);
+  if (!cleanName) {
+    throw new Error('আপনার নাম লিখুন।');
+  }
+  await updateDoc(doc(db, 'users', uid), {
+    name: cleanName,
+    updatedAt: serverTimestamp(),
+  });
+  if (auth.currentUser && auth.currentUser.uid === uid) {
+    try {
+      await updateProfile(auth.currentUser, { displayName: cleanName });
+    } catch {
+      // Non-fatal
+    }
+  }
+  return cleanName;
+}
+
+export async function logoutAccount(): Promise<void> {
+  sessionStorage.removeItem('sendx_customer_tab');
+  sessionStorage.removeItem('sendx_admin_tab');
+  sessionStorage.removeItem('sendx_view');
+  await signOut(auth);
+}
+
+export async function ensureUserProfile(uid: string): Promise<UserProfile | null> {
+  const path = `users/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    if (snap.exists()) {
+      return snap.data() as UserProfile;
+    }
+    return null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+/**
+ * Seeds the 3 paid plans ONLY when the `plans` collection is completely empty.
+ * Never overwrites edited plans on reload or rebuild.
+ */
+export async function seedInitialAdminDataIfEmpty(): Promise<void> {
+  try {
+    const existingPlans = await getDocs(query(collection(db, 'plans'), limit(5)));
+    if (existingPlans.empty) {
+      const batch = writeBatch(db);
+      for (const plan of INITIAL_SEED_PLANS) {
+        batch.set(doc(db, 'plans', plan.id), {
+          ...plan,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+
+    const publicSettingsSnap = await getDoc(doc(db, 'settings', 'public'));
+    if (!publicSettingsSnap.exists()) {
+      await setDoc(doc(db, 'settings', 'public'), {
+        ...DEFAULT_PUBLIC_SETTINGS,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const simAlertsSnap = await getDoc(doc(db, 'settings', 'simAlerts'));
+    if (!simAlertsSnap.exists()) {
+      await setDoc(doc(db, 'settings', 'simAlerts'), {
+        ...DEFAULT_SIM_ALERT_SETTINGS,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const bootstrapRef = doc(db, 'settings', 'bootstrap');
+    const bootstrapSnap = await getDoc(bootstrapRef);
+    if (bootstrapSnap.exists() && bootstrapSnap.data()?.plansSeeded === false) {
+      await updateDoc(bootstrapRef, { plansSeeded: true });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'plans');
+  }
+}
+
+// =============================================================================
+// Public & Shared Reads
+// =============================================================================
+
+export function subscribePlans(onChange: (plans: PlanRecord[]) => void): Unsubscribe {
+  const q = query(collection(db, 'plans'), orderBy('sortOrder', 'asc'), limit(10));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => d.data() as PlanRecord);
+      onChange(items);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'plans');
+    }
+  );
+}
+
+export async function fetchPublicSettings(): Promise<PublicSettings> {
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'public'));
+    if (snap.exists()) {
+      return snap.data() as PublicSettings;
+    }
+    return { ...DEFAULT_PUBLIC_SETTINGS };
+  } catch {
+    return { ...DEFAULT_PUBLIC_SETTINGS };
+  }
+}
+
+export function subscribePublicSettings(onChange: (settings: PublicSettings) => void): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'settings', 'public'),
+    (snap) => {
+      if (snap.exists()) {
+        onChange(snap.data() as PublicSettings);
+      } else {
+        onChange({ ...DEFAULT_PUBLIC_SETTINGS });
+      }
+    },
+    () => {
+      onChange({ ...DEFAULT_PUBLIC_SETTINGS });
+    }
+  );
+}
+
+export function subscribeUserProfile(
+  uid: string,
+  onChange: (profile: UserProfile | null) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'users', uid),
+    (snap) => {
+      onChange(snap.exists() ? (snap.data() as UserProfile) : null);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, `users/${uid}`);
+    }
+  );
+}
+
+// =============================================================================
+// Customer Operations (Strictly Scoped to uid)
+// =============================================================================
+
+export function subscribeCustomerApiKey(
+  uid: string,
+  onChange: (record: ApiKeyRecord | null) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'apiKeys', uid),
+    (snap) => {
+      onChange(snap.exists() ? (snap.data() as ApiKeyRecord) : null);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, `apiKeys/${uid}`);
+    }
+  );
+}
+
+/**
+ * Generates or replaces the customer's single API key.
+ * Returns the full raw key ONCE in memory; Firestore stores ONLY maskedKey + SHA-256 keyHash.
+ */
+export async function generateOrReplaceApiKey(uid: string): Promise<{ rawKey: string; maskedKey: string }> {
+  const rawKey = generateRawApiKey();
+  const maskedKey = maskApiKey(rawKey);
+  const keyHash = await sha256Hex(rawKey);
+  const ref = doc(db, 'apiKeys', uid);
+
+  try {
+    await setDoc(ref, {
+      userId: uid,
+      maskedKey,
+      keyHash,
+      status: 'active',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return { rawKey, maskedKey };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `apiKeys/${uid}`);
+  }
+}
+
+function sortByCreatedAtDesc<T extends { createdAt: { toMillis?: () => number } | null }>(items: T[]): T[] {
+  return [...items].sort((a, b) => {
+    const aMs = a.createdAt && typeof a.createdAt.toMillis === 'function' ? a.createdAt.toMillis() : Date.now();
+    const bMs = b.createdAt && typeof b.createdAt.toMillis === 'function' ? b.createdAt.toMillis() : Date.now();
+    return bMs - aMs;
+  });
+}
+
+export function subscribeCustomerWebsites(
+  uid: string,
+  onChange: (websites: WebsiteRecord[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'websites'),
+    where('userId', '==', uid),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<WebsiteRecord, 'id'>),
+      }));
+      onChange(sortByCreatedAtDesc(items));
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'websites');
+    }
+  );
+}
+
+export async function addCustomerWebsite(uid: string, name: string, domain: string): Promise<void> {
+  const cleanName = name.trim().slice(0, 80);
+  if (!cleanName) {
+    throw new Error('ওয়েবসাইটের নাম লিখুন।');
+  }
+  const domainCheck = normalizeAndValidateDomain(domain);
+  if (!domainCheck.valid) {
+    throw new Error('সঠিক ডোমেইন লিখুন (যেমন: myshop.com)।');
+  }
+
+  const websiteId = createRandomDocId('web');
+  const rechargeToken = generateRechargeTokenBrowser();
+  try {
+    await setDoc(doc(db, 'websites', websiteId), {
+      userId: uid,
+      name: cleanName,
+      domain: domainCheck.normalized,
+      rechargeToken,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `websites/${websiteId}`);
+  }
+}
+
+export async function rotateWebsiteRechargeToken(websiteId: string): Promise<string> {
+  const nextToken = generateRechargeTokenBrowser();
+  try {
+    await updateDoc(doc(db, 'websites', websiteId), {
+      rechargeToken: nextToken,
+      updatedAt: serverTimestamp(),
+    });
+    return nextToken;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `websites/${websiteId}`);
+  }
+}
+
+export async function deleteCustomerWebsite(websiteId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'websites', websiteId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `websites/${websiteId}`);
+  }
+}
+
+export function subscribeCustomerPurchaseRequests(
+  uid: string,
+  onChange: (requests: PurchaseRequest[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'purchaseRequests'),
+    where('userId', '==', uid),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<PurchaseRequest, 'id'>),
+      }));
+      onChange(sortByCreatedAtDesc(items));
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'purchaseRequests');
+    }
+  );
+}
+
+export async function createPlanPurchaseRequest(
+  user: UserProfile,
+  plan: PlanRecord
+): Promise<void> {
+  if (!user.isActive) {
+    throw new Error('আপনার অ্যাকাউন্ট নিষ্ক্রিয় রয়েছে। প্ল্যান অনুরোধ করা যাবে না।');
+  }
+  const reqId = createRandomDocId('req');
+  try {
+    await setDoc(doc(db, 'purchaseRequests', reqId), {
+      userId: user.uid,
+      userName: user.name,
+      userEmail: user.email,
+      planId: plan.id,
+      planName: plan.name,
+      smsCount: plan.smsCount,
+      priceBdt: plan.priceBdt,
+      status: 'payment_pending',
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `purchaseRequests/${reqId}`);
+  }
+}
+
+export function subscribeCustomerMessages(
+  uid: string,
+  onChange: (messages: SmsMessageRecord[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'messages'),
+    where('userId', '==', uid),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<SmsMessageRecord, 'id'>),
+      }));
+      onChange(sortByCreatedAtDesc(items));
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'messages');
+    }
+  );
+}
+
+export function subscribeCustomerLedger(
+  uid: string,
+  onChange: (entries: LedgerEntry[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'wallets', uid, 'ledger'),
+    orderBy('createdAt', 'desc'),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<LedgerEntry, 'id'>),
+        }))
+      );
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, `wallets/${uid}/ledger`);
+    }
+  );
+}
+
+/**
+ * Atomically checks balance, deducts SMS parts from THIS customer's wallet only,
+ * queues message as 'pending' ("অপেক্ষমাণ"), and appends a debit entry to their ledger.
+ */
+export async function queueCustomerSms(
+  uid: string,
+  recipientRaw: string,
+  messageText: string,
+  options?: { websiteName?: string | null; priority?: MessagePriority }
+): Promise<{ parts: number; balanceAfter: number }> {
+  const phoneCheck = validateBdPhone(recipientRaw);
+  if (!phoneCheck.valid) {
+    throw new Error('সঠিক বাংলাদেশী মোবাইল নম্বর লিখুন (যেমন: 017XXXXXXXX)।');
+  }
+
+  const trimmedText = messageText.trim();
+  if (!trimmedText || trimmedText.length > 1000) {
+    throw new Error('SMS বার্তা ১ থেকে ১০০০ অক্ষরের মধ্যে হতে হবে।');
+  }
+
+  const analysis = analyzeSmsText(trimmedText);
+  if (analysis.parts <= 0 || analysis.parts > 20) {
+    throw new Error('SMS বার্তাটি খুব বড়। অনুগ্রহ করে সংক্ষিপ্ত করুন।');
+  }
+
+  const cleanWebsiteName =
+    options?.websiteName && options.websiteName.trim()
+      ? options.websiteName.trim().slice(0, 80)
+      : null;
+  const priority: MessagePriority = options?.priority === 'high' ? 'high' : 'normal';
+
+  const userRef = doc(db, 'users', uid);
+  const messageId = createRandomDocId('msg');
+  const ledgerId = createRandomDocId('ldg');
+  const messageRef = doc(db, 'messages', messageId);
+  const ledgerRef = doc(db, 'wallets', uid, 'ledger', ledgerId);
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const userSnap = await tx.get(userRef);
+      if (!userSnap.exists()) {
+        throw new Error('ব্যবহারকারীর অ্যাকাউন্ট পাওয়া যায়নি।');
+      }
+
+      const userData = userSnap.data() as UserProfile;
+      const gate = canSendSms(userData.smsBalance, analysis.parts, userData.isActive);
+      if (!gate.allowed) {
+        throw new Error(gate.reasonBn ?? 'SMS পাঠানো সম্ভব নয়।');
+      }
+
+      const balanceAfter = userData.smsBalance - analysis.parts;
+
+      tx.update(userRef, {
+        smsBalance: balanceAfter,
+        totalPending: userData.totalPending + 1,
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.set(messageRef, {
+        userId: uid,
+        userName: userData.name,
+        websiteName: cleanWebsiteName,
+        priority,
+        recipient: phoneCheck.normalized,
+        text: trimmedText,
+        encoding: analysis.encoding,
+        charCount: analysis.charCount,
+        parts: analysis.parts,
+        status: 'pending',
+        refunded: false,
+        stuckReturnCount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.set(ledgerRef, {
+        userId: uid,
+        type: 'debit',
+        amount: analysis.parts,
+        balanceAfter,
+        reason: `SMS কিউ (${phoneCheck.normalized} — ${analysis.parts} পার্ট)`,
+        createdBy: uid,
+        createdAt: serverTimestamp(),
+      });
+
+      return { parts: analysis.parts, balanceAfter };
+    });
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `messages/${messageId}`);
+  }
+}
+
+// =============================================================================
+// Super Admin Operations
+// =============================================================================
+
+export function subscribeAllUsers(onChange: (users: UserProfile[]) => void): Unsubscribe {
+  const q = query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(snap.docs.map((d) => d.data() as UserProfile));
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'users');
+    }
+  );
+}
+
+export function subscribeAllPendingMessages(
+  onChange: (messages: SmsMessageRecord[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'messages'),
+    where('status', '==', 'pending'),
+    limit(200)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<SmsMessageRecord, 'id'>),
+      }));
+      onChange(sortByCreatedAtDesc(items));
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'messages');
+    }
+  );
+}
+
+export function subscribeSimStock(onChange: (entries: SimStockEntry[]) => void): Unsubscribe {
+  const q = query(collection(db, 'simStock'), orderBy('createdAt', 'desc'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SimStockEntry, 'id'>),
+        }))
+      );
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'simStock');
+    }
+  );
+}
+
+export function subscribeSimAlertSettings(
+  onChange: (settings: SimAlertSettings) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'settings', 'simAlerts'),
+    (snap) => {
+      if (snap.exists()) {
+        onChange(snap.data() as SimAlertSettings);
+      } else {
+        onChange({ ...DEFAULT_SIM_ALERT_SETTINGS });
+      }
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, 'settings/simAlerts');
+    }
+  );
+}
+
+export async function toggleCustomerActiveStatus(
+  targetUserId: string,
+  nextActive: boolean
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', targetUserId), {
+      isActive: nextActive,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${targetUserId}`);
+  }
+}
+
+export async function adminAdjustCustomerBalance(params: {
+  adminUid: string;
+  targetUserId: string;
+  type: 'credit' | 'debit';
+  amount: number;
+  reason: string;
+  assignPlan?: { id: string; name: string } | null;
+}): Promise<void> {
+  const cleanAmount = Math.floor(params.amount);
+  const cleanReason = params.reason.trim().slice(0, 200);
+
+  if (!Number.isInteger(cleanAmount) || cleanAmount <= 0) {
+    throw new Error('সঠিক SMS সংখ্যা লিখুন (১ বা তার বেশি)।');
+  }
+  if (!cleanReason) {
+    throw new Error('অ্যাডজাস্টমেন্টের কারণ লেখা বাধ্যতামূলক।');
+  }
+
+  const userRef = doc(db, 'users', params.targetUserId);
+  const ledgerId = createRandomDocId('adj');
+  const ledgerRef = doc(db, 'wallets', params.targetUserId, 'ledger', ledgerId);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const userSnap = await tx.get(userRef);
+      if (!userSnap.exists()) {
+        throw new Error('গ্রাহক পাওয়া যায়নি।');
+      }
+      const userData = userSnap.data() as UserProfile;
+
+      let nextBalance: number;
+      let nextTotalCreditsGiven = userData.totalCreditsGiven;
+
+      if (params.type === 'credit') {
+        nextBalance = userData.smsBalance + cleanAmount;
+        nextTotalCreditsGiven = userData.totalCreditsGiven + cleanAmount;
+      } else {
+        if (userData.smsBalance < cleanAmount) {
+          throw new Error(`গ্রাহকের বর্তমান ব্যালেন্স ${userData.smsBalance} SMS। এর বেশি কাটা যাবে না।`);
+        }
+        nextBalance = userData.smsBalance - cleanAmount;
+      }
+
+      const updatePayload: Record<string, unknown> = {
+        smsBalance: nextBalance,
+        totalCreditsGiven: nextTotalCreditsGiven,
+        updatedAt: serverTimestamp(),
+      };
+
+      if (params.assignPlan) {
+        updatePayload.planId = params.assignPlan.id;
+        updatePayload.planName = params.assignPlan.name;
+      }
+
+      tx.update(userRef, updatePayload);
+      tx.set(ledgerRef, {
+        userId: params.targetUserId,
+        type: params.type,
+        amount: cleanAmount,
+        balanceAfter: nextBalance,
+        reason: cleanReason,
+        createdBy: params.adminUid,
+        createdAt: serverTimestamp(),
+      });
+    });
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `wallets/${params.targetUserId}/ledger/${ledgerId}`);
+  }
+}
+
+export async function updatePlanRecord(
+  planId: string,
+  payload: { name: string; smsCount: number; priceBdt: number; isPopular: boolean; sortOrder: number }
+): Promise<void> {
+  const cleanName = payload.name.trim().slice(0, 60);
+  const smsCount = Math.floor(payload.smsCount);
+  const priceBdt = Math.floor(payload.priceBdt);
+
+  if (!cleanName) {
+    throw new Error('প্ল্যানের নাম লিখুন।');
+  }
+  if (!Number.isInteger(smsCount) || smsCount <= 0) {
+    throw new Error('সঠিক SMS সংখ্যা লিখুন।');
+  }
+  if (!Number.isInteger(priceBdt) || priceBdt <= 0) {
+    throw new Error('সঠিক মূল্য (৳) লিখুন।');
+  }
+
+  try {
+    await updateDoc(doc(db, 'plans', planId), {
+      name: cleanName,
+      smsCount,
+      priceBdt,
+      isPopular: payload.isPopular,
+      sortOrder: payload.sortOrder,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `plans/${planId}`);
+  }
+}
+
+export async function addSimStockEntry(params: {
+  adminUid: string;
+  simNumber: string;
+  operator: BdOperator;
+  totalSmsBought: number;
+  expiryDate: string;
+}): Promise<void> {
+  const phoneCheck = validateBdPhone(params.simNumber);
+  if (!phoneCheck.valid) {
+    throw new Error('সঠিক SIM নম্বর লিখুন (যেমন: 018XXXXXXXX)।');
+  }
+  const bought = Math.floor(params.totalSmsBought);
+  if (!Number.isInteger(bought) || bought <= 0) {
+    throw new Error('কেনা SMS সংখ্যা ১ বা তার বেশি হতে হবে।');
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(params.expiryDate)) {
+    throw new Error('সঠিক মেয়াদোত্তীর্ণের তারিখ নির্বাচন করুন।');
+  }
+
+  const stockId = createRandomDocId('sim');
+  try {
+    await setDoc(doc(db, 'simStock', stockId), {
+      simNumber: phoneCheck.normalized,
+      operator: params.operator,
+      totalSmsBought: bought,
+      sentSmsCount: 0,
+      expiryDate: params.expiryDate,
+      createdBy: params.adminUid,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `simStock/${stockId}`);
+  }
+}
+
+export async function deleteSimStockEntry(stockId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'simStock', stockId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `simStock/${stockId}`);
+  }
+}
+
+export async function saveSimAlertSettings(settings: {
+  thresholdHigh: number;
+  thresholdMedium: number;
+  thresholdLow: number;
+  hardStopOnEmptyStock: boolean;
+}): Promise<void> {
+  const thresholdHigh = Math.max(0, Math.floor(settings.thresholdHigh));
+  const thresholdMedium = Math.max(0, Math.floor(settings.thresholdMedium));
+  const thresholdLow = Math.max(0, Math.floor(settings.thresholdLow));
+
+  try {
+    await setDoc(doc(db, 'settings', 'simAlerts'), {
+      thresholdHigh,
+      thresholdMedium,
+      thresholdLow,
+      hardStopOnEmptyStock: Boolean(settings.hardStopOnEmptyStock),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'settings/simAlerts');
+  }
+}
+
+export async function savePublicContactSettings(settings: {
+  contactPhone: string;
+  contactEmail: string;
+  contactAddress: string;
+}): Promise<void> {
+  try {
+    await setDoc(doc(db, 'settings', 'public'), {
+      contactPhone: settings.contactPhone.trim().slice(0, 40),
+      contactEmail: settings.contactEmail.trim().slice(0, 120),
+      contactAddress: settings.contactAddress.trim().slice(0, 200),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'settings/public');
+  }
+}
+
+export async function fetchCustomerDetailsForAdmin(targetUserId: string): Promise<{
+  ledger: LedgerEntry[];
+  messages: SmsMessageRecord[];
+  websites: WebsiteRecord[];
+  apiKey: ApiKeyRecord | null;
+}> {
+  try {
+    const [ledgerSnap, msgSnap, webSnap, keySnap] = await Promise.all([
+      getDocs(
+        query(collection(db, 'wallets', targetUserId, 'ledger'), orderBy('createdAt', 'desc'), limit(50))
+      ),
+      getDocs(
+        query(
+          collection(db, 'messages'),
+          where('userId', '==', targetUserId),
+          limit(50)
+        )
+      ),
+      getDocs(
+        query(
+          collection(db, 'websites'),
+          where('userId', '==', targetUserId),
+          limit(20)
+        )
+      ),
+      getDoc(doc(db, 'apiKeys', targetUserId)),
+    ]);
+
+    return {
+      ledger: ledgerSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<LedgerEntry, 'id'>) })),
+      messages: sortByCreatedAtDesc(
+        msgSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SmsMessageRecord, 'id'>) }))
+      ),
+      websites: sortByCreatedAtDesc(
+        webSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<WebsiteRecord, 'id'>) }))
+      ),
+      apiKey: keySnap.exists() ? (keySnap.data() as ApiKeyRecord) : null,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `users/${targetUserId}`);
+  }
+}
+
+// =============================================================================
+// Prompt 02: Gateway Devices, Pairing Codes, Alerts & Full Reports (Super Admin)
+// =============================================================================
+
+export function subscribeAllMessagesForAdmin(
+  onChange: (messages: SmsMessageRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'messages'), orderBy('createdAt', 'desc'), limit(300));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SmsMessageRecord, 'id'>),
+        }))
+      );
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'messages');
+    }
+  );
+}
+
+export function subscribeGatewayDevices(
+  onChange: (devices: GatewayDeviceRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'gatewayDevices'), orderBy('pairedAt', 'desc'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<GatewayDeviceRecord, 'id'>),
+        }))
+      );
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'gatewayDevices');
+    }
+  );
+}
+
+export function subscribeGatewayAlerts(
+  onChange: (alerts: GatewayAlertRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'gatewayAlerts'), orderBy('createdAt', 'desc'), limit(30));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<GatewayAlertRecord, 'id'>),
+        }))
+      );
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'gatewayAlerts');
+    }
+  );
+}
+
+export interface GeneratedPairingCodeResult {
+  code: string;
+  pairingToken: string;
+  expiresAtMs: number;
+  serverUrl: string;
+  qrDataUrl: string;
+}
+
+/**
+ * Generates a single-use 6-digit pairing code (valid 10 min) on the Express gateway backend,
+ * revokes any older active pairing codes in Firestore, and persists the new code token.
+ */
+export async function requestPairingCode(adminUid: string): Promise<GeneratedPairingCodeResult> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('অ্যাডমিন লগইন সেশন পাওয়া যায়নি।');
+  }
+
+  const idToken = await currentUser.getIdToken();
+  const res = await fetch('/api/admin/pairing-code', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({}),
+  });
+
+  const data = (await res.json()) as {
+    code?: string;
+    pairingToken?: string;
+    expiresAtMs?: number;
+    serverUrl?: string;
+    qrDataUrl?: string;
+    message?: string;
+  };
+
+  if (
+    !res.ok ||
+    !data.code ||
+    !data.pairingToken ||
+    !data.expiresAtMs ||
+    !data.serverUrl ||
+    !data.qrDataUrl
+  ) {
+    throw new Error(data.message || 'পেয়ারিং কোড তৈরি করতে সমস্যা হয়েছে।');
+  }
+
+  try {
+    // Revoke any previous active pairing codes in Firestore so old codes cannot be reused
+    const activeSnap = await getDocs(
+      query(collection(db, 'pairingCodes'), where('status', '==', 'active'), limit(20))
+    );
+    const batch = writeBatch(db);
+    for (const d of activeSnap.docs) {
+      batch.update(d.ref, {
+        status: 'revoked',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    batch.set(doc(db, 'pairingCodes', data.pairingToken), {
+      codeHint: `${data.code.slice(0, 2)}••••`,
+      status: 'active',
+      expiresAt: Timestamp.fromMillis(data.expiresAtMs),
+      createdBy: adminUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `pairingCodes/${data.pairingToken}`);
+  }
+
+  return {
+    code: data.code,
+    pairingToken: data.pairingToken,
+    expiresAtMs: data.expiresAtMs,
+    serverUrl: data.serverUrl,
+    qrDataUrl: data.qrDataUrl,
+  };
+}
+
+export async function setGatewayDevicePaused(deviceUid: string, paused: boolean): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'gatewayDevices', deviceUid), {
+      paused,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `gatewayDevices/${deviceUid}`);
+  }
+}
+
+export async function disconnectGatewayDevice(deviceUid: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'gatewayDevices', deviceUid), {
+      status: 'disconnected',
+      paused: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `gatewayDevices/${deviceUid}`);
+  }
+}
+
+export async function dismissGatewayAlert(alertId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'gatewayAlerts', alertId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `gatewayAlerts/${alertId}`);
+  }
+}
+
+// =============================================================================
+// Prompt 03: PayVerify Settings, Purchases, Audits, Customer Webhooks & Public Recharge
+// =============================================================================
+
+async function getAuthBearerToken(): Promise<string> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('আগে লগইন করুন।');
+  }
+  return currentUser.getIdToken();
+}
+
+export function subscribePaymentPublicSettings(
+  onChange: (settings: PaymentPublicSettings) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'settings', 'paymentPublic'),
+    (snap) => {
+      if (snap.exists()) {
+        const d = snap.data();
+        onChange({
+          topUpRateBdt:
+            typeof d.topUpRateBdt === 'number' ? d.topUpRateBdt : DEFAULT_TOPUP_RATE_BDT,
+          minTopUpSms:
+            typeof d.minTopUpSms === 'number' ? d.minTopUpSms : DEFAULT_MIN_TOPUP_SMS,
+          payverifyConfigured: Boolean(d.payverifyConfigured),
+          updatedAt: d.updatedAt ?? null,
+        });
+      } else {
+        onChange({
+          topUpRateBdt: DEFAULT_TOPUP_RATE_BDT,
+          minTopUpSms: DEFAULT_MIN_TOPUP_SMS,
+          payverifyConfigured: false,
+          updatedAt: null,
+        });
+      }
+    },
+    () => {
+      onChange({
+        topUpRateBdt: DEFAULT_TOPUP_RATE_BDT,
+        minTopUpSms: DEFAULT_MIN_TOPUP_SMS,
+        payverifyConfigured: false,
+        updatedAt: null,
+      });
+    }
+  );
+}
+
+export function subscribeCustomerPurchases(
+  uid: string,
+  onChange: (purchases: PurchaseRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'purchases'), where('userId', '==', uid), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<PurchaseRecord, 'id'>),
+      }));
+      onChange(sortByCreatedAtDesc(items));
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'purchases');
+    }
+  );
+}
+
+export function subscribeAllPurchasesForAdmin(
+  onChange: (purchases: PurchaseRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'purchases'), orderBy('createdAt', 'desc'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PurchaseRecord, 'id'>),
+        }))
+      );
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'purchases');
+    }
+  );
+}
+
+export function subscribePaymentAudits(
+  onChange: (audits: PaymentAuditRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'paymentAudits'), orderBy('createdAt', 'desc'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PaymentAuditRecord, 'id'>),
+        }))
+      );
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'paymentAudits');
+    }
+  );
+}
+
+export function subscribeWebhookRejections(
+  onChange: (logs: WebhookRejectionRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'webhookRejections'), orderBy('createdAt', 'desc'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<WebhookRejectionRecord, 'id'>),
+        }))
+      );
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'webhookRejections');
+    }
+  );
+}
+
+export function subscribeCustomerWebhookConfig(
+  uid: string,
+  onChange: (config: CustomerWebhookConfig | null) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'customerWebhooks', uid),
+    (snap) => {
+      onChange(snap.exists() ? (snap.data() as CustomerWebhookConfig) : null);
+    },
+    () => {
+      onChange(null);
+    }
+  );
+}
+
+export function subscribeCustomerWebhookLogs(
+  uid: string,
+  onChange: (logs: CustomerWebhookLog[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'customerWebhookLogs'),
+    where('userId', '==', uid),
+    limit(60)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<CustomerWebhookLog, 'id'>),
+      }));
+      onChange(sortByCreatedAtDesc(items));
+    },
+    () => {
+      onChange([]);
+    }
+  );
+}
+
+export interface AdminPaymentSettingsDto {
+  baseUrl: string;
+  storeKeyMasked: string | null;
+  storeKeySavedAt: string | null;
+  webhookSecretMasked: string | null;
+  webhookSecretSavedAt: string | null;
+  topUpRateBdt: number;
+  minTopUpSms: number;
+  updatedAt: string | null;
+}
+
+export async function fetchAdminPaymentSettings(): Promise<{
+  config: AdminPaymentSettingsDto;
+  webhookEndpointUrl: string;
+}> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/payment-settings', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    config?: AdminPaymentSettingsDto;
+    webhookEndpointUrl?: string;
+    message?: string;
+  };
+  if (!res.ok || !data.config) {
+    throw new Error(data.message || 'পেমেন্ট সেটিংস লোড করা যায়নি।');
+  }
+  return {
+    config: data.config,
+    webhookEndpointUrl: data.webhookEndpointUrl || '',
+  };
+}
+
+export async function saveAdminPaymentSettings(payload: {
+  baseUrl?: string;
+  storeKey?: string;
+  webhookSecret?: string;
+  topUpRateBdt?: number;
+  minTopUpSms?: number;
+}): Promise<{ config: AdminPaymentSettingsDto; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/payment-settings', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    config?: AdminPaymentSettingsDto;
+    message?: string;
+  };
+  if (!res.ok || !data.config) {
+    throw new Error(data.message || 'পেমেন্ট সেটিংস সংরক্ষণ করা যায়নি।');
+  }
+  return {
+    config: data.config,
+    message: data.message || 'সংরক্ষিত হয়েছে।',
+  };
+}
+
+export async function testAdminPayVerifyConnection(): Promise<{
+  ok: boolean;
+  messageBn: string;
+  checks?: {
+    baseUrlOk: boolean;
+    storeKeySaved: boolean;
+    webhookSecretSaved: boolean;
+    reachable: boolean;
+    httpStatus: number | null;
+  };
+}> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/payment-settings/test', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    messageBn?: string;
+    message?: string;
+    checks?: {
+      baseUrlOk: boolean;
+      storeKeySaved: boolean;
+      webhookSecretSaved: boolean;
+      reachable: boolean;
+      httpStatus: number | null;
+    };
+  };
+  if (!res.ok) {
+    throw new Error(data.messageBn || data.message || 'সংযোগ পরীক্ষা ব্যর্থ হয়েছে।');
+  }
+  return {
+    ok: Boolean(data.ok),
+    messageBn: data.messageBn || 'সংযোগ পরীক্ষা সম্পন্ন হয়েছে।',
+    checks: data.checks,
+  };
+}
+
+export async function markPurchasePaidManually(
+  purchaseId: string,
+  reason: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/purchases/${encodeURIComponent(purchaseId)}/mark-paid`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ reason }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ম্যানুয়াল পেমেন্ট সম্পন্ন করা যায়নি।');
+  }
+  return { message: data.message || 'পরিশোধিত হিসেবে চিহ্নিত হয়েছে।' };
+}
+
+export interface CheckoutCreateResult {
+  purchaseId: string;
+  reference: string;
+  type: 'plan' | 'topup';
+  planName: string | null;
+  smsCount: number;
+  amountBdt: number;
+  status: 'payment_pending';
+  expiresAtMs: number;
+  checkoutUrl: string | null;
+  warningBn: string | null;
+}
+
+export async function createCustomerCheckout(
+  payload: { type: 'plan'; planId: string } | { type: 'topup'; smsCount: number }
+): Promise<CheckoutCreateResult> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/payments/create-checkout', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as Partial<CheckoutCreateResult> & {
+    ok?: boolean;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.reference) {
+    throw new Error(data.message || 'পেমেন্ট অর্ডার তৈরি করা যায়নি।');
+  }
+  return data as CheckoutCreateResult;
+}
+
+export async function saveCustomerWebhookConfig(payload: {
+  url: string;
+  secret?: string;
+  rotateSecret?: boolean;
+}): Promise<{
+  url: string | null;
+  maskedSecret: string | null;
+  freshSecret: string | null;
+  message: string;
+}> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/customer/webhook', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    url?: string | null;
+    maskedSecret?: string | null;
+    freshSecret?: string | null;
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'Webhook সংরক্ষণ করা যায়নি।');
+  }
+  return {
+    url: data.url ?? null,
+    maskedSecret: data.maskedSecret ?? null,
+    freshSecret: data.freshSecret ?? null,
+    message: data.message || 'Webhook সংরক্ষিত হয়েছে।',
+  };
+}
+
+export async function sendCustomerTestWebhook(): Promise<{
+  delivered: boolean;
+  messageBn: string;
+}> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/customer/webhook/test', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    delivered?: boolean;
+    messageBn?: string;
+    message?: string;
+  };
+  if (!res.ok && data.delivered === undefined) {
+    throw new Error(data.messageBn || data.message || 'টেস্ট Webhook পাঠানো যায়নি।');
+  }
+  return {
+    delivered: Boolean(data.delivered),
+    messageBn: data.messageBn || data.message || 'টেস্ট সম্পন্ন হয়েছে।',
+  };
+}
+
+export interface PublicRechargeInfo {
+  website: { name: string; domain: string };
+  plans: Array<{
+    id: string;
+    name: string;
+    smsCount: number;
+    priceBdt: number;
+    isPopular: boolean;
+    sortOrder: number;
+  }>;
+  topUpRateBdt: number;
+  minTopUpSms: number;
+  payverifyConfigured: boolean;
+  branding?: {
+    brandName: string;
+    logoUrl: string | null;
+    accentColor: string;
+    accentHover: string;
+    accentSoft: string;
+  };
+}
+
+export async function fetchPublicRechargeInfo(token: string): Promise<PublicRechargeInfo> {
+  const res = await fetch(`/api/public/recharge/${encodeURIComponent(token)}`);
+  const data = (await res.json()) as Partial<PublicRechargeInfo> & {
+    ok?: boolean;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.website) {
+    throw new Error(data.message || 'রিচার্জ লিংকটি সঠিক নয় বা মেয়াদোত্তীর্ণ।');
+  }
+  return data as PublicRechargeInfo;
+}
+
+export async function createPublicRechargeCheckout(
+  token: string,
+  payload: { type: 'plan'; planId: string } | { type: 'topup'; smsCount: number }
+): Promise<CheckoutCreateResult> {
+  const res = await fetch(`/api/public/recharge/${encodeURIComponent(token)}/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as Partial<CheckoutCreateResult> & {
+    ok?: boolean;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.reference) {
+    throw new Error(data.message || 'পেমেন্ট শুরু করা যায়নি।');
+  }
+  return data as CheckoutCreateResult;
+}
+
+export interface PublicPurchaseStatus {
+  reference: string;
+  status: 'payment_pending' | 'paid' | 'expired' | 'amount_mismatch';
+  type: 'plan' | 'topup';
+  planName: string | null;
+  smsCount: number;
+  amountBdt: number;
+  expiresAtMs: number;
+  paidAt: string | null;
+}
+
+export async function fetchPublicPurchaseStatus(
+  reference: string
+): Promise<PublicPurchaseStatus> {
+  const res = await fetch(`/api/public/purchases/${encodeURIComponent(reference)}/status`);
+  const data = (await res.json()) as Partial<PublicPurchaseStatus> & {
+    ok?: boolean;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.reference) {
+    throw new Error(data.message || 'অর্ডারের অবস্থা পাওয়া যায়নি।');
+  }
+  return data as PublicPurchaseStatus;
+}
+
+// =============================================================================
+// Prompt 04: Licences, Branding, Edition Mode & Gateway Phone Remote Controls
+// =============================================================================
+
+export function subscribeBrandingSettings(
+  onChange: (branding: BrandingSettings) => void
+): Unsubscribe {
+  const defaultVal: BrandingSettings = {
+    brandName: DEFAULT_BRAND_NAME,
+    logoUrl: null,
+    logoSavedAt: null,
+    accentColor: DEFAULT_ACCENT_PRESET.primary,
+    accentHover: DEFAULT_ACCENT_PRESET.hover,
+    accentSoft: DEFAULT_ACCENT_PRESET.soft,
+    supportPhone: '',
+    supportEmail: '',
+    minAppVersion: '',
+    latestVersion: '',
+    seoTitle: null,
+    seoDescription: null,
+    ogImageUrl: null,
+    updatedAt: null,
+  };
+
+  return onSnapshot(
+    doc(db, 'settings', 'branding'),
+    (snap) => {
+      if (snap.exists()) {
+        const d = snap.data();
+        const preset = resolveAccentPreset(
+          typeof d.accentColor === 'string' ? d.accentColor : undefined
+        );
+        onChange({
+          brandName:
+            typeof d.brandName === 'string' && d.brandName.trim()
+              ? d.brandName.trim()
+              : DEFAULT_BRAND_NAME,
+          logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : null,
+          logoSavedAt: d.logoSavedAt ?? null,
+          accentColor: preset.primary,
+          accentHover: typeof d.accentHover === 'string' ? d.accentHover : preset.hover,
+          accentSoft: typeof d.accentSoft === 'string' ? d.accentSoft : preset.soft,
+          supportPhone: typeof d.supportPhone === 'string' ? d.supportPhone : '',
+          supportEmail: typeof d.supportEmail === 'string' ? d.supportEmail : '',
+          minAppVersion: typeof d.minAppVersion === 'string' ? d.minAppVersion : '',
+          latestVersion: typeof d.latestVersion === 'string' ? d.latestVersion : '',
+          seoTitle: typeof d.seoTitle === 'string' && d.seoTitle.trim() ? d.seoTitle.trim() : null,
+          seoDescription:
+            typeof d.seoDescription === 'string' && d.seoDescription.trim()
+              ? d.seoDescription.trim()
+              : null,
+          ogImageUrl:
+            typeof d.ogImageUrl === 'string' && d.ogImageUrl.trim() ? d.ogImageUrl.trim() : null,
+          updatedAt: d.updatedAt ?? null,
+        });
+      } else {
+        onChange(defaultVal);
+      }
+    },
+    () => {
+      onChange(defaultVal);
+    }
+  );
+}
+
+export function subscribeEditionSettings(
+  onChange: (edition: EditionSettings) => void
+): Unsubscribe {
+  const defaultVal: EditionSettings = {
+    mode: 'provider',
+    ownerUid: null,
+    updatedBy: null,
+    updatedAt: null,
+  };
+
+  return onSnapshot(
+    doc(db, 'settings', 'edition'),
+    (snap) => {
+      if (snap.exists()) {
+        const d = snap.data();
+        onChange({
+          mode: d.mode === 'single_user' ? 'single_user' : 'provider',
+          ownerUid: typeof d.ownerUid === 'string' && d.ownerUid ? d.ownerUid : null,
+          updatedBy: typeof d.updatedBy === 'string' && d.updatedBy ? d.updatedBy : null,
+          updatedAt: d.updatedAt ?? null,
+        });
+      } else {
+        onChange(defaultVal);
+      }
+    },
+    () => {
+      onChange(defaultVal);
+    }
+  );
+}
+
+export function subscribeEditionAudits(
+  onChange: (audits: EditionAuditRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'editionAudits'), orderBy('createdAt', 'desc'), limit(40));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<EditionAuditRecord, 'id'>),
+        }))
+      );
+    },
+    () => {
+      onChange([]);
+    }
+  );
+}
+
+export function subscribeLicences(
+  onChange: (licences: LicenceRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'licences'), orderBy('createdAt', 'desc'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<LicenceRecord, 'id'>),
+        }))
+      );
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'licences');
+    }
+  );
+}
+
+export function subscribeLicenceAudits(
+  onChange: (audits: LicenceAuditRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'licenceAudits'), orderBy('createdAt', 'desc'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<LicenceAuditRecord, 'id'>),
+        }))
+      );
+    },
+    () => {
+      onChange([]);
+    }
+  );
+}
+
+export function subscribeGatewayCommands(
+  onChange: (commands: GatewayRemoteCommandRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'gatewayCommands'), orderBy('createdAt', 'desc'), limit(150));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<GatewayRemoteCommandRecord, 'id'>),
+        }))
+      );
+    },
+    () => {
+      onChange([]);
+    }
+  );
+}
+
+export interface CreatedLicenceResult {
+  licenceId: string;
+  licenceKey: string;
+  maskedKey: string;
+  boundDomain: string;
+  edition: LicenceEdition;
+  isLifetime: boolean;
+  expiresAtIso: string | null;
+  allowedPhones: number;
+}
+
+export async function createAdminLicence(payload: {
+  buyerName: string;
+  buyerContact?: string;
+  edition: LicenceEdition;
+  boundDomain: string;
+  isLifetime: boolean;
+  expiryDate?: string;
+  allowedPhones: number;
+  pricePaidBdt?: number | null;
+  note?: string;
+}): Promise<CreatedLicenceResult> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/licences', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as Partial<CreatedLicenceResult> & {
+    ok?: boolean;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.licenceKey) {
+    throw new Error(data.message || 'লাইসেন্স তৈরি করা যায়নি।');
+  }
+  return data as CreatedLicenceResult;
+}
+
+export async function extendAdminLicence(
+  licenceId: string,
+  payload: { isLifetime: boolean; expiryDate?: string; reason?: string }
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/extend`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'মেয়াদ বাড়ানো যায়নি।');
+  }
+  return { message: data.message || 'মেয়াদ আপডেট হয়েছে।' };
+}
+
+export async function revokeAdminLicence(
+  licenceId: string,
+  reason: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/revoke`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ reason }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'লাইসেন্স বন্ধ করা যায়নি।');
+  }
+  return { message: data.message || 'লাইসেন্স বন্ধ করা হয়েছে।' };
+}
+
+export async function reactivateAdminLicence(
+  licenceId: string,
+  reason?: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/reactivate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ reason }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'লাইসেন্স পুনরায় চালু করা যায়নি।');
+  }
+  return { message: data.message || 'লাইসেন্স পুনরায় চালু হয়েছে।' };
+}
+
+export async function resetAdminLicenceBinding(
+  licenceId: string,
+  reason: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/reset-binding`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ reason }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ফোন বাইন্ডিং রিসেট করা যায়নি।');
+  }
+  return { message: data.message || 'ফোন বাইন্ডিং রিসেট হয়েছে।' };
+}
+
+export async function updateAdminLicenceNote(
+  licenceId: string,
+  note: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/note`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ note }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'নোট সংরক্ষণ করা যায়নি।');
+  }
+  return { message: data.message || 'নোট সংরক্ষিত হয়েছে।' };
+}
+
+export async function saveAdminBranding(payload: {
+  brandName: string;
+  accentColor: string;
+  logoUrl?: string;
+  supportPhone?: string;
+  supportEmail?: string;
+  minAppVersion?: string;
+  latestVersion?: string;
+  seoTitle?: string;
+  seoDescription?: string;
+  ogImageUrl?: string;
+}): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/branding', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ব্র্যান্ডিং সংরক্ষণ করা যায়নি।');
+  }
+  return { message: data.message || 'ব্র্যান্ডিং সংরক্ষিত হয়েছে।' };
+}
+
+export async function resetAdminBranding(): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/branding/reset', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'আসল ব্র্যান্ডে ফেরা যায়নি।');
+  }
+  return { message: data.message || 'আসল ব্র্যান্ডে ফিরিয়ে আনা হয়েছে।' };
+}
+
+export async function setAdminEditionMode(
+  mode: EditionMode
+): Promise<{ mode: EditionMode; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/edition', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ mode }),
+  });
+  const data = (await res.json()) as { ok?: boolean; mode?: EditionMode; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'এডিশন মোড পরিবর্তন করা যায়নি।');
+  }
+  return {
+    mode: data.mode === 'single_user' ? 'single_user' : 'provider',
+    message: data.message || 'এডিশন মোড আপডেট হয়েছে।',
+  };
+}
+
+export async function sendGatewayRemoteCommand(
+  deviceUid: string,
+  payload: { command: RemoteCommandType; testNumber?: string }
+): Promise<{ commandId: string; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/gateway/${encodeURIComponent(deviceUid)}/commands`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; commandId?: string; message?: string };
+  if (!res.ok || !data.ok || !data.commandId) {
+    throw new Error(data.message || 'রিমোট কমান্ড পাঠানো যায়নি।');
+  }
+  return {
+    commandId: data.commandId,
+    message: data.message || 'রিমোট কমান্ড কিউ হয়েছে।',
+  };
+}
+
+export async function resendGatewayRemoteCommand(
+  deviceUid: string,
+  oldCommandId: string,
+  testNumber?: string
+): Promise<{ commandId: string; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(
+    `/api/admin/gateway/${encodeURIComponent(deviceUid)}/commands/${encodeURIComponent(oldCommandId)}/resend`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(testNumber ? { testNumber } : {}),
+    }
+  );
+  const data = (await res.json()) as { ok?: boolean; commandId?: string; message?: string };
+  if (!res.ok || !data.ok || !data.commandId) {
+    throw new Error(data.message || 'কমান্ড পুনরায় পাঠানো যায়নি।');
+  }
+  return {
+    commandId: data.commandId,
+    message: data.message || 'নতুন কমান্ড কিউ হয়েছে।',
+  };
+}
+
+export async function sendOwnerSingleUserSms(payload: {
+  to: string;
+  message: string;
+  websiteName?: string | null;
+  priority?: MessagePriority;
+}): Promise<{ messageId: string; parts: number; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/owner/single-user-send', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    messageId?: string;
+    parts?: number;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.messageId) {
+    throw new Error(data.message || 'SMS কিউ করা যায়নি।');
+  }
+  return {
+    messageId: data.messageId,
+    parts: Number(data.parts || 1),
+    message: data.message || 'SMS কিউ হয়েছে।',
+  };
+}
+
+// =============================================================================
+// Prompt 05: Contacts, Groups, Templates, Campaigns, Alerts, Audits & Public CMS
+// =============================================================================
+
+export function subscribeContactGroups(
+  uid: string,
+  onChange: (groups: ContactGroupRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'contactGroups'), where('userId', '==', uid), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<ContactGroupRecord, 'id'>),
+      }));
+      onChange(list.sort((a, b) => a.name.localeCompare(b.name)));
+    },
+    () => onChange([])
+  );
+}
+
+export async function createContactGroup(uid: string, name: string): Promise<string> {
+  const trimmed = name.trim().slice(0, 60);
+  if (!trimmed) throw new Error('গ্রুপের নাম লিখুন।');
+  const id = createRandomDocId('grp');
+  await setDoc(doc(db, 'contactGroups', id), {
+    userId: uid,
+    name: trimmed,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  return id;
+}
+
+export async function renameContactGroup(groupId: string, name: string): Promise<void> {
+  const trimmed = name.trim().slice(0, 60);
+  if (!trimmed) throw new Error('গ্রুপের নাম লিখুন।');
+  await updateDoc(doc(db, 'contactGroups', groupId), {
+    name: trimmed,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function deleteContactGroup(groupId: string): Promise<void> {
+  await deleteDoc(doc(db, 'contactGroups', groupId));
+}
+
+export function subscribeContacts(
+  uid: string,
+  onChange: (contacts: ContactRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'contacts'), where('userId', '==', uid), limit(1000));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<ContactRecord, 'id'>),
+      }));
+      onChange(sortByCreatedAtDesc(items));
+    },
+    () => onChange([])
+  );
+}
+
+export async function createContact(
+  uid: string,
+  payload: { name: string; phone: string; groupIds: string[]; optedOut?: boolean }
+): Promise<string> {
+  const name = payload.name.trim().slice(0, 80);
+  if (!name) throw new Error('কনট্যাক্টের নাম লিখুন।');
+  const check = validateBdPhone(payload.phone);
+  if (!check.valid) throw new Error('সঠিক বাংলাদেশী মোবাইল নম্বর লিখুন।');
+
+  const id = createRandomDocId('cnt');
+  await setDoc(doc(db, 'contacts', id), {
+    userId: uid,
+    name,
+    phone: check.normalized,
+    groupIds: Array.from(new Set(payload.groupIds)).slice(0, 30),
+    optedOut: Boolean(payload.optedOut),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  return id;
+}
+
+export async function updateContact(
+  contactId: string,
+  payload: { name: string; phone: string; groupIds: string[]; optedOut: boolean }
+): Promise<void> {
+  const name = payload.name.trim().slice(0, 80);
+  if (!name) throw new Error('কনট্যাক্টের নাম লিখুন।');
+  const check = validateBdPhone(payload.phone);
+  if (!check.valid) throw new Error('সঠিক বাংলাদেশী মোবাইল নম্বর লিখুন।');
+
+  await updateDoc(doc(db, 'contacts', contactId), {
+    name,
+    phone: check.normalized,
+    groupIds: Array.from(new Set(payload.groupIds)).slice(0, 30),
+    optedOut: Boolean(payload.optedOut),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function toggleContactOptOut(contactId: string, optedOut: boolean): Promise<void> {
+  await updateDoc(doc(db, 'contacts', contactId), {
+    optedOut,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function deleteContact(contactId: string): Promise<void> {
+  await deleteDoc(doc(db, 'contacts', contactId));
+}
+
+export async function batchImportContacts(
+  uid: string,
+  rows: Array<{ name: string; phone: string; groupIds: string[] }>
+): Promise<number> {
+  if (rows.length === 0) return 0;
+  let imported = 0;
+  const chunkSize = 400;
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const slice = rows.slice(i, i + chunkSize);
+    const batch = writeBatch(db);
+    for (const r of slice) {
+      const id = createRandomDocId('cnt');
+      batch.set(doc(db, 'contacts', id), {
+        userId: uid,
+        name: r.name.trim().slice(0, 80) || r.phone,
+        phone: r.phone,
+        groupIds: r.groupIds.slice(0, 30),
+        optedOut: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      imported += 1;
+    }
+    await batch.commit();
+  }
+  return imported;
+}
+
+export function subscribeTemplates(
+  uid: string,
+  onChange: (templates: SmsTemplateRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'templates'), where('userId', '==', uid), limit(150));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<SmsTemplateRecord, 'id'>),
+      }));
+      onChange(sortByCreatedAtDesc(items));
+    },
+    () => onChange([])
+  );
+}
+
+export async function createTemplate(
+  uid: string,
+  payload: { title: string; body: string }
+): Promise<string> {
+  const title = payload.title.trim().slice(0, 80);
+  const body = payload.body.trim().slice(0, 1000);
+  if (!title) throw new Error('টেমপ্লেটের নাম লিখুন।');
+  if (!body) throw new Error('টেমপ্লেটের বার্তা লিখুন।');
+
+  const id = createRandomDocId('tpl');
+  await setDoc(doc(db, 'templates', id), {
+    userId: uid,
+    title,
+    body,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  return id;
+}
+
+export async function updateTemplate(
+  templateId: string,
+  payload: { title: string; body: string }
+): Promise<void> {
+  const title = payload.title.trim().slice(0, 80);
+  const body = payload.body.trim().slice(0, 1000);
+  if (!title) throw new Error('টেমপ্লেটের নাম লিখুন।');
+  if (!body) throw new Error('টেমপ্লেটের বার্তা লিখুন।');
+
+  await updateDoc(doc(db, 'templates', templateId), {
+    title,
+    body,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function deleteTemplate(templateId: string): Promise<void> {
+  await deleteDoc(doc(db, 'templates', templateId));
+}
+
+export function subscribeUserCampaigns(
+  uid: string,
+  onChange: (campaigns: CampaignRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'campaigns'), where('userId', '==', uid), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<CampaignRecord, 'id'>),
+      }));
+      onChange(sortByCreatedAtDesc(items));
+    },
+    () => onChange([])
+  );
+}
+
+export function subscribeAllCampaignsForAdmin(
+  onChange: (campaigns: CampaignRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'campaigns'), orderBy('createdAt', 'desc'), limit(150));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<CampaignRecord, 'id'>),
+        }))
+      );
+    },
+    () => onChange([])
+  );
+}
+
+export async function createCampaignApi(payload: {
+  name: string;
+  templateId?: string | null;
+  messageBody: string;
+  selectedGroupIds: string[];
+  selectedContactIds: string[];
+  pastedNumbersText: string;
+  mode: 'now' | 'scheduled';
+  scheduleDate?: string;
+  scheduleTime?: string;
+}): Promise<{
+  campaignId: string;
+  status: string;
+  totalRecipients: number;
+  totalParts: number;
+  message: string;
+}> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/campaigns', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    campaignId?: string;
+    status?: string;
+    totalRecipients?: number;
+    totalParts?: number;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.campaignId) {
+    throw new Error(data.message || 'ক্যাম্পেইন তৈরি করা যায়নি।');
+  }
+  return {
+    campaignId: data.campaignId,
+    status: data.status || 'running',
+    totalRecipients: Number(data.totalRecipients || 0),
+    totalParts: Number(data.totalParts || 0),
+    message: data.message || 'ক্যাম্পেইন তৈরি হয়েছে।',
+  };
+}
+
+export async function updateScheduledCampaignApi(
+  campaignId: string,
+  payload: {
+    name: string;
+    templateId?: string | null;
+    messageBody: string;
+    selectedGroupIds: string[];
+    selectedContactIds: string[];
+    pastedNumbersText: string;
+    scheduleDate: string;
+    scheduleTime: string;
+  }
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/campaigns/${encodeURIComponent(campaignId)}`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ক্যাম্পেইন আপডেট করা যায়নি।');
+  }
+  return { message: data.message || 'ক্যাম্পেইন আপডেট হয়েছে।' };
+}
+
+export async function cancelScheduledCampaignApi(
+  campaignId: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/campaigns/${encodeURIComponent(campaignId)}/cancel`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ক্যাম্পেইন বাতিল করা যায়নি।');
+  }
+  return { message: data.message || 'ক্যাম্পেইন বাতিল হয়েছে।' };
+}
+
+export function subscribeOwnerAlerts(
+  onChange: (alerts: OwnerAlertRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'ownerAlerts'), orderBy('updatedAt', 'desc'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<OwnerAlertRecord, 'id'>),
+        }))
+      );
+    },
+    () => onChange([])
+  );
+}
+
+export function subscribeOwnerAlertRules(
+  onChange: (rules: OwnerAlertRuleSettings) => void
+): Unsubscribe {
+  const defaults: OwnerAlertRuleSettings = {
+    offlineMinutesThreshold: 15,
+    failureSpikePerHourThreshold: 20,
+    licenceExpiryWarningDays: 7,
+    updatedAt: null,
+  };
+  return onSnapshot(
+    doc(db, 'settings', 'ownerAlertRules'),
+    (snap) => {
+      if (!snap.exists()) {
+        onChange(defaults);
+        return;
+      }
+      const d = snap.data();
+      onChange({
+        offlineMinutesThreshold:
+          typeof d.offlineMinutesThreshold === 'number' ? d.offlineMinutesThreshold : 15,
+        failureSpikePerHourThreshold:
+          typeof d.failureSpikePerHourThreshold === 'number'
+            ? d.failureSpikePerHourThreshold
+            : 20,
+        licenceExpiryWarningDays:
+          typeof d.licenceExpiryWarningDays === 'number' ? d.licenceExpiryWarningDays : 7,
+        updatedAt: d.updatedAt ?? null,
+      });
+    },
+    () => onChange(defaults)
+  );
+}
+
+export async function evaluateOwnerAlertsApi(): Promise<void> {
+  const token = await getAuthBearerToken();
+  await fetch('/api/admin/alerts/evaluate', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+}
+
+export async function markOwnerAlertReadApi(alertId: string): Promise<void> {
+  const token = await getAuthBearerToken();
+  await fetch(`/api/admin/alerts/${encodeURIComponent(alertId)}/read`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+}
+
+export async function markAllOwnerAlertsReadApi(): Promise<void> {
+  const token = await getAuthBearerToken();
+  await fetch('/api/admin/alerts/mark-all-read', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+}
+
+export async function saveOwnerAlertRulesApi(payload: {
+  offlineMinutesThreshold: number;
+  failureSpikePerHourThreshold: number;
+  licenceExpiryWarningDays: number;
+}): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/alert-rules', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'অ্যালার্ট নিয়ম সংরক্ষণ করা যায়নি।');
+  }
+  return { message: data.message || 'অ্যালার্ট নিয়ম সংরক্ষিত হয়েছে।' };
+}
+
+export function subscribeAdminAudits(
+  onChange: (audits: AdminAuditRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'adminAudits'), orderBy('createdAt', 'desc'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<AdminAuditRecord, 'id'>),
+        }))
+      );
+    },
+    () => onChange([])
+  );
+}
+
+export async function recordAdminAuditApi(payload: {
+  category: AdminAuditCategory;
+  action: string;
+  detailBn: string;
+  reason?: string | null;
+  targetId?: string | null;
+}): Promise<void> {
+  try {
+    const token = await getAuthBearerToken();
+    await fetch('/api/admin/audit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Non-fatal best effort audit call
+  }
+}
+
+export function subscribePublicSiteContent(
+  onChange: (content: PublicSiteContent) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'settings', 'publicSite'),
+    (snap) => {
+      if (!snap.exists()) {
+        onChange({ ...DEFAULT_PUBLIC_SITE_CONTENT, updatedAt: null });
+        return;
+      }
+      const d = snap.data();
+      const rawFaqs = Array.isArray(d.faqs) ? d.faqs : [];
+      const faqs: PublicFaqItem[] = rawFaqs
+        .filter(
+          (f: unknown): f is { id?: string; question: string; answer: string } =>
+            Boolean(f) &&
+            typeof (f as { question?: unknown }).question === 'string' &&
+            typeof (f as { answer?: unknown }).answer === 'string'
+        )
+        .map((f, i) => ({
+          id: typeof f.id === 'string' && f.id ? f.id : `faq_${i + 1}`,
+          question: f.question,
+          answer: f.answer,
+        }));
+
+      onChange({
+        faqs: faqs.length > 0 ? faqs : DEFAULT_PUBLIC_SITE_CONTENT.faqs,
+        termsText:
+          typeof d.termsText === 'string' && d.termsText.trim()
+            ? d.termsText
+            : DEFAULT_PUBLIC_SITE_CONTENT.termsText,
+        privacyText:
+          typeof d.privacyText === 'string' && d.privacyText.trim()
+            ? d.privacyText
+            : DEFAULT_PUBLIC_SITE_CONTENT.privacyText,
+        refundText:
+          typeof d.refundText === 'string' && d.refundText.trim()
+            ? d.refundText
+            : DEFAULT_PUBLIC_SITE_CONTENT.refundText,
+        updatedAt: d.updatedAt ?? null,
+      });
+    },
+    () => onChange({ ...DEFAULT_PUBLIC_SITE_CONTENT, updatedAt: null })
+  );
+}
+
+export async function savePublicSiteContentApi(payload: {
+  faqs: PublicFaqItem[];
+  termsText: string;
+  privacyText: string;
+  refundText: string;
+}): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/public-site', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'পাবলিক কন্টেন্ট সংরক্ষণ করা যায়নি।');
+  }
+  return { message: data.message || 'পাবলিক কন্টেন্ট সংরক্ষিত হয়েছে।' };
+}
+export interface PortalSessionStatus {
+  ok: boolean;
+  uid: string;
+  email: string;
+  isSuperAdmin: boolean;
+  isActive: boolean;
+  sessionRevoked: boolean;
+  adminAllowed: boolean;
+  adminRejectedReasonBn: string | null;
+  merchantAllowed: boolean;
+  singleUserBlockedForMerchant: boolean;
+  merchantRejectedReasonBn: string | null;
+  editionMode: 'provider' | 'single_user';
+}
+
+export async function fetchPortalSessionStatus(
+  forceRefresh: boolean = false
+): Promise<PortalSessionStatus> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('সেশন পাওয়া যায়নি।');
+  }
+  const token = await user.getIdToken(forceRefresh);
+  const res = await fetch('/api/auth/portal-session', {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const data = (await res.json()) as PortalSessionStatus & { message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'সেশন যাচাই করা যায়নি।');
+  }
+  return data;
+}
+
+export async function logoutAllDevicesApi(): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/auth/logout-all', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'সব ডিভাইস থেকে লগআউট করা যায়নি।');
+  }
+  sessionStorage.removeItem('sendx_customer_tab');
+  sessionStorage.removeItem('sendx_admin_tab');
+  sessionStorage.removeItem('sendx_view');
+  sessionStorage.removeItem('sendx_merchant_next');
+  sessionStorage.removeItem('sendx_admin_next');
+  await signOut(auth);
+  return { message: data.message || 'সব ডিভাইস থেকে লগআউট সম্পন্ন হয়েছে।' };
+}
+

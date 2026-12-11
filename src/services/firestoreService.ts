@@ -46,6 +46,8 @@ import type {
   CampaignRecord,
   ContactGroupRecord,
   ContactRecord,
+  CustomerAbuseLimitRecord,
+  CustomerNotificationRecord,
   CustomerWebhookConfig,
   CustomerWebhookLog,
   EditionAuditRecord,
@@ -53,6 +55,7 @@ import type {
   GatewayAlertRecord,
   GatewayDeviceRecord,
   GatewayRemoteCommandRecord,
+  GlobalAbuseSettings,
   LedgerEntry,
   LicenceAuditRecord,
   LicenceRecord,
@@ -70,6 +73,11 @@ import type {
   SimStockEntry,
   SmsMessageRecord,
   SmsTemplateRecord,
+  SupportInternalNoteRecord,
+  SupportTicketCategory,
+  SupportTicketMessageRecord,
+  SupportTicketRecord,
+  SupportTicketStatus,
   UserProfile,
   WebhookRejectionRecord,
   WebsiteRecord,
@@ -2785,4 +2793,585 @@ export async function logoutAllDevicesApi(): Promise<{ message: string }> {
   await signOut(auth);
   return { message: data.message || 'সব ডিভাইস থেকে লগআউট সম্পন্ন হয়েছে।' };
 }
+
+// =============================================================================
+// Prompt 08: Panel Send, Abuse Protection, Notifications & Support Tickets
+// =============================================================================
+
+export interface CustomerAbuseStatusPayload {
+  ok: boolean;
+  unlimited: boolean;
+  isTrustedCustomer: boolean;
+  sendingSuspended: boolean;
+  sendingSuspendedReasonBn: string | null;
+  limits: {
+    maxCampaignPartsPerDay: number | null;
+    maxRecipientsPerCampaign: number | null;
+    maxIdenticalCampaignPerHour: number | null;
+    maxOtpPartsPerDay: number | null;
+  };
+  usage: {
+    usedCampaignPartsToday: number;
+    usedOtpPartsToday: number;
+  };
+}
+
+export async function sendCustomerPanelSmsApi(payload: {
+  to: string;
+  text: string;
+  priority: MessagePriority;
+  websiteId?: string | null;
+}): Promise<{
+  ok: boolean;
+  heldForApproval?: boolean;
+  parts?: number;
+  balanceAfter?: number;
+  message: string;
+}> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/customer/sms/send', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      to: payload.to,
+      text: payload.text,
+      priority: payload.priority,
+      type: payload.priority === 'high' ? 'otp' : 'campaign',
+      websiteId: payload.websiteId ?? null,
+    }),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    heldForApproval?: boolean;
+    parts?: number;
+    balanceAfter?: number;
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'SMS কিউ করা সম্ভব হয়নি।');
+  }
+  return {
+    ok: true,
+    heldForApproval: Boolean(data.heldForApproval),
+    parts: typeof data.parts === 'number' ? data.parts : 1,
+    balanceAfter: typeof data.balanceAfter === 'number' ? data.balanceAfter : undefined,
+    message: data.message || 'SMS কিউতে "অপেক্ষমাণ" অবস্থায় যোগ হয়েছে।',
+  };
+}
+
+export async function fetchCustomerAbuseStatusApi(): Promise<CustomerAbuseStatusPayload> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/customer/abuse-status', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json()) as CustomerAbuseStatusPayload & { message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'সীমা তথ্য লোড করা যায়নি।');
+  }
+  return data;
+}
+
+export function subscribeCustomerNotifications(
+  userId: string,
+  onChange: (items: CustomerNotificationRecord[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'customerNotifications'),
+    where('userId', '==', userId),
+    limit(60)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<CustomerNotificationRecord, 'id'>),
+        }))
+        .sort((a, b) => {
+          const am = a.createdAt ? a.createdAt.toMillis() : 0;
+          const bm = b.createdAt ? b.createdAt.toMillis() : 0;
+          return bm - am;
+        });
+      onChange(list);
+    },
+    () => onChange([])
+  );
+}
+
+export async function markCustomerNotificationReadApi(notifId: string): Promise<void> {
+  const token = await getAuthBearerToken();
+  await fetch(`/api/customer/notifications/${encodeURIComponent(notifId)}/read`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+}
+
+export async function confirmReducedCampaignApi(campaignId: string): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/customer/campaigns/${encodeURIComponent(campaignId)}/confirm-reduce`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'নিশ্চিত করা যায়নি।');
+  }
+  return { message: data.message || 'নিশ্চিত হয়েছে।' };
+}
+
+export async function declineReducedCampaignApi(campaignId: string): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/customer/campaigns/${encodeURIComponent(campaignId)}/decline-reduce`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'বাতিল করা যায়নি।');
+  }
+  return { message: data.message || 'ক্যাম্পেইন বাতিল হয়েছে।' };
+}
+
+export function subscribeCustomerSupportTickets(
+  userId: string,
+  onChange: (tickets: SupportTicketRecord[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'supportTickets'),
+    where('userId', '==', userId),
+    limit(150)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<SupportTicketRecord, 'id'>) }))
+        .sort((a, b) => {
+          const am = a.updatedAt ? a.updatedAt.toMillis() : 0;
+          const bm = b.updatedAt ? b.updatedAt.toMillis() : 0;
+          return bm - am;
+        });
+      onChange(list);
+    },
+    () => onChange([])
+  );
+}
+
+export function subscribeAdminSupportTickets(
+  onChange: (tickets: SupportTicketRecord[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'supportTickets'), orderBy('updatedAt', 'desc'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SupportTicketRecord, 'id'>),
+        }))
+      );
+    },
+    () => onChange([])
+  );
+}
+
+export function subscribeTicketMessages(
+  ticketId: string,
+  onChange: (messages: SupportTicketMessageRecord[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'supportTickets', ticketId, 'messages'),
+    orderBy('createdAt', 'asc'),
+    limit(250)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SupportTicketMessageRecord, 'id'>),
+        }))
+      );
+    },
+    () => onChange([])
+  );
+}
+
+export function subscribeTicketInternalNotes(
+  ticketId: string,
+  onChange: (notes: SupportInternalNoteRecord[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'supportInternalNotes'),
+    where('ticketId', '==', ticketId),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<SupportInternalNoteRecord, 'id'>) }))
+        .sort((a, b) => {
+          const am = a.createdAt ? a.createdAt.toMillis() : 0;
+          const bm = b.createdAt ? b.createdAt.toMillis() : 0;
+          return am - bm;
+        });
+      onChange(list);
+    },
+    () => onChange([])
+  );
+}
+
+export async function createSupportTicketApi(payload: {
+  category: SupportTicketCategory;
+  subject: string;
+  message: string;
+  relatedTicketId?: string | null;
+}): Promise<{ ticketId: string; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/customer/tickets', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; ticketId?: string; message?: string };
+  if (!res.ok || !data.ok || !data.ticketId) {
+    throw new Error(data.message || 'সাপোর্ট টিকিট খোলা যায়নি।');
+  }
+  return { ticketId: data.ticketId, message: data.message || 'টিকিট জমা হয়েছে।' };
+}
+
+export async function replySupportTicketCustomerApi(
+  ticketId: string,
+  message: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/customer/tickets/${encodeURIComponent(ticketId)}/reply`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ message }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'উত্তর পাঠানো যায়নি।');
+  }
+  return { message: data.message || 'উত্তর পাঠানো হয়েছে।' };
+}
+
+export async function markSupportTicketCustomerReadApi(ticketId: string): Promise<void> {
+  const token = await getAuthBearerToken();
+  await fetch(`/api/customer/tickets/${encodeURIComponent(ticketId)}/read`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+}
+
+export async function markSupportTicketAdminReadApi(ticketId: string): Promise<void> {
+  const token = await getAuthBearerToken();
+  await fetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/read`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+}
+
+export async function replySupportTicketAdminApi(
+  ticketId: string,
+  message: string,
+  nextStatus: SupportTicketStatus = 'replied'
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/reply`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ message, nextStatus }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'উত্তর পাঠানো যায়নি।');
+  }
+  return { message: data.message || 'উত্তর পাঠানো হয়েছে।' };
+}
+
+export async function updateSupportTicketStatusAdminApi(
+  ticketId: string,
+  status: SupportTicketStatus
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/status`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ status }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'অবস্থা আপডেট করা যায়নি।');
+  }
+  return { message: data.message || 'অবস্থা আপডেট হয়েছে।' };
+}
+
+export async function addTicketInternalNoteAdminApi(
+  ticketId: string,
+  note: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/internal-note`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ note }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'নোট সংরক্ষণ করা যায়নি।');
+  }
+  return { message: data.message || 'অভ্যন্তরীণ নোট সংরক্ষিত হয়েছে।' };
+}
+
+export async function fetchAdminAbuseSettingsApi(): Promise<GlobalAbuseSettings> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/abuse/settings', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json()) as { ok?: boolean; settings?: GlobalAbuseSettings; message?: string };
+  if (!res.ok || !data.ok || !data.settings) {
+    throw new Error(data.message || 'সুরক্ষা সেটিংস লোড করা যায়নি।');
+  }
+  return data.settings;
+}
+
+export async function saveAdminAbuseSettingsApi(
+  payload: Omit<GlobalAbuseSettings, 'updatedAt'>
+): Promise<{ settings: GlobalAbuseSettings; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/abuse/settings', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    settings?: GlobalAbuseSettings;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.settings) {
+    throw new Error(data.message || 'সেটিংস সংরক্ষণ করা যায়নি।');
+  }
+  return { settings: data.settings, message: data.message || 'সংরক্ষিত হয়েছে।' };
+}
+
+export interface AdminCustomerAbuseUsageResponse {
+  usageByUser: Record<string, { campaignPartsToday: number; otpPartsToday: number }>;
+  overridesByUser: Record<string, Omit<CustomerAbuseLimitRecord, 'userId' | 'updatedAt'>>;
+}
+
+export async function fetchAdminAbuseCustomersUsageApi(): Promise<AdminCustomerAbuseUsageResponse> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/abuse/customers-usage', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    usageByUser?: Record<string, { campaignPartsToday: number; otpPartsToday: number }>;
+    overridesByUser?: Record<string, Omit<CustomerAbuseLimitRecord, 'userId' | 'updatedAt'>>;
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'তথ্য লোড করা যায়নি।');
+  }
+  return {
+    usageByUser: data.usageByUser ?? {},
+    overridesByUser: data.overridesByUser ?? {},
+  };
+}
+
+export async function saveAdminCustomerAbuseLimitsApi(
+  uid: string,
+  payload: {
+    maxCampaignPartsPerDay: number;
+    maxRecipientsPerCampaign: number;
+    maxIdenticalCampaignPerHour: number;
+    maxOtpPartsPerDay: number;
+    unlimited: boolean;
+    isTrustedCustomer: boolean;
+    sendingSuspended: boolean;
+    sendingSuspendedReasonBn?: string | null;
+  }
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/abuse/customers/${encodeURIComponent(uid)}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'গ্রাহকের সীমা আপডেট করা যায়নি।');
+  }
+  return { message: data.message || 'আপডেট হয়েছে।' };
+}
+
+export interface AdminGlobalOptOutItem {
+  id: string;
+  maskedPhone: string;
+  reason: string | null;
+  addedByName: string;
+  createdAtMs: number | null;
+}
+
+export async function fetchAdminGlobalOptOutsApi(): Promise<AdminGlobalOptOutItem[]> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/abuse/opt-outs', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json()) as { ok?: boolean; items?: AdminGlobalOptOutItem[]; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'Opt-Out তালিকা লোড করা যায়নি।');
+  }
+  return data.items ?? [];
+}
+
+export async function addAdminGlobalOptOutApi(payload: {
+  phone: string;
+  reason?: string;
+}): Promise<{ id: string; maskedPhone: string; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/abuse/opt-outs', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    id?: string;
+    maskedPhone?: string;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.id) {
+    throw new Error(data.message || 'নম্বর যোগ করা যায়নি।');
+  }
+  return {
+    id: data.id,
+    maskedPhone: data.maskedPhone || payload.phone,
+    message: data.message || 'যুক্ত হয়েছে।',
+  };
+}
+
+export async function removeAdminGlobalOptOutApi(entryId: string): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/abuse/opt-outs/${encodeURIComponent(entryId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'অপসারণ করা যায়নি।');
+  }
+  return { message: data.message || 'অপসারণ হয়েছে।' };
+}
+
+export async function approveCampaignAdminApi(campaignId: string): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/approve`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ক্যাম্পেইন অনুমোদন করা যায়নি।');
+  }
+  return { message: data.message || 'অনুমোদিত হয়েছে।' };
+}
+
+export async function rejectCampaignAdminApi(
+  campaignId: string,
+  reason: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/reject`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ reason }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'প্রত্যাখ্যান করা যায়নি।');
+  }
+  return { message: data.message || 'প্রত্যাখ্যাত হয়েছে।' };
+}
+
+export async function proposeReduceCampaignAdminApi(
+  campaignId: string,
+  reducedCount: number
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/propose-reduce`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ reducedCount }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'প্রস্তাব পাঠানো যায়নি।');
+  }
+  return { message: data.message || 'প্রস্তাব পাঠানো হয়েছে।' };
+}
+
 

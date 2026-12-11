@@ -9,6 +9,7 @@ import {
   Clock,
   CreditCard,
   LayoutDashboard,
+  LifeBuoy,
   ListChecks,
   Lock,
   LogOut,
@@ -32,6 +33,8 @@ import {
   seedInitialAdminDataIfEmpty,
   sendPortalPasswordResetEmail,
   subscribeAdminAudits,
+  subscribeAdminSupportTickets,
+  subscribeAllCampaignsForAdmin,
   subscribeAllMessagesForAdmin,
   subscribeAllPendingMessages,
   subscribeAllPurchasesForAdmin,
@@ -51,6 +54,7 @@ import {
 } from '../../services/firestoreService';
 import type {
   AdminAuditRecord,
+  CampaignRecord,
   EditionAuditRecord,
   GatewayAlertRecord,
   GatewayDeviceRecord,
@@ -68,6 +72,7 @@ import type {
   SimAlertSettings,
   SimStockEntry,
   SmsMessageRecord,
+  SupportTicketRecord,
   UserProfile,
   WebhookRejectionRecord,
 } from '../../types/models';
@@ -78,6 +83,7 @@ import { computeSimStockSummary, formatDateTime, formatNumber } from '../../util
 import { useBrand } from '../BrandContext';
 import { BrandWordmark } from '../BrandWordmark';
 import { Modal } from '../Modal';
+import { AdminAbuseControl } from './AdminAbuseControl';
 import { AdminAlerts } from './AdminAlerts';
 import { AdminAudits } from './AdminAudits';
 import { AdminBranding } from './AdminBranding';
@@ -89,6 +95,7 @@ import { AdminPlansEditor } from './AdminPlansEditor';
 import { AdminReports } from './AdminReports';
 import { AdminSetupGuide } from './AdminSetupGuide';
 import { AdminSimStock } from './AdminSimStock';
+import { AdminSupport } from './AdminSupport';
 
 interface AdminPanelProps {
   adminUser: UserProfile;
@@ -115,7 +122,14 @@ export function AdminPanel({
   const isSingleUser = edition.mode === 'single_user';
 
   const sanitizeAdminTab = (candidate: AdminTabId): AdminTabId => {
-    if (isSingleUser && (candidate === 'customers' || candidate === 'plans' || candidate === 'payments')) {
+    if (
+      isSingleUser &&
+      (candidate === 'customers' ||
+        candidate === 'plans' ||
+        candidate === 'payments' ||
+        candidate === 'abuse' ||
+        candidate === 'support')
+    ) {
       return 'dashboard';
     }
     return candidate;
@@ -150,6 +164,9 @@ export function AdminPanel({
     updatedAt: null,
   });
   const [adminAudits, setAdminAudits] = useState<AdminAuditRecord[]>([]);
+  const [allCampaigns, setAllCampaigns] = useState<CampaignRecord[]>([]);
+  const [supportTickets, setSupportTickets] = useState<SupportTicketRecord[]>([]);
+  const [inspectCustomerId, setInspectCustomerId] = useState<string | null>(null);
 
   // Footer contact settings popup
   const [contactModalOpen, setContactModalOpen] = useState(false);
@@ -175,7 +192,11 @@ export function AdminPanel({
   useEffect(() => {
     if (
       isSingleUser &&
-      (activeTab === 'customers' || activeTab === 'plans' || activeTab === 'payments')
+      (activeTab === 'customers' ||
+        activeTab === 'plans' ||
+        activeTab === 'payments' ||
+        activeTab === 'abuse' ||
+        activeTab === 'support')
     ) {
       setActiveTab('dashboard');
       onNavigateTab?.('dashboard');
@@ -208,6 +229,8 @@ export function AdminPanel({
     const unsubOwnerAlerts = subscribeOwnerAlerts(setOwnerAlerts);
     const unsubOwnerAlertRules = subscribeOwnerAlertRules(setOwnerAlertRules);
     const unsubAdminAudits = subscribeAdminAudits(setAdminAudits);
+    const unsubCampaigns = subscribeAllCampaignsForAdmin(setAllCampaigns);
+    const unsubTickets = subscribeAdminSupportTickets(setSupportTickets);
 
     return () => {
       unsubUsers();
@@ -227,6 +250,8 @@ export function AdminPanel({
       unsubOwnerAlerts();
       unsubOwnerAlertRules();
       unsubAdminAudits();
+      unsubCampaigns();
+      unsubTickets();
     };
   }, [adminUser.uid]);
 
@@ -280,6 +305,10 @@ export function AdminPanel({
   const boundLicenceDevice = activeDevices.find((d) => Boolean(d.licenceId)) ?? null;
   const activeOwnerAlerts = ownerAlerts.filter((a) => a.status === 'active');
   const unreadOwnerAlertsCount = activeOwnerAlerts.filter((a) => !a.isRead).length;
+  const pendingApprovalCount = allCampaigns.filter(
+    (c) => c.status === 'pending_approval' || c.status === 'reduced_pending_confirm'
+  ).length;
+  const unreadTicketsCount = supportTickets.filter((t) => t.unreadByAdmin).length;
 
   const sidebarItems: {
     id: AdminTabId;
@@ -306,6 +335,18 @@ export function AdminPanel({
         { id: 'payments', label: 'পেমেন্ট সেটিংস', icon: Wallet },
         { id: 'reports', label: 'রিপোর্ট', icon: BarChart3 },
         { id: 'customers', label: 'গ্রাহক তালিকা', icon: Users },
+        {
+          id: 'abuse',
+          label: 'সুরক্ষা ও অনুমোদন',
+          icon: ShieldAlert,
+          badgeCount: pendingApprovalCount,
+        },
+        {
+          id: 'support',
+          label: 'সাপোর্ট',
+          icon: LifeBuoy,
+          badgeCount: unreadTicketsCount,
+        },
         { id: 'plans', label: 'প্ল্যান সম্পাদনা', icon: CreditCard },
         { id: 'simstock', label: 'SIM স্টক', icon: Smartphone },
         { id: 'queue', label: 'SMS কিউ', icon: ListChecks },
@@ -345,7 +386,10 @@ export function AdminPanel({
       handleSelectTab('reports');
       return;
     }
-    if (target === 'payments' && isSingleUser) {
+    if (
+      isSingleUser &&
+      (target === 'payments' || target === 'abuse' || target === 'support' || target === 'customers')
+    ) {
       handleSelectTab('reports');
       return;
     }
@@ -848,12 +892,35 @@ export function AdminPanel({
               messages={allMessages}
               customers={isSingleUser ? [] : customers}
               purchases={isSingleUser ? [] : allPurchases}
+              devices={gatewayDevices}
               singleUserMode={isSingleUser}
+              onOpenCustomer={
+                isSingleUser
+                  ? undefined
+                  : (uid) => {
+                      setInspectCustomerId(uid);
+                      handleSelectTab('customers');
+                    }
+              }
             />
           )}
 
           {activeTab === 'customers' && !isSingleUser && (
-            <AdminCustomers adminUid={adminUser.uid} customers={customers} plans={plans} />
+            <AdminCustomers
+              adminUid={adminUser.uid}
+              customers={customers}
+              plans={plans}
+              inspectUserId={inspectCustomerId}
+              onClearInspectUser={() => setInspectCustomerId(null)}
+            />
+          )}
+
+          {activeTab === 'abuse' && !isSingleUser && (
+            <AdminAbuseControl campaigns={allCampaigns} />
+          )}
+
+          {activeTab === 'support' && !isSingleUser && (
+            <AdminSupport tickets={supportTickets} />
           )}
 
           {activeTab === 'plans' && !isSingleUser && (
@@ -1020,14 +1087,21 @@ export function AdminPanel({
                   key={item.id}
                   type="button"
                   onClick={() => handleSelectTab(item.id)}
-                  className={`w-full min-h-[48px] px-4 py-3 rounded-xl flex items-center gap-3 text-sm font-semibold cursor-pointer ${
+                  className={`w-full min-h-[48px] px-4 py-3 rounded-xl flex items-center justify-between gap-3 text-sm font-semibold cursor-pointer ${
                     activeTab === item.id
                       ? 'brand-soft-bg brand-text'
                       : 'text-[#1A2421] hover:bg-[#FAF6F0]'
                   }`}
                 >
-                  <Icon className="w-5 h-5 shrink-0" />
-                  <span>{item.label}</span>
+                  <span className="flex items-center gap-3">
+                    <Icon className="w-5 h-5 shrink-0" />
+                    <span>{item.label}</span>
+                  </span>
+                  {typeof item.badgeCount === 'number' && item.badgeCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-[#9B1C1C] text-white text-[11px] font-bold tabular-nums">
+                      {formatNumber(item.badgeCount)}
+                    </span>
+                  )}
                 </button>
               );
             })}

@@ -186,7 +186,7 @@ service cloud.firestore {
           'recipient', 'text', 'encoding', 'charCount', 'parts', 'status',
           'claimedByDeviceId', 'claimedByDeviceName', 'claimedAt',
           'sentAt', 'deliveredAt', 'failedAt',
-          'simSlot', 'simNumber', 'failureReason',
+          'simSlot', 'simNumber', 'failureReason', 'failureCategory',
           'refunded', 'stuckReturnCount', 'lastStuckNote',
           'createdAt', 'updatedAt'
         ]) &&
@@ -215,6 +215,7 @@ service cloud.firestore {
         (!('simSlot' in data) || data.simSlot == null || (data.simSlot is int && data.simSlot >= 1 && data.simSlot <= 4)) &&
         (!('simNumber' in data) || data.simNumber == null || (data.simNumber is string && data.simNumber.size() <= 20)) &&
         (!('failureReason' in data) || data.failureReason == null || (data.failureReason is string && data.failureReason.size() <= 240)) &&
+        (!('failureCategory' in data) || data.failureCategory == null || (data.failureCategory is string && data.failureCategory.size() <= 40)) &&
         (!('refunded' in data) || data.refunded is bool) &&
         (!('stuckReturnCount' in data) || (data.stuckReturnCount is int && data.stuckReturnCount >= 0 && data.stuckReturnCount <= 5)) &&
         (!('lastStuckNote' in data) || data.lastStuckNote == null || (data.lastStuckNote is string && data.lastStuckNote.size() <= 240)) &&
@@ -694,7 +695,7 @@ service cloud.firestore {
             incoming().updatedAt == request.time &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'sentAt', 'deliveredAt', 'failedAt',
-              'simSlot', 'simNumber', 'failureReason', 'refunded', 'updatedAt'
+              'simSlot', 'simNumber', 'failureReason', 'failureCategory', 'refunded', 'updatedAt'
             ])
           ) ||
           (
@@ -704,9 +705,10 @@ service cloud.firestore {
             incoming().updatedAt == request.time &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'claimedByDeviceId', 'claimedByDeviceName', 'claimedAt',
-              'stuckReturnCount', 'lastStuckNote', 'failedAt', 'failureReason', 'refunded', 'updatedAt'
+              'stuckReturnCount', 'lastStuckNote', 'failedAt', 'failureReason', 'failureCategory', 'refunded', 'updatedAt'
             ])
-          )
+          ) ||
+          isBackendService()
         );
 
       allow delete: if false;
@@ -1088,6 +1090,88 @@ service cloud.firestore {
       allow list: if false;
       allow create, update: if isBackendService();
       allow delete: if false;
+    }
+
+    // =========================================================================
+    // 17. Prompt 08: Abuse Protection, Customer Notifications & Support Tickets
+    // =========================================================================
+
+    // Global Abuse Settings (contains blockedWords — STRICTLY Admin & Backend ONLY)
+    match /settings/abuseProtection {
+      allow get: if isAdmin() || isBackendService();
+      allow list: if false;
+      allow create, update: if isBackendService();
+      allow delete: if false;
+    }
+
+    // Per-Customer Abuse Limits & Suspension State
+    match /customerAbuseLimits/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create, update: if isValidId(userId) && isBackendService();
+      allow delete: if false;
+    }
+
+    // Global Complaint-Based Opt-Out List (STRICTLY Admin & Backend ONLY — never customer readable)
+    match /globalOptOuts/{entryId} {
+      allow get: if isValidId(entryId) && (isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create, update, delete: if isValidId(entryId) && isBackendService();
+    }
+
+    // Per-Customer Notifications (owner read & mark-read; backend creates)
+    match /customerNotifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow create: if isValidId(notificationId) && isBackendService();
+      allow update: if isValidId(notificationId) && isSignedIn() && (
+        isBackendService() ||
+        (
+          existing().userId == request.auth.uid &&
+          incoming().userId == existing().userId &&
+          incoming().isRead == true &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'readAt'])
+        )
+      );
+      allow delete: if false;
+    }
+
+    // Support Tickets (strict per-customer isolation; backend handles creation/replies/reopen rules)
+    match /supportTickets/{ticketId} {
+      allow get: if isValidId(ticketId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow create, update: if isValidId(ticketId) && isBackendService();
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isValidId(ticketId) && isValidId(messageId) && isSignedIn() && (
+          get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.userId == request.auth.uid ||
+          isAdmin() ||
+          isBackendService()
+        );
+        allow list: if isValidId(ticketId) && isSignedIn() && (
+          get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.userId == request.auth.uid ||
+          isAdmin() ||
+          isBackendService()
+        );
+        allow create: if isValidId(ticketId) && isValidId(messageId) && isBackendService();
+        allow update, delete: if false;
+      }
+    }
+
+    // Support Internal Notes (STRICTLY Super Admin + Backend ONLY — isolated from customers!)
+    match /supportInternalNotes/{noteId} {
+      allow get: if isValidId(noteId) && (isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create, update, delete: if isValidId(noteId) && isBackendService();
     }
   }
 }

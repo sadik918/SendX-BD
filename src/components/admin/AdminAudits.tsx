@@ -15,6 +15,8 @@ const CATEGORY_LABELS: Record<'all' | AdminAuditCategory, string> = {
   edition: 'এডিশন',
   branding: 'ব্র্যান্ডিং ও CMS',
   gateway: 'গেটওয়ে ফোন',
+  abuse: 'সুরক্ষা ও অনুমোদন',
+  support: 'সাপোর্ট',
 };
 
 export function AdminAudits({ audits }: AdminAuditsProps) {

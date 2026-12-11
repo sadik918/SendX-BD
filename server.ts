@@ -74,9 +74,15 @@ import {
 import {
   evaluateAndSyncOwnerAlerts,
   processDueScheduledCampaigns,
+  queueCampaignMessages,
   registerPrompt05Routes,
   syncCampaignProgressById,
 } from './src/server/prompt05Routes';
+import { classifyFailureReason } from './src/utils/prompt08Rules';
+import {
+  checkAndTriggerInvalidRateHealth,
+  registerPrompt08Routes,
+} from './src/server/prompt08Routes';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1164,6 +1170,10 @@ async function startServer() {
       typeof req.body?.failureReason === 'string' && req.body.failureReason.trim()
         ? req.body.failureReason.trim().slice(0, 240)
         : null;
+    const explicitFailureCategory =
+      typeof req.body?.failureCategory === 'string' && req.body.failureCategory.trim()
+        ? req.body.failureCategory.trim().slice(0, 40)
+        : null;
 
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(jobId)) {
       res.status(400).json({
@@ -1237,8 +1247,16 @@ async function startServer() {
             idempotent: true,
             status: currentStatus,
             refunded: alreadyRefunded,
+            failureCategory: null,
           };
         }
+
+        const resolvedFailureReason = decision.setFailedAt
+          ? failureReasonRaw || 'গেটওয়ে ফোন থেকে SMS পাঠানো ব্যর্থ হয়েছে।'
+          : null;
+        const resolvedFailureCategory = decision.setFailedAt
+          ? classifyFailureReason(resolvedFailureReason, explicitFailureCategory)
+          : null;
 
         const msgUpdate: Record<string, unknown> = {
           status: decision.nextStatus,
@@ -1251,7 +1269,8 @@ async function startServer() {
         if (decision.setDeliveredAt) msgUpdate.deliveredAt = serverTimestamp();
         if (decision.setFailedAt) {
           msgUpdate.failedAt = serverTimestamp();
-          msgUpdate.failureReason = failureReasonRaw || 'গেটওয়ে ফোন থেকে SMS পাঠানো ব্যর্থ হয়েছে।';
+          msgUpdate.failureReason = resolvedFailureReason;
+          msgUpdate.failureCategory = resolvedFailureCategory;
         }
         if (decision.shouldRefund) {
           msgUpdate.refunded = true;
@@ -1312,9 +1331,8 @@ async function startServer() {
           refunded: decision.shouldRefund || alreadyRefunded,
           to: String(msgData.recipient || ''),
           parts: typeof msgData.parts === 'number' ? msgData.parts : 1,
-          failureReason: decision.setFailedAt
-            ? failureReasonRaw || 'গেটওয়ে ফোন থেকে SMS পাঠানো ব্যর্থ হয়েছে।'
-            : null,
+          failureReason: resolvedFailureReason,
+          failureCategory: resolvedFailureCategory,
         };
       });
 
@@ -1335,6 +1353,15 @@ async function startServer() {
 
       if (!result.idempotent && typeof preData.campaignId === 'string' && preData.campaignId) {
         void syncCampaignProgressById(session.db, preData.campaignId);
+      }
+
+      if (
+        !result.idempotent &&
+        result.status === 'failed' &&
+        'failureCategory' in result &&
+        result.failureCategory === 'invalid_number'
+      ) {
+        void checkAndTriggerInvalidRateHealth(getBackendService, targetUserId);
       }
 
       res.json({
@@ -1396,6 +1423,16 @@ async function startServer() {
     app,
     firebaseConfig,
     getBackendService,
+  });
+
+  // Register Prompt 08 Delivery Intelligence, Abuse Protection & Support Tickets routes
+  registerPrompt08Routes({
+    app,
+    getBackendService,
+    verifyCustomerBearerToken: (idToken) =>
+      verifyCustomerBearerToken(firebaseConfig, idToken, getBackendService),
+    verifySuperAdminBearerToken,
+    queueCampaignMessages,
   });
 
   // Catch-all 404 for unknown /api routes

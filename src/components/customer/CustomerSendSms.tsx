@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { AlertCircle, CheckCircle2, Info, Send } from 'lucide-react';
-import { queueCustomerSms, sendOwnerSingleUserSms } from '../../services/firestoreService';
+import { sendCustomerPanelSmsApi, sendOwnerSingleUserSms } from '../../services/firestoreService';
 import type { UserProfile, WebsiteRecord } from '../../types/models';
 import type { MessagePriority } from '../../utils/gatewayRules';
 import { analyzeSmsText, canSendSms, formatNumber, validateBdPhone } from '../../utils/smsUtils';
@@ -79,12 +79,17 @@ export function CustomerSendSms({
 
     setSubmitting(true);
     try {
-      const result = await queueCustomerSms(user.uid, phoneCheck.normalized, trimmed, {
-        websiteName: websiteName || null,
+      const matchedWeb = websites.find((w) => w.name === websiteName);
+      const result = await sendCustomerPanelSmsApi({
+        to: phoneCheck.normalized,
+        text: trimmed,
         priority,
+        websiteId: matchedWeb ? matchedWeb.id : null,
       });
       setSuccess(
-        `বার্তাটি কিউতে "অপেক্ষমাণ" হিসেবে যোগ হয়েছে (${result.parts} SMS কাটা হয়েছে, নতুন ব্যালেন্স ${formatNumber(result.balanceAfter)} SMS)।`
+        result.heldForApproval
+          ? result.message
+          : `বার্তাটি কিউতে "অপেক্ষমাণ" হিসেবে যোগ হয়েছে (${result.parts ?? liveAnalysis.parts} SMS কাটা হয়েছে${typeof result.balanceAfter === 'number' ? `, নতুন ব্যালেন্স ${formatNumber(result.balanceAfter)} SMS` : ''})।`
       );
       setRecipient('');
       setText('');

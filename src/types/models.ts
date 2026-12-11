@@ -112,6 +112,7 @@ export interface SmsMessageRecord {
   simSlot?: number | null;
   simNumber?: string | null;
   failureReason?: string | null;
+  failureCategory?: string | null;
   refunded?: boolean;
   stuckReturnCount?: number;
   lastStuckNote?: string | null;
@@ -421,6 +422,9 @@ export interface CampaignRecipientSnapshot {
 
 export type CampaignStatus =
   | 'scheduled'
+  | 'pending_approval'
+  | 'reduced_pending_confirm'
+  | 'rejected'
   | 'queuing'
   | 'running'
   | 'completed'
@@ -442,6 +446,7 @@ export interface CampaignRecord {
   singleUserMode: boolean;
   totalRecipients: number;
   optedOutExcludedCount: number;
+  globalOptOutExcludedCount?: number;
   duplicatesRemoved: number;
   totalParts: number;
   reservedParts: number;
@@ -453,6 +458,11 @@ export interface CampaignRecord {
   queuedAt: Timestamp | null;
   cancelledAt: Timestamp | null;
   failureReason: string | null;
+  matchedBlockedWord?: string | null;
+  approvalReasonBn?: string | null;
+  rejectionReasonBn?: string | null;
+  proposedReducedCount?: number | null;
+  approvedBy?: string | null;
   recipientsSnapshot: CampaignRecipientSnapshot[];
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
@@ -465,7 +475,10 @@ export type OwnerAlertType =
   | 'failure_spike'
   | 'payment_mismatch'
   | 'licence_expiring'
-  | 'campaign_queue_failed';
+  | 'campaign_queue_failed'
+  | 'invalid_rate_spike'
+  | 'support_ticket'
+  | 'campaign_approval_pending';
 
 export type OwnerAlertTargetTab =
   | 'gateway'
@@ -473,7 +486,10 @@ export type OwnerAlertTargetTab =
   | 'reports'
   | 'payments'
   | 'licences'
-  | 'owner_campaigns';
+  | 'owner_campaigns'
+  | 'abuse'
+  | 'support'
+  | 'customers';
 
 export interface OwnerAlertRecord {
   id: string;
@@ -503,7 +519,9 @@ export type AdminAuditCategory =
   | 'licence'
   | 'edition'
   | 'branding'
-  | 'gateway';
+  | 'gateway'
+  | 'abuse'
+  | 'support';
 
 export interface AdminAuditRecord {
   id: string;
@@ -530,6 +548,105 @@ export interface PublicSiteContent {
   privacyText: string;
   refundText: string;
   updatedAt: Timestamp | null;
+}
+
+// =============================================================================
+// Prompt 08: Delivery Intelligence, Abuse Protection & Support Tickets
+// =============================================================================
+
+export interface GlobalAbuseSettings {
+  defaultMaxCampaignPartsPerDay: number;
+  defaultMaxRecipientsPerCampaign: number;
+  defaultMaxIdenticalCampaignPerHour: number;
+  defaultMaxOtpPartsPerDay: number;
+  newCustomerApprovalEnabled: boolean;
+  minAccountAgeDays: number;
+  minTotalSentCount: number;
+  approvalRecipientThreshold: number;
+  blockedWords: string[];
+  invalidRateWarningThresholdPct: number;
+  invalidRateMinSends24h: number;
+  autoSuspendOnInvalidRate: boolean;
+  cooldownHours: number;
+  updatedAt: Timestamp | null;
+}
+
+export interface CustomerAbuseLimitRecord {
+  userId: string;
+  maxCampaignPartsPerDay: number;
+  maxRecipientsPerCampaign: number;
+  maxIdenticalCampaignPerHour: number;
+  maxOtpPartsPerDay: number;
+  unlimited: boolean;
+  isTrustedCustomer: boolean;
+  sendingSuspended: boolean;
+  sendingSuspendedReasonBn: string | null;
+  lastInvalidRateWarnAtMs?: number | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface GlobalOptOutEntry {
+  id: string;
+  phoneHash: string;
+  maskedPhone: string;
+  reason: string | null;
+  addedBy: string;
+  addedByName: string;
+  createdAt: Timestamp | null;
+}
+
+export interface CustomerNotificationRecord {
+  id: string;
+  userId: string;
+  type: 'abuse_warning' | 'campaign_review' | 'support_reply' | 'account_status';
+  titleBn: string;
+  messageBn: string;
+  targetTab: 'dashboard' | 'campaigns' | 'support';
+  isRead: boolean;
+  createdAt: Timestamp | null;
+  readAt?: Timestamp | null;
+}
+
+export type SupportTicketCategory = 'payment' | 'delivery' | 'api' | 'account' | 'other';
+export type SupportTicketStatus = 'open' | 'replied' | 'closed';
+
+export interface SupportTicketRecord {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  category: SupportTicketCategory;
+  subject: string;
+  status: SupportTicketStatus;
+  relatedTicketId: string | null;
+  unreadByAdmin: boolean;
+  unreadByCustomer: boolean;
+  lastMessagePreview: string;
+  lastSenderRole: 'customer' | 'super_admin';
+  messageCount: number;
+  closedAt: Timestamp | null;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface SupportTicketMessageRecord {
+  id: string;
+  ticketId: string;
+  userId: string;
+  senderRole: 'customer' | 'super_admin';
+  senderUid: string;
+  senderName: string;
+  body: string;
+  createdAt: Timestamp | null;
+}
+
+export interface SupportInternalNoteRecord {
+  id: string;
+  ticketId: string;
+  note: string;
+  adminUid: string;
+  adminName: string;
+  createdAt: Timestamp | null;
 }
 
 

@@ -1,19 +1,25 @@
-import React, { useState } from 'react';
-import { Clock, Eye, PlusCircle, Power, Users } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Clock, Eye, PlusCircle, Power, ShieldAlert, Sliders, Users } from 'lucide-react';
 import {
   adminAdjustCustomerBalance,
+  fetchAdminAbuseCustomersUsageApi,
+  fetchAdminAbuseSettingsApi,
   fetchCustomerDetailsForAdmin,
   recordAdminAuditApi,
+  saveAdminCustomerAbuseLimitsApi,
   toggleCustomerActiveStatus,
+  type AdminCustomerAbuseUsageResponse,
 } from '../../services/firestoreService';
 import type {
   ApiKeyRecord,
+  GlobalAbuseSettings,
   LedgerEntry,
   PlanRecord,
   SmsMessageRecord,
   UserProfile,
   WebsiteRecord,
 } from '../../types/models';
+import { DEFAULT_GLOBAL_ABUSE_SETTINGS } from '../../utils/prompt08Rules';
 import { formatDateOnly, formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 
@@ -21,9 +27,17 @@ interface AdminCustomersProps {
   adminUid: string;
   customers: UserProfile[];
   plans: PlanRecord[];
+  inspectUserId?: string | null;
+  onClearInspectUser?: () => void;
 }
 
-export function AdminCustomers({ adminUid, customers, plans }: AdminCustomersProps) {
+export function AdminCustomers({
+  adminUid,
+  customers,
+  plans,
+  inspectUserId = null,
+  onClearInspectUser,
+}: AdminCustomersProps) {
   const [selectedCustomer, setSelectedCustomer] = useState<UserProfile | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [details, setDetails] = useState<{
@@ -44,6 +58,44 @@ export function AdminCustomers({ adminUid, customers, plans }: AdminCustomersPro
 
   const [togglingUid, setTogglingUid] = useState<string | null>(null);
 
+  // Prompt 08: Per-customer abuse usage & limits override
+  const [abuseData, setAbuseData] = useState<AdminCustomerAbuseUsageResponse>({
+    usageByUser: {},
+    overridesByUser: {},
+  });
+  const [globalAbuse, setGlobalAbuse] = useState<Omit<GlobalAbuseSettings, 'updatedAt'>>({
+    ...DEFAULT_GLOBAL_ABUSE_SETTINGS,
+  });
+  const [limitTarget, setLimitTarget] = useState<UserProfile | null>(null);
+  const [limitMaxCampaignDaily, setLimitMaxCampaignDaily] = useState(0);
+  const [limitMaxRecipients, setLimitMaxRecipients] = useState(0);
+  const [limitMaxIdenticalHourly, setLimitMaxIdenticalHourly] = useState(0);
+  const [limitMaxOtpDaily, setLimitMaxOtpDaily] = useState(0);
+  const [limitUnlimited, setLimitUnlimited] = useState(false);
+  const [confirmUnlimitedChecked, setConfirmUnlimitedChecked] = useState(false);
+  const [limitTrusted, setLimitTrusted] = useState(false);
+  const [limitSuspended, setLimitSuspended] = useState(false);
+  const [limitSuspendReason, setLimitSuspendReason] = useState('');
+  const [limitSaving, setLimitSaving] = useState(false);
+  const [limitError, setLimitError] = useState<string | null>(null);
+
+  const reloadAbuseData = async () => {
+    try {
+      const [uRes, gRes] = await Promise.all([
+        fetchAdminAbuseCustomersUsageApi(),
+        fetchAdminAbuseSettingsApi(),
+      ]);
+      setAbuseData(uRes);
+      setGlobalAbuse(gRes);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  useEffect(() => {
+    void reloadAbuseData();
+  }, []);
+
   const openCustomerDetails = async (customer: UserProfile) => {
     setSelectedCustomer(customer);
     setDetails(null);
@@ -53,6 +105,59 @@ export function AdminCustomers({ adminUid, customers, plans }: AdminCustomersPro
       setDetails(data);
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!inspectUserId) return;
+    const match = customers.find((c) => c.uid === inspectUserId);
+    if (match) {
+      void openCustomerDetails(match);
+      onClearInspectUser?.();
+    }
+  }, [inspectUserId, customers]);
+
+  const openLimitModal = (customer: UserProfile) => {
+    const ov = abuseData.overridesByUser[customer.uid];
+    setLimitTarget(customer);
+    setLimitMaxCampaignDaily(ov?.maxCampaignPartsPerDay ?? 0);
+    setLimitMaxRecipients(ov?.maxRecipientsPerCampaign ?? 0);
+    setLimitMaxIdenticalHourly(ov?.maxIdenticalCampaignPerHour ?? 0);
+    setLimitMaxOtpDaily(ov?.maxOtpPartsPerDay ?? 0);
+    setLimitUnlimited(Boolean(ov?.unlimited));
+    setConfirmUnlimitedChecked(Boolean(ov?.unlimited));
+    setLimitTrusted(Boolean(ov?.isTrustedCustomer));
+    setLimitSuspended(Boolean(ov?.sendingSuspended));
+    setLimitSuspendReason(ov?.sendingSuspendedReasonBn ?? '');
+    setLimitError(null);
+  };
+
+  const handleSaveLimitModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!limitTarget) return;
+    setLimitError(null);
+    if (limitUnlimited && !confirmUnlimitedChecked) {
+      setLimitError('সীমাহীন সীমা চালু করতে নিচের নিশ্চিতকরণ চেকবক্সে টিক দিন।');
+      return;
+    }
+    setLimitSaving(true);
+    try {
+      await saveAdminCustomerAbuseLimitsApi(limitTarget.uid, {
+        maxCampaignPartsPerDay: Math.max(0, Math.floor(limitMaxCampaignDaily || 0)),
+        maxRecipientsPerCampaign: Math.max(0, Math.floor(limitMaxRecipients || 0)),
+        maxIdenticalCampaignPerHour: Math.max(0, Math.floor(limitMaxIdenticalHourly || 0)),
+        maxOtpPartsPerDay: Math.max(0, Math.floor(limitMaxOtpDaily || 0)),
+        unlimited: limitUnlimited,
+        isTrustedCustomer: limitTrusted,
+        sendingSuspended: limitSuspended,
+        sendingSuspendedReasonBn: limitSuspended ? limitSuspendReason.trim() || null : null,
+      });
+      await reloadAbuseData();
+      setLimitTarget(null);
+    } catch (err) {
+      setLimitError(err instanceof Error ? err.message : 'সীমা সংরক্ষণ করা যায়নি।');
+    } finally {
+      setLimitSaving(false);
     }
   };
 
@@ -155,71 +260,108 @@ export function AdminCustomers({ adminUid, customers, plans }: AdminCustomersPro
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F0EAE1]">
-                {customers.map((cust) => (
-                  <tr key={cust.uid} className="hover:bg-[#FAF6F0]/50">
-                    <td className="px-4 py-3">
-                      <div className="font-semibold text-[#122622]">{cust.name}</div>
-                      <div className="text-xs text-[#5A6A65]">{cust.email}</div>
-                    </td>
-                    <td className="px-4 py-3 text-[#2A3A35] whitespace-nowrap">
-                      {cust.planName ?? 'কোনো প্ল্যান নেই'}
-                    </td>
-                    <td className="px-4 py-3 text-right font-bold text-[#0E6B5C] tabular-nums whitespace-nowrap">
-                      {formatNumber(cust.smsBalance)} SMS
-                    </td>
-                    <td className="px-4 py-3 text-right tabular-nums text-[#4E5E59]">
-                      {formatNumber(cust.totalSent)}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
-                      {formatDateOnly(cust.createdAt)}
-                    </td>
-                    <td className="px-4 py-3 whitespace-nowrap">
-                      <span
-                        className={`text-xs font-semibold ${
-                          cust.isActive ? 'text-[#0E6B5C]' : 'text-[#9B1C1C]'
-                        }`}
-                      >
-                        {cust.isActive ? 'সক্রিয়' : 'নিষ্ক্রিয়'}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void openCustomerDetails(cust)}
-                          aria-label={`${cust.name} বিস্তারিত দেখুন`}
-                          className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#2A3A35] inline-flex items-center gap-1 hover:bg-[#FAF6F0] whitespace-nowrap cursor-pointer"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          বিস্তারিত
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openAdjustModal(cust)}
-                          aria-label={`${cust.name} ব্যালেন্স সমন্বয়`}
-                          className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#EEF6F4] text-xs font-semibold text-[#0E6B5C] inline-flex items-center gap-1 hover:bg-[#DDF0EB] whitespace-nowrap cursor-pointer"
-                        >
-                          <PlusCircle className="w-3.5 h-3.5" />
-                          ব্যালেন্স
-                        </button>
-                        <button
-                          type="button"
-                          disabled={togglingUid === cust.uid}
-                          onClick={() => void handleToggleActive(cust)}
-                          aria-label={cust.isActive ? `${cust.name} নিষ্ক্রিয় করুন` : `${cust.name} সক্রিয় করুন`}
-                          className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                            cust.isActive
-                              ? 'text-[#9B1C1C] hover:bg-[#FDF2F2]'
-                              : 'text-[#0E6B5C] hover:bg-[#EEF6F4]'
+                {customers.map((cust) => {
+                  const ov = abuseData.overridesByUser[cust.uid];
+                  const usage = abuseData.usageByUser[cust.uid] ?? {
+                    campaignPartsToday: 0,
+                    otpPartsToday: 0,
+                  };
+                  return (
+                    <tr key={cust.uid} className="hover:bg-[#FAF6F0]/50">
+                      <td className="px-4 py-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-[#122622]">{cust.name}</span>
+                          {ov?.isTrustedCustomer && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#EEF6F4] text-[#0E6B5C] text-[10px] font-bold">
+                              বিশ্বস্ত
+                            </span>
+                          )}
+                          {ov?.unlimited && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#FFF3DC] text-[#8A5A00] text-[10px] font-bold">
+                              সীমাহীন
+                            </span>
+                          )}
+                          {ov?.sendingSuspended && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#FDF2F2] text-[#9B1C1C] text-[10px] font-bold">
+                              প্রেরণ স্থগিত
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-[#5A6A65]">{cust.email}</div>
+                        <div className="text-[11px] text-[#6B7A75] tabular-nums mt-0.5">
+                          আজ: ক্যাম্পেইন {formatNumber(usage.campaignPartsToday)} · OTP{' '}
+                          {formatNumber(usage.otpPartsToday)}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-[#2A3A35] whitespace-nowrap">
+                        {cust.planName ?? 'কোনো প্ল্যান নেই'}
+                      </td>
+                      <td className="px-4 py-3 text-right font-bold text-[#0E6B5C] tabular-nums whitespace-nowrap">
+                        {formatNumber(cust.smsBalance)} SMS
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums text-[#4E5E59]">
+                        {formatNumber(cust.totalSent)}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
+                        {formatDateOnly(cust.createdAt)}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <span
+                          className={`text-xs font-semibold ${
+                            cust.isActive ? 'text-[#0E6B5C]' : 'text-[#9B1C1C]'
                           }`}
                         >
-                          <Power className="w-3.5 h-3.5" />
-                          {cust.isActive ? 'নিষ্ক্রিয়' : 'সক্রিয়'}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                          {cust.isActive ? 'সক্রিয়' : 'নিষ্ক্রিয়'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void openCustomerDetails(cust)}
+                            aria-label={`${cust.name} বিস্তারিত দেখুন`}
+                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#2A3A35] inline-flex items-center gap-1 hover:bg-[#FAF6F0] whitespace-nowrap cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            বিস্তারিত
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openLimitModal(cust)}
+                            aria-label={`${cust.name} সীমা ও অবস্থা`}
+                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#122622] inline-flex items-center gap-1 hover:bg-[#FAF6F0] whitespace-nowrap cursor-pointer"
+                          >
+                            <Sliders className="w-3.5 h-3.5" />
+                            সীমা
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openAdjustModal(cust)}
+                            aria-label={`${cust.name} ব্যালেন্স সমন্বয়`}
+                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#EEF6F4] text-xs font-semibold text-[#0E6B5C] inline-flex items-center gap-1 hover:bg-[#DDF0EB] whitespace-nowrap cursor-pointer"
+                          >
+                            <PlusCircle className="w-3.5 h-3.5" />
+                            ব্যালেন্স
+                          </button>
+                          <button
+                            type="button"
+                            disabled={togglingUid === cust.uid}
+                            onClick={() => void handleToggleActive(cust)}
+                            aria-label={cust.isActive ? `${cust.name} নিষ্ক্রিয় করুন` : `${cust.name} সক্রিয় করুন`}
+                            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                              cust.isActive
+                                ? 'text-[#9B1C1C] hover:bg-[#FDF2F2]'
+                                : 'text-[#0E6B5C] hover:bg-[#EEF6F4]'
+                            }`}
+                          >
+                            <Power className="w-3.5 h-3.5" />
+                            {cust.isActive ? 'নিষ্ক্রিয়' : 'সক্রিয়'}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -467,6 +609,165 @@ export function AdminCustomers({ adminUid, customers, plans }: AdminCustomersPro
                 className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
               >
                 {adjustSaving ? 'সংরক্ষণ হচ্ছে...' : 'সমন্বয় নিশ্চিত করুন'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Prompt 08: Customer Abuse Limits & Suspension Modal */}
+      <Modal
+        open={Boolean(limitTarget)}
+        title={limitTarget ? `${limitTarget.name} — প্রেরণ সীমা ও অবস্থা` : ''}
+        onClose={() => !limitSaving && setLimitTarget(null)}
+      >
+        {limitTarget && (
+          <form onSubmit={handleSaveLimitModal} className="space-y-4">
+            <p className="text-xs text-[#5A6A65] bg-[#FAF6F0] rounded-xl p-3 border border-[#E8E2D9]">
+              মান <strong>0</strong> রাখলে গ্লোবাল ডিফল্ট প্রযোজ্য হবে (ক্যাম্পেইন/দিন:{' '}
+              {formatNumber(globalAbuse.defaultMaxCampaignPartsPerDay)}, OTP/দিন:{' '}
+              {formatNumber(globalAbuse.defaultMaxOtpPartsPerDay)})।
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="block text-xs font-semibold text-[#2A3A35]">
+                  দৈনিক সাধারণ/ক্যাম্পেইন পার্ট (0 = ডিফল্ট)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  disabled={limitUnlimited}
+                  value={limitMaxCampaignDaily}
+                  onChange={(e) => setLimitMaxCampaignDaily(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-[#D8D1C5] disabled:bg-[#FAF6F0] text-sm tabular-nums"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-xs font-semibold text-[#2A3A35]">
+                  দৈনিক OTP পার্ট (0 = ডিফল্ট)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  disabled={limitUnlimited}
+                  value={limitMaxOtpDaily}
+                  onChange={(e) => setLimitMaxOtpDaily(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-[#D8D1C5] disabled:bg-[#FAF6F0] text-sm tabular-nums"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-xs font-semibold text-[#2A3A35]">
+                  প্রতি ক্যাম্পেইন সর্বোচ্চ প্রাপক (0 = ডিফল্ট)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  disabled={limitUnlimited}
+                  value={limitMaxRecipients}
+                  onChange={(e) => setLimitMaxRecipients(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-[#D8D1C5] disabled:bg-[#FAF6F0] text-sm tabular-nums"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-xs font-semibold text-[#2A3A35]">
+                  ঘণ্টায় একই ক্যাম্পেইন (0 = ডিফল্ট)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  disabled={limitUnlimited}
+                  value={limitMaxIdenticalHourly}
+                  onChange={(e) => setLimitMaxIdenticalHourly(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-[#D8D1C5] disabled:bg-[#FAF6F0] text-sm tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2.5 pt-2 border-t border-[#ECE5DA]">
+              <label className="flex items-center justify-between gap-2 text-sm font-medium text-[#122622] cursor-pointer">
+                <span>বিশ্বস্ত গ্রাহক (নতুন ক্যাম্পেইন অনুমোদন মুক্ত)</span>
+                <input
+                  type="checkbox"
+                  checked={limitTrusted}
+                  onChange={(e) => setLimitTrusted(e.target.checked)}
+                  className="w-4 h-4 accent-[#0E6B5C]"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 text-sm font-medium text-[#8A5A00] cursor-pointer">
+                <span>সীমাহীন সীমা (Unlimited Sending Limits)</span>
+                <input
+                  type="checkbox"
+                  checked={limitUnlimited}
+                  onChange={(e) => {
+                    setLimitUnlimited(e.target.checked);
+                    if (!e.target.checked) setConfirmUnlimitedChecked(false);
+                  }}
+                  className="w-4 h-4 accent-[#E9A426]"
+                />
+              </label>
+
+              {limitUnlimited && (
+                <label className="flex items-start gap-2 rounded-xl bg-[#FFF8EB] border border-[#F3D79B] p-3 text-xs text-[#8A5A00] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmUnlimitedChecked}
+                    onChange={(e) => setConfirmUnlimitedChecked(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-[#E9A426]"
+                  />
+                  <span>
+                    নিশ্চিত করুন: সীমাহীন মোডে এই গ্রাহকের দৈনিক বা ক্যাম্পেইন সংখ্যা সীমা থাকবে না।
+                  </span>
+                </label>
+              )}
+
+              <label className="flex items-center justify-between gap-2 text-sm font-bold text-[#9B1C1C] cursor-pointer pt-1">
+                <span className="inline-flex items-center gap-1.5">
+                  <ShieldAlert className="w-4 h-4" />
+                  SMS পাঠানো সাময়িকভাবে স্থগিত করুন
+                </span>
+                <input
+                  type="checkbox"
+                  checked={limitSuspended}
+                  onChange={(e) => setLimitSuspended(e.target.checked)}
+                  className="w-4 h-4 accent-[#9B1C1C]"
+                />
+              </label>
+
+              {limitSuspended && (
+                <input
+                  type="text"
+                  value={limitSuspendReason}
+                  onChange={(e) => setLimitSuspendReason(e.target.value)}
+                  placeholder="স্থগিতের কারণ লিখুন (গ্রাহক দেখতে পাবেন)..."
+                  maxLength={240}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-[#F5C6C6] text-xs sm:text-sm"
+                />
+              )}
+            </div>
+
+            {limitError && (
+              <div role="alert" className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3 py-2 text-xs text-[#9B1C1C]">
+                {limitError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={limitSaving}
+                onClick={() => setLimitTarget(null)}
+                className="min-h-[42px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              >
+                বাতিল
+              </button>
+              <button
+                type="submit"
+                disabled={limitSaving}
+                className="min-h-[42px] px-5 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {limitSaving ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
               </button>
             </div>
           </form>

@@ -36,6 +36,7 @@ import {
   getEditionModeAndOwner,
   type BackendSvcContext,
 } from './licenceAndBrandingRoutes';
+import { enforceAbusePreSendCheck } from './prompt08Routes';
 
 function randomDocId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(10).toString('hex')}`;
@@ -300,8 +301,15 @@ export async function evaluateAndSyncOwnerAlerts(
   const batch = writeBatch(db);
   let writes = 0;
 
-  // Resolve cleared alerts automatically
+  // Resolve cleared alerts automatically (preserve Prompt 08 invalid_rate / support / campaign_approval alerts until resolved by their handlers)
   for (const [condKey, existing] of activeByConditionKey.entries()) {
+    if (
+      condKey.startsWith('invalid_rate_') ||
+      condKey.startsWith('support_') ||
+      condKey.startsWith('campaign_approval_')
+    ) {
+      continue;
+    }
     if (!nextConditionKeys.has(condKey)) {
       batch.update(doc(db, 'ownerAlerts', existing.id), {
         status: 'resolved',
@@ -356,7 +364,7 @@ export async function evaluateAndSyncOwnerAlerts(
 // Campaign Queuing Helper (Used by both "Now" and Scheduled Execution)
 // =============================================================================
 
-async function queueCampaignMessages(params: {
+export async function queueCampaignMessages(params: {
   db: Firestore;
   svcUid: string;
   campaignId: string;
@@ -492,6 +500,78 @@ export async function processDueScheduledCampaigns(
           throw new Error('প্রাপকের তালিকা খালি।');
         }
 
+        const uSnapCheck = await getDoc(doc(db, 'users', userId));
+        const uDataCheck = uSnapCheck.exists() ? uSnapCheck.data() : {};
+        const abuseCheck = await enforceAbusePreSendCheck({
+          db,
+          userId,
+          isSingleUserOwner: singleUserMode,
+          smsType: 'campaign',
+          priority: 'normal',
+          recipients,
+          getPhone: (r) => r.phone,
+          computeTotalPartsForKept: (kept) => kept.reduce((s, r) => s + Math.max(1, r.parts || 1), 0),
+          sampleBodyText: String(claimed.messageBody || ''),
+          isCampaignOrBulk: true,
+          accountCreatedAtMs: toMillisSafe(uDataCheck.createdAt),
+          totalSentCount: Number(uDataCheck.totalSent || 0),
+        });
+
+        if (!abuseCheck.ok) {
+          throw new Error(abuseCheck.messageBn);
+        }
+
+        const finalRecipients = abuseCheck.keptRecipients;
+        if (finalRecipients.length === 0) {
+          throw new Error('গ্লোবাল Opt-Out তালিকার কারণে বৈধ কোনো প্রাপক অবশিষ্ট নেই।');
+        }
+        const finalTotalParts = finalRecipients.reduce((s, r) => s + Math.max(1, r.parts || 1), 0);
+        const surplusParts = !singleUserMode ? Math.max(0, reservedParts - finalTotalParts) : 0;
+
+        if (surplusParts > 0 || abuseCheck.globalOptOutExcludedCount > 0) {
+          await runTransaction(db, async (tx) => {
+            const uRef = doc(db, 'users', userId);
+            const uSnap = await tx.get(uRef);
+            tx.update(campRef, {
+              totalRecipients: finalRecipients.length,
+              globalOptOutExcludedCount:
+                Number(claimed.globalOptOutExcludedCount || 0) + abuseCheck.globalOptOutExcludedCount,
+              totalParts: finalTotalParts,
+              reservedParts: singleUserMode ? 0 : finalTotalParts,
+              recipientsSnapshot: finalRecipients,
+              updatedAt: serverTimestamp(),
+            });
+            if (surplusParts > 0 && uSnap.exists()) {
+              const curBal = Number(uSnap.data().smsBalance || 0);
+              const nextBal = curBal + surplusParts;
+              tx.update(uRef, {
+                smsBalance: nextBal,
+                updatedAt: serverTimestamp(),
+              });
+              tx.set(doc(db, 'wallets', userId, 'ledger', randomDocId('ref')), {
+                userId,
+                type: 'credit',
+                amount: surplusParts,
+                balanceAfter: nextBal,
+                reason: `গ্লোবাল Opt-Out বাদ ফেরত: ${campaignName}`,
+                createdBy: svcUid,
+                createdAt: serverTimestamp(),
+              });
+            }
+          });
+        }
+
+        if (abuseCheck.heldForApproval) {
+          await updateDoc(campRef, {
+            status: 'pending_approval',
+            approvalReasonBn: abuseCheck.approvalReasonBn,
+            matchedBlockedWord: abuseCheck.matchedBlockedWord,
+            updatedAt: serverTimestamp(),
+          });
+          processed += 1;
+          continue;
+        }
+
         await queueCampaignMessages({
           db,
           svcUid,
@@ -499,7 +579,7 @@ export async function processDueScheduledCampaigns(
           campaignName,
           userId,
           userName,
-          recipients,
+          recipients: finalRecipients,
         });
         processed += 1;
       } catch (err) {
@@ -714,6 +794,40 @@ export function registerPrompt05Routes(params: {
         return;
       }
 
+      const preUserSnap = await getDoc(doc(db, 'users', actor.uid));
+      const preUserData = preUserSnap.exists() ? preUserSnap.data() : {};
+      const abuseCheck = await enforceAbusePreSendCheck({
+        db,
+        userId: actor.uid,
+        isSingleUserOwner: singleUserOwnerMode,
+        smsType: 'campaign',
+        priority: 'normal',
+        recipients: prep.perRecipient,
+        getPhone: (r) => r.phone,
+        computeTotalPartsForKept: (kept) => kept.reduce((s, r) => s + Math.max(1, r.parts || 1), 0),
+        sampleBodyText: messageBody.trim(),
+        isCampaignOrBulk: true,
+        accountCreatedAtMs: toMillisSafe(preUserData.createdAt),
+        totalSentCount: Number(preUserData.totalSent || 0),
+      });
+
+      if (!abuseCheck.ok) {
+        res.status(abuseCheck.httpStatus).json({
+          ok: false,
+          errorCode: abuseCheck.errorCode,
+          message: abuseCheck.messageBn,
+        });
+        return;
+      }
+
+      const finalRecipients = abuseCheck.keptRecipients;
+      const finalTotalParts = finalRecipients.reduce((s, r) => s + Math.max(1, r.parts || 1), 0);
+      const finalStatus: CampaignStatusType = abuseCheck.heldForApproval
+        ? 'pending_approval'
+        : mode === 'scheduled'
+          ? 'scheduled'
+          : 'queuing';
+
       const campaignId = randomDocId('cmp');
       const campRef = doc(db, 'campaigns', campaignId);
       const userRef = doc(db, 'users', actor.uid);
@@ -733,7 +847,7 @@ export function registerPrompt05Routes(params: {
         const plan = computeCampaignBalancePlan({
           currentBalance,
           previousReservedParts: 0,
-          nextTotalParts: prep.totalParts,
+          nextTotalParts: finalTotalParts,
           singleUserMode: singleUserOwnerMode,
         });
 
@@ -758,9 +872,11 @@ export function registerPrompt05Routes(params: {
             amount: plan.balanceDelta,
             balanceAfter: plan.balanceAfter,
             reason:
-              mode === 'scheduled'
-                ? `শিডিউল ক্যাম্পেইন রিজার্ভ: ${name} (${prep.uniqueValidCount} প্রাপক)`
-                : `ক্যাম্পেইন: ${name} (${prep.uniqueValidCount} প্রাপক)`,
+              abuseCheck.heldForApproval
+                ? `অনুমোদন অপেক্ষমাণ ক্যাম্পেইন রিজার্ভ: ${name} (${finalRecipients.length} প্রাপক)`
+                : mode === 'scheduled'
+                  ? `শিডিউল ক্যাম্পেইন রিজার্ভ: ${name} (${finalRecipients.length} প্রাপক)`
+                  : `ক্যাম্পেইন: ${name} (${finalRecipients.length} প্রাপক)`,
             createdBy: svcUid,
             createdAt: serverTimestamp(),
           });
@@ -776,14 +892,15 @@ export function registerPrompt05Routes(params: {
           selectedContactIds,
           pastedNumbersText,
           mode,
-          status: mode === 'scheduled' ? 'scheduled' : 'queuing',
+          status: finalStatus,
           singleUserMode: singleUserOwnerMode,
-          totalRecipients: prep.uniqueValidCount,
+          totalRecipients: finalRecipients.length,
           optedOutExcludedCount: prep.optedOutExcludedCount,
+          globalOptOutExcludedCount: abuseCheck.globalOptOutExcludedCount,
           duplicatesRemoved: prep.duplicatesRemoved,
-          totalParts: prep.totalParts,
-          reservedParts: singleUserOwnerMode ? 0 : prep.totalParts,
-          pendingCount: mode === 'now' ? prep.uniqueValidCount : 0,
+          totalParts: finalTotalParts,
+          reservedParts: singleUserOwnerMode ? 0 : finalTotalParts,
+          pendingCount: !abuseCheck.heldForApproval && mode === 'now' ? finalRecipients.length : 0,
           sentCount: 0,
           deliveredCount: 0,
           failedCount: 0,
@@ -791,7 +908,12 @@ export function registerPrompt05Routes(params: {
           queuedAt: null,
           cancelledAt: null,
           failureReason: null,
-          recipientsSnapshot: prep.perRecipient.map((r) => ({
+          matchedBlockedWord: abuseCheck.matchedBlockedWord,
+          approvalReasonBn: abuseCheck.approvalReasonBn,
+          rejectionReasonBn: null,
+          proposedReducedCount: null,
+          approvedBy: null,
+          recipientsSnapshot: finalRecipients.map((r) => ({
             phone: r.phone,
             name: r.name,
             renderedText: r.renderedText,
@@ -815,6 +937,37 @@ export function registerPrompt05Routes(params: {
         return;
       }
 
+      if (abuseCheck.heldForApproval) {
+        await setDoc(doc(db, 'ownerAlerts', randomDocId('oa')), {
+          conditionKey: `campaign_approval_${campaignId}`,
+          type: 'campaign_approval_pending',
+          severity: 'warning',
+          titleBn: 'নতুন ক্যাম্পেইন অনুমোদনের অপেক্ষায়',
+          messageBn: `${txOutcome.userName}-এর "${name}" (${finalRecipients.length} প্রাপক) অনুমোদনের অপেক্ষায় আছে।`,
+          targetTab: 'abuse',
+          status: 'active',
+          isRead: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          resolvedAt: null,
+        }).catch(() => {});
+
+        res.status(202).json({
+          ok: true,
+          campaignId,
+          heldForApproval: true,
+          status: 'pending_approval',
+          totalRecipients: finalRecipients.length,
+          totalParts: finalTotalParts,
+          optedOutExcludedCount: prep.optedOutExcludedCount,
+          globalOptOutExcludedCount: abuseCheck.globalOptOutExcludedCount,
+          message:
+            abuseCheck.approvalReasonBn ||
+            'ক্যাম্পেইনটি অ্যাডমিন অনুমোদনের জন্য অপেক্ষমাণ রাখা হয়েছে (ব্যালেন্স রিজার্ভ আছে)।',
+        });
+        return;
+      }
+
       if (mode === 'now') {
         await queueCampaignMessages({
           db,
@@ -823,7 +976,7 @@ export function registerPrompt05Routes(params: {
           campaignName: name,
           userId: actor.uid,
           userName: txOutcome.userName,
-          recipients: prep.perRecipient,
+          recipients: finalRecipients,
         });
       }
 
@@ -831,13 +984,14 @@ export function registerPrompt05Routes(params: {
         ok: true,
         campaignId,
         status: mode === 'scheduled' ? 'scheduled' : 'running',
-        totalRecipients: prep.uniqueValidCount,
-        totalParts: prep.totalParts,
+        totalRecipients: finalRecipients.length,
+        totalParts: finalTotalParts,
         optedOutExcludedCount: prep.optedOutExcludedCount,
+        globalOptOutExcludedCount: abuseCheck.globalOptOutExcludedCount,
         message:
           mode === 'scheduled'
             ? 'ক্যাম্পেইনটি নির্ধারিত বাংলাদেশ সময়ের জন্য শিডিউল করা হয়েছে।'
-            : `ক্যাম্পেইনটি শুরু হয়েছে এবং ${prep.uniqueValidCount}টি SMS কিউতে "অপেক্ষমাণ" অবস্থায় যোগ হয়েছে।`,
+            : `ক্যাম্পেইনটি শুরু হয়েছে এবং ${finalRecipients.length}টি SMS কিউতে "অপেক্ষমাণ" অবস্থায় যোগ হয়েছে।`,
       });
     } catch {
       res.status(500).json({
@@ -896,6 +1050,9 @@ export function registerPrompt05Routes(params: {
 
     try {
       const { db, uid: svcUid } = await getBackendService();
+      const edition = await getEditionModeAndOwner(db);
+      const singleUserOwnerMode = edition.mode === 'single_user' && actor.role === 'super_admin';
+
       const allContacts = await loadAccountContacts(db, actor.uid);
       const groupSet = new Set(selectedGroupIds);
       const contactSet = new Set(selectedContactIds);
@@ -918,6 +1075,35 @@ export function registerPrompt05Routes(params: {
         });
         return;
       }
+
+      const preUserSnap = await getDoc(doc(db, 'users', actor.uid));
+      const preUserData = preUserSnap.exists() ? preUserSnap.data() : {};
+      const abuseCheck = await enforceAbusePreSendCheck({
+        db,
+        userId: actor.uid,
+        isSingleUserOwner: singleUserOwnerMode,
+        smsType: 'campaign',
+        priority: 'normal',
+        recipients: prep.perRecipient,
+        getPhone: (r) => r.phone,
+        computeTotalPartsForKept: (kept) => kept.reduce((s, r) => s + Math.max(1, r.parts || 1), 0),
+        sampleBodyText: messageBody.trim(),
+        isCampaignOrBulk: true,
+        accountCreatedAtMs: toMillisSafe(preUserData.createdAt),
+        totalSentCount: Number(preUserData.totalSent || 0),
+      });
+
+      if (!abuseCheck.ok) {
+        res.status(abuseCheck.httpStatus).json({
+          ok: false,
+          errorCode: abuseCheck.errorCode,
+          message: abuseCheck.messageBn,
+        });
+        return;
+      }
+
+      const finalRecipients = abuseCheck.keptRecipients;
+      const finalTotalParts = finalRecipients.reduce((s, r) => s + Math.max(1, r.parts || 1), 0);
 
       const campRef = doc(db, 'campaigns', campaignId);
       const userRef = doc(db, 'users', actor.uid);
@@ -947,7 +1133,7 @@ export function registerPrompt05Routes(params: {
         const plan = computeCampaignBalancePlan({
           currentBalance,
           previousReservedParts: prevReserved,
-          nextTotalParts: prep.totalParts,
+          nextTotalParts: finalTotalParts,
           singleUserMode,
         });
 
@@ -978,13 +1164,17 @@ export function registerPrompt05Routes(params: {
           selectedGroupIds,
           selectedContactIds,
           pastedNumbersText,
-          totalRecipients: prep.uniqueValidCount,
+          status: abuseCheck.heldForApproval ? 'pending_approval' : 'scheduled',
+          totalRecipients: finalRecipients.length,
           optedOutExcludedCount: prep.optedOutExcludedCount,
+          globalOptOutExcludedCount: abuseCheck.globalOptOutExcludedCount,
           duplicatesRemoved: prep.duplicatesRemoved,
-          totalParts: prep.totalParts,
-          reservedParts: singleUserMode ? 0 : prep.totalParts,
+          totalParts: finalTotalParts,
+          reservedParts: singleUserMode ? 0 : finalTotalParts,
           scheduledAtMs,
-          recipientsSnapshot: prep.perRecipient.map((r) => ({
+          matchedBlockedWord: abuseCheck.matchedBlockedWord,
+          approvalReasonBn: abuseCheck.approvalReasonBn,
+          recipientsSnapshot: finalRecipients.map((r) => ({
             phone: r.phone,
             name: r.name,
             renderedText: r.renderedText,
@@ -995,7 +1185,7 @@ export function registerPrompt05Routes(params: {
           updatedAt: serverTimestamp(),
         });
 
-        return { ok: true as const };
+        return { ok: true as const, held: abuseCheck.heldForApproval };
       });
 
       if (!txRes.ok) {
@@ -1003,7 +1193,13 @@ export function registerPrompt05Routes(params: {
         return;
       }
 
-      res.json({ ok: true, message: 'শিডিউল করা ক্যাম্পেইন আপডেট হয়েছে।' });
+      res.json({
+        ok: true,
+        heldForApproval: txRes.held,
+        message: txRes.held
+          ? 'ক্যাম্পেইন আপডেট হয়েছে এবং নীতিমালা পর্যালোচনার জন্য অ্যাডমিন অনুমোদনের অপেক্ষায় রাখা হয়েছে।'
+          : 'শিডিউল করা ক্যাম্পেইন আপডেট হয়েছে।',
+      });
     } catch {
       res.status(500).json({
         ok: false,
@@ -1232,6 +1428,8 @@ export function registerPrompt05Routes(params: {
       'edition',
       'branding',
       'gateway',
+      'abuse',
+      'support',
     ];
     const category = validCategories.includes(rawCat as AdminAuditCategory)
       ? (rawCat as AdminAuditCategory)

@@ -638,6 +638,9 @@ export function validateScheduleFutureMs(
 
 export type CampaignStatusType =
   | 'scheduled'
+  | 'pending_approval'
+  | 'reduced_pending_confirm'
+  | 'rejected'
   | 'queuing'
   | 'running'
   | 'completed'
@@ -648,6 +651,12 @@ export function getCampaignStatusLabelBn(status: CampaignStatusType): string {
   switch (status) {
     case 'scheduled':
       return 'নির্ধারিত (শিডিউলড)';
+    case 'pending_approval':
+      return 'অনুমোদনের জন্য অপেক্ষমাণ';
+    case 'reduced_pending_confirm':
+      return 'কম প্রাপকে নিশ্চিতকরণ বাকি';
+    case 'rejected':
+      return 'প্রত্যাখ্যাত';
     case 'queuing':
       return 'কিউ হচ্ছে';
     case 'running':
@@ -725,7 +734,10 @@ export type OwnerAlertType =
   | 'failure_spike'
   | 'payment_mismatch'
   | 'licence_expiring'
-  | 'campaign_queue_failed';
+  | 'campaign_queue_failed'
+  | 'invalid_rate_spike'
+  | 'support_ticket'
+  | 'campaign_approval_pending';
 
 export type OwnerAlertSeverity = 'critical' | 'warning';
 
@@ -735,7 +747,10 @@ export type OwnerAlertTargetTab =
   | 'reports'
   | 'payments'
   | 'licences'
-  | 'owner_campaigns';
+  | 'owner_campaigns'
+  | 'abuse'
+  | 'support'
+  | 'customers';
 
 export interface EvaluatedOwnerAlertCondition {
   conditionKey: string;

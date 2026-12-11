@@ -467,6 +467,34 @@
     "/settings/publicSite": {
       "schema": { "type": "object" },
       "description": "CMS-editable public FAQ items and Terms, Privacy, and Refund policy pages."
+    },
+    "/settings/abuseProtection": {
+      "schema": { "type": "object" },
+      "description": "Super Admin only global abuse limits, new-customer approval rules, blocked words list, and invalid-rate thresholds."
+    },
+    "/customerAbuseLimits/{userId}": {
+      "schema": { "type": "object" },
+      "description": "Per-customer custom sending limits, trusted badge, and temporary sending suspension state."
+    },
+    "/globalOptOuts/{entryId}": {
+      "schema": { "type": "object" },
+      "description": "Admin-only global complaint-based opt-out registry storing SHA-256 phone hashes and masked numbers."
+    },
+    "/customerNotifications/{notificationId}": {
+      "schema": { "type": "object" },
+      "description": "Per-customer notifications for abuse warnings, campaign review decisions, and support replies."
+    },
+    "/supportTickets/{ticketId}": {
+      "schema": { "type": "object" },
+      "description": "Merchant-to-Admin support tickets with 14-day reopen tracking and unread badges."
+    },
+    "/supportTickets/{ticketId}/messages/{messageId}": {
+      "schema": { "type": "object" },
+      "description": "Conversation messages belonging to a support ticket."
+    },
+    "/supportInternalNotes/{noteId}": {
+      "schema": { "type": "object" },
+      "description": "Strictly Super Admin isolated internal support notes — never readable by customers."
     }
   }
 }

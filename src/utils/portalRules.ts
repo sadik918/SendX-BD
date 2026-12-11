@@ -15,6 +15,7 @@ export const MERCHANT_TABS = [
   'websites',
   'history',
   'ledger',
+  'support',
   'settings',
 ] as const;
 
@@ -27,6 +28,8 @@ export const ADMIN_TABS = [
   'payments',
   'reports',
   'customers',
+  'abuse',
+  'support',
   'plans',
   'simstock',
   'queue',

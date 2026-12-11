@@ -55,6 +55,7 @@ import {
 import { lookupFirebaseTokenUser } from './portalAuthRoutes';
 import { isSessionRevokedByTimestamp } from '../utils/portalRules';
 import { writeAdminAudit } from './prompt05Routes';
+import { enforceAbusePreSendCheck } from './prompt08Routes';
 
 export interface ServerFirebaseConfig {
   apiKey: string;
@@ -1925,6 +1926,119 @@ export function registerPaymentAndApiRoutes(params: {
         }
       }
 
+      const abuseCheck = await enforceAbusePreSendCheck({
+        db: ctx.db,
+        userId: ctx.userId,
+        isSingleUserOwner: singleUserGate.skipWalletDeduction,
+        smsType,
+        priority,
+        recipients: [phoneCheck.normalized],
+        getPhone: (p) => p,
+        computeTotalPartsForKept: () => analysis.parts,
+        sampleBodyText: messageRaw,
+        isCampaignOrBulk: false,
+        accountCreatedAtMs: toMillisSafe(ctx.userData.createdAt),
+        totalSentCount: Number(ctx.userData.totalSent || 0),
+      });
+
+      if (!abuseCheck.ok) {
+        res.status(abuseCheck.httpStatus).json({
+          ok: false,
+          errorCode: abuseCheck.errorCode,
+          message: abuseCheck.messageBn,
+        });
+        return;
+      }
+
+      if (abuseCheck.heldForApproval) {
+        const campId = randomDocId('cmp');
+        const userRefHold = doc(ctx.db, 'users', ctx.userId);
+        const ledgerRefHold = doc(ctx.db, 'wallets', ctx.userId, 'ledger', randomDocId('hold'));
+        const skipWalletHold = singleUserGate.skipWalletDeduction;
+
+        const holdTx = await runTransaction(ctx.db, async (tx) => {
+          const uSnap = await tx.get(userRefHold);
+          if (!uSnap.exists()) throw new Error('ACCOUNT_NOT_FOUND');
+          const u = uSnap.data();
+          if (u.isActive !== true) throw new Error('ACCOUNT_DISABLED');
+          const curBal = Number(u.smsBalance || 0);
+          if (!skipWalletHold && curBal < analysis.parts) {
+            throw new Error(`INSUFFICIENT_BALANCE:${curBal}`);
+          }
+          const nextBal = skipWalletHold ? curBal : curBal - analysis.parts;
+          if (!skipWalletHold) {
+            tx.update(userRefHold, { smsBalance: nextBal, updatedAt: serverTimestamp() });
+            tx.set(ledgerRefHold, {
+              userId: ctx.userId,
+              type: 'debit',
+              amount: analysis.parts,
+              balanceAfter: nextBal,
+              reason: `API পর্যালোচনার জন্য রিজার্ভ (${phoneCheck.normalized})`,
+              createdBy: ctx.svcUid,
+              createdAt: serverTimestamp(),
+            });
+          }
+          tx.set(doc(ctx.db, 'campaigns', campId), {
+            userId: ctx.userId,
+            userName: String(u.name || ''),
+            name: `API বার্তা (${phoneCheck.normalized})`,
+            templateId: null,
+            messageBody: messageRaw,
+            selectedGroupIds: [],
+            selectedContactIds: [],
+            pastedNumbersText: phoneCheck.normalized,
+            mode: 'now',
+            status: 'pending_approval',
+            singleUserMode: skipWalletHold,
+            totalRecipients: 1,
+            optedOutExcludedCount: 0,
+            globalOptOutExcludedCount: 0,
+            duplicatesRemoved: 0,
+            totalParts: analysis.parts,
+            reservedParts: skipWalletHold ? 0 : analysis.parts,
+            pendingCount: 0,
+            sentCount: 0,
+            deliveredCount: 0,
+            failedCount: 0,
+            scheduledAtMs: null,
+            queuedAt: null,
+            cancelledAt: null,
+            failureReason: null,
+            matchedBlockedWord: abuseCheck.matchedBlockedWord,
+            approvalReasonBn: abuseCheck.approvalReasonBn,
+            rejectionReasonBn: null,
+            proposedReducedCount: null,
+            approvedBy: null,
+            recipientsSnapshot: [
+              {
+                phone: phoneCheck.normalized,
+                name: phoneCheck.normalized,
+                renderedText: messageRaw,
+                encoding: analysis.encoding,
+                charCount: analysis.charCount,
+                parts: analysis.parts,
+              },
+            ],
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          return { balanceAfter: nextBal };
+        });
+
+        res.status(202).json({
+          ok: true,
+          heldForApproval: true,
+          campaignId: campId,
+          status: 'pending_approval',
+          parts: analysis.parts,
+          ...(skipWalletHold ? { singleUserMode: true } : { balanceAfter: holdTx.balanceAfter }),
+          message:
+            abuseCheck.approvalReasonBn ||
+            'বার্তাটি পর্যালোচনার জন্য অ্যাডমিন অনুমোদনের অপেক্ষায় রয়েছে।',
+        });
+        return;
+      }
+
       const idemDocId = idemRaw
         ? `idm_${sha256Hex(`${ctx.userId}:send:${idemRaw}`).slice(0, 48)}`
         : null;
@@ -2129,6 +2243,123 @@ export function registerPaymentAndApiRoutes(params: {
         }
       }
 
+      const abuseCheck = await enforceAbusePreSendCheck({
+        db: ctx.db,
+        userId: ctx.userId,
+        isSingleUserOwner: singleUserGate.skipWalletDeduction,
+        smsType,
+        priority,
+        recipients: recipientCheck.uniqueRecipients,
+        getPhone: (p) => p,
+        computeTotalPartsForKept: (kept) => kept.length * cost.parts,
+        sampleBodyText: messageRaw,
+        isCampaignOrBulk: true,
+        accountCreatedAtMs: toMillisSafe(ctx.userData.createdAt),
+        totalSentCount: Number(ctx.userData.totalSent || 0),
+      });
+
+      if (!abuseCheck.ok) {
+        res.status(abuseCheck.httpStatus).json({
+          ok: false,
+          errorCode: abuseCheck.errorCode,
+          message: abuseCheck.messageBn,
+        });
+        return;
+      }
+
+      const finalRecipients = abuseCheck.keptRecipients;
+      const finalTotalParts = finalRecipients.length * cost.parts;
+
+      if (abuseCheck.heldForApproval) {
+        const campId = randomDocId('cmp');
+        const userRefHold = doc(ctx.db, 'users', ctx.userId);
+        const ledgerRefHold = doc(ctx.db, 'wallets', ctx.userId, 'ledger', randomDocId('blkhold'));
+        const skipWalletHold = singleUserGate.skipWalletDeduction;
+
+        const holdTx = await runTransaction(ctx.db, async (tx) => {
+          const uSnap = await tx.get(userRefHold);
+          if (!uSnap.exists()) throw new Error('ACCOUNT_NOT_FOUND');
+          const u = uSnap.data();
+          if (u.isActive !== true) throw new Error('ACCOUNT_DISABLED');
+          const curBal = Number(u.smsBalance || 0);
+          if (!skipWalletHold && curBal < finalTotalParts) {
+            throw new Error(`INSUFFICIENT_BALANCE:${curBal}`);
+          }
+          const nextBal = skipWalletHold ? curBal : curBal - finalTotalParts;
+          if (!skipWalletHold) {
+            tx.update(userRefHold, { smsBalance: nextBal, updatedAt: serverTimestamp() });
+            tx.set(ledgerRefHold, {
+              userId: ctx.userId,
+              type: 'debit',
+              amount: finalTotalParts,
+              balanceAfter: nextBal,
+              reason: `API বাল্ক পর্যালোচনার রিজার্ভ (${finalRecipients.length}টি নম্বর)`,
+              createdBy: ctx.svcUid,
+              createdAt: serverTimestamp(),
+            });
+          }
+          tx.set(doc(ctx.db, 'campaigns', campId), {
+            userId: ctx.userId,
+            userName: String(u.name || ''),
+            name: `API বাল্ক (${finalRecipients.length} প্রাপক)`,
+            templateId: null,
+            messageBody: messageRaw,
+            selectedGroupIds: [],
+            selectedContactIds: [],
+            pastedNumbersText: finalRecipients.join(', '),
+            mode: 'now',
+            status: 'pending_approval',
+            singleUserMode: skipWalletHold,
+            totalRecipients: finalRecipients.length,
+            optedOutExcludedCount: 0,
+            globalOptOutExcludedCount: abuseCheck.globalOptOutExcludedCount,
+            duplicatesRemoved: recipientCheck.duplicatesRemoved,
+            totalParts: finalTotalParts,
+            reservedParts: skipWalletHold ? 0 : finalTotalParts,
+            pendingCount: 0,
+            sentCount: 0,
+            deliveredCount: 0,
+            failedCount: 0,
+            scheduledAtMs: null,
+            queuedAt: null,
+            cancelledAt: null,
+            failureReason: null,
+            matchedBlockedWord: abuseCheck.matchedBlockedWord,
+            approvalReasonBn: abuseCheck.approvalReasonBn,
+            rejectionReasonBn: null,
+            proposedReducedCount: null,
+            approvedBy: null,
+            recipientsSnapshot: finalRecipients.map((p) => ({
+              phone: p,
+              name: p,
+              renderedText: messageRaw,
+              encoding: cost.encoding,
+              charCount: cost.charCount,
+              parts: cost.parts,
+            })),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          return { balanceAfter: nextBal };
+        });
+
+        res.status(202).json({
+          ok: true,
+          heldForApproval: true,
+          campaignId: campId,
+          status: 'pending_approval',
+          queuedCount: 0,
+          pendingRecipients: finalRecipients.length,
+          globalOptOutExcludedCount: abuseCheck.globalOptOutExcludedCount,
+          totalParts: finalTotalParts,
+          ...(skipWalletHold ? { singleUserMode: true } : { balanceAfter: holdTx.balanceAfter }),
+          message:
+            abuseCheck.approvalReasonBn ||
+            'বাল্ক বার্তাটি অ্যাডমিন অনুমোদনের জন্য অপেক্ষমাণ রয়েছে।',
+        });
+        return;
+      }
+
       const idemDocId = idemRaw
         ? `idm_${sha256Hex(`${ctx.userId}:bulk:${idemRaw}`).slice(0, 48)}`
         : null;
@@ -2147,7 +2378,7 @@ export function registerPaymentAndApiRoutes(params: {
 
       const userRef = doc(ctx.db, 'users', ctx.userId);
       const ledgerRef = doc(ctx.db, 'wallets', ctx.userId, 'ledger', randomDocId('blk'));
-      const messageIds = recipientCheck.uniqueRecipients.map(() => randomDocId('msg'));
+      const messageIds = finalRecipients.map(() => randomDocId('msg'));
       const skipWallet = singleUserGate.skipWalletDeduction;
 
       // Reserve full balance + ledger + idempotency atomically in 1 transaction (wallet skipped in Single-User owner mode)
@@ -2165,13 +2396,12 @@ export function registerPaymentAndApiRoutes(params: {
         if (u.isActive !== true) throw new Error('ACCOUNT_DISABLED');
 
         const curBalance = Number(u.smsBalance || 0);
-        if (!skipWallet && curBalance < cost.totalParts) {
+        if (!skipWallet && curBalance < finalTotalParts) {
           throw new Error(`INSUFFICIENT_BALANCE:${curBalance}`);
         }
 
-        const balanceAfter = skipWallet ? curBalance : curBalance - cost.totalParts;
-        const nextPending =
-          Number(u.totalPending || 0) + recipientCheck.uniqueRecipients.length;
+        const balanceAfter = skipWallet ? curBalance : curBalance - finalTotalParts;
+        const nextPending = Number(u.totalPending || 0) + finalRecipients.length;
 
         tx.update(userRef, {
           ...(skipWallet ? {} : { smsBalance: balanceAfter }),
@@ -2183,9 +2413,9 @@ export function registerPaymentAndApiRoutes(params: {
           tx.set(ledgerRef, {
             userId: ctx.userId,
             type: 'debit',
-            amount: cost.totalParts,
+            amount: finalTotalParts,
             balanceAfter,
-            reason: `বাল্ক API SMS (${recipientCheck.uniqueRecipients.length}টি নম্বর × ${cost.parts} পার্ট)`,
+            reason: `বাল্ক API SMS (${finalRecipients.length}টি নম্বর × ${cost.parts} পার্ট)`,
             createdBy: ctx.svcUid,
             createdAt: serverTimestamp(),
           });
@@ -2193,10 +2423,11 @@ export function registerPaymentAndApiRoutes(params: {
 
         const payload: Record<string, unknown> = {
           ok: true,
-          queuedCount: recipientCheck.uniqueRecipients.length,
+          queuedCount: finalRecipients.length,
           duplicatesRemoved: recipientCheck.duplicatesRemoved,
+          globalOptOutExcludedCount: abuseCheck.globalOptOutExcludedCount,
           partsPerMessage: cost.parts,
-          totalParts: cost.totalParts,
+          totalParts: finalTotalParts,
           encoding: cost.encoding,
           smsType,
           priority,
@@ -2222,9 +2453,9 @@ export function registerPaymentAndApiRoutes(params: {
 
       // Write queued message docs in chunked batches (max 250 per batch)
       const CHUNK_SIZE = 250;
-      for (let i = 0; i < recipientCheck.uniqueRecipients.length; i += CHUNK_SIZE) {
+      for (let i = 0; i < finalRecipients.length; i += CHUNK_SIZE) {
         const batch = writeBatch(ctx.db);
-        const slice = recipientCheck.uniqueRecipients.slice(i, i + CHUNK_SIZE);
+        const slice = finalRecipients.slice(i, i + CHUNK_SIZE);
         for (let j = 0; j < slice.length; j += 1) {
           const idx = i + j;
           batch.set(doc(ctx.db, 'messages', messageIds[idx]), {

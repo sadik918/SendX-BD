@@ -1,6 +1,24 @@
 import React, { useMemo, useState } from 'react';
-import { BarChart3, Download, Filter, RotateCcw, Search, TrendingUp, Users } from 'lucide-react';
-import type { PurchaseRecord, SmsMessageRecord, UserProfile } from '../../types/models';
+import {
+  Activity,
+  AlertOctagon,
+  BarChart3,
+  Clock,
+  Download,
+  Filter,
+  RotateCcw,
+  Search,
+  Smartphone,
+  TrendingUp,
+  Users,
+  X,
+} from 'lucide-react';
+import type {
+  GatewayDeviceRecord,
+  PurchaseRecord,
+  SmsMessageRecord,
+  UserProfile,
+} from '../../types/models';
 import {
   getStatusLabelBn,
   getTodayDateKey,
@@ -11,6 +29,13 @@ import {
   exportMessagesToCsv,
   type AnalyticsRange,
 } from '../../utils/prompt05Rules';
+import {
+  classifyFailureReason,
+  computeDeliveryIntelligence,
+  FAILURE_CATEGORY_LABELS_BN,
+  type BreakdownBucket,
+  type FailureCategory,
+} from '../../utils/prompt08Rules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 
@@ -18,7 +43,9 @@ interface AdminReportsProps {
   messages: SmsMessageRecord[];
   customers: UserProfile[];
   purchases?: PurchaseRecord[];
+  devices?: GatewayDeviceRecord[];
   singleUserMode?: boolean;
+  onOpenCustomer?: (userId: string) => void;
 }
 
 function toMs(ts: { toMillis?: () => number } | null | undefined): number | null {
@@ -47,10 +74,15 @@ export function AdminReports({
   messages,
   customers,
   purchases = [],
+  devices = [],
   singleUserMode = false,
+  onOpenCustomer,
 }: AdminReportsProps) {
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
+  const [selectedFailureCategory, setSelectedFailureCategory] = useState<FailureCategory | 'all'>('all');
+  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
+  const [intelBreakdownTab, setIntelBreakdownTab] = useState<'device' | 'sim' | 'prefix' | 'type'>('device');
   const [fromDate, setFromDate] = useState<string>('');
   const [toDate, setToDate] = useState<string>('');
   const [phoneSearch, setPhoneSearch] = useState<string>('');
@@ -110,11 +142,66 @@ export function AdminReports({
     [analytics.dailyBuckets]
   );
 
+  const deliveryIntel = useMemo(
+    () =>
+      computeDeliveryIntelligence({
+        messages: messages.map((m) => ({
+          id: m.id,
+          userId: m.userId,
+          userName: m.userName,
+          campaignId: m.campaignId ?? null,
+          campaignName: m.campaignName ?? null,
+          recipient: m.recipient,
+          smsType: m.smsType ?? null,
+          priority: m.priority ?? null,
+          status: m.status,
+          parts: m.parts,
+          claimedByDeviceId: m.claimedByDeviceId ?? null,
+          claimedByDeviceName: m.claimedByDeviceName ?? null,
+          simSlot: m.simSlot ?? null,
+          simNumber: m.simNumber ?? null,
+          failureReason: m.failureReason ?? null,
+          failureCategory: m.failureCategory ?? null,
+          createdAtMs: toMs(m.createdAt),
+          claimedAtMs: toMs(m.claimedAt),
+          sentAtMs: toMs(m.sentAt),
+          deliveredAtMs: toMs(m.deliveredAt),
+        })),
+        devices: devices.map((d) => ({
+          id: d.id,
+          deviceId: d.deviceId,
+          deviceName: d.deviceName,
+          sims: d.sims ?? [],
+        })),
+        range: analyticsRange,
+        singleUserMode,
+      }),
+    [messages, devices, analyticsRange, singleUserMode]
+  );
+
+  const maxHourlyTotal = useMemo(
+    () => Math.max(1, ...deliveryIntel.hourlyDhaka.map((h) => h.total)),
+    [deliveryIntel.hourlyDhaka]
+  );
+
+  const activeBreakdownRows: BreakdownBucket[] = useMemo(() => {
+    if (intelBreakdownTab === 'device') return deliveryIntel.byDevice;
+    if (intelBreakdownTab === 'sim') return deliveryIntel.bySim;
+    if (intelBreakdownTab === 'prefix') return deliveryIntel.byOperatorPrefix;
+    return deliveryIntel.byMessageType;
+  }, [intelBreakdownTab, deliveryIntel]);
+
   const filteredMessages = useMemo(() => {
     const cleanSearch = phoneSearch.trim().toLowerCase();
     return messages.filter((msg) => {
       if (selectedCustomerId !== 'all' && msg.userId !== selectedCustomerId) return false;
       if (selectedStatus !== 'all' && msg.status !== selectedStatus) return false;
+      if (selectedFailureCategory !== 'all') {
+        if (msg.status !== 'failed') return false;
+        const cat = classifyFailureReason(msg.failureReason, msg.failureCategory);
+        if (cat !== selectedFailureCategory) return false;
+      }
+      if (selectedCampaignId && msg.campaignId !== selectedCampaignId) return false;
 
       if (fromDate || toDate) {
         const msgDateKey = getMessageDateKey(msg);
@@ -131,17 +218,30 @@ export function AdminReports({
 
       return true;
     });
-  }, [messages, selectedCustomerId, selectedStatus, fromDate, toDate, phoneSearch]);
+  }, [
+    messages,
+    selectedCustomerId,
+    selectedStatus,
+    selectedFailureCategory,
+    selectedCampaignId,
+    fromDate,
+    toDate,
+    phoneSearch,
+  ]);
 
   const activeFilterCount =
     (selectedCustomerId !== 'all' ? 1 : 0) +
     (selectedStatus !== 'all' ? 1 : 0) +
+    (selectedFailureCategory !== 'all' ? 1 : 0) +
+    (selectedCampaignId ? 1 : 0) +
     (fromDate ? 1 : 0) +
     (toDate ? 1 : 0);
 
   const resetFilters = () => {
     setSelectedCustomerId('all');
     setSelectedStatus('all');
+    setSelectedFailureCategory('all');
+    setSelectedCampaignId(null);
     setFromDate('');
     setToDate('');
     setPhoneSearch('');
@@ -394,6 +494,353 @@ export function AdminReports({
             </div>
           )}
         </div>
+      </section>
+
+      {/* Prompt 08: Delivery Intelligence Section */}
+      <section
+        data-testid="delivery-intelligence-section"
+        className="card-surface p-5 border border-[#ECE5DA] space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Activity className="w-5 h-5 brand-text" />
+            <h2 className="text-lg font-bold text-[#122622]">ডেলিভারি বিশ্লেষণ</h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[#5A6A65] tabular-nums">
+            <span className="inline-flex items-center gap-1 rounded-lg bg-[#FAF6F0] px-2.5 py-1 border border-[#E8E2D9]">
+              <Clock className="w-3.5 h-3.5 brand-text" />
+              গড় প্রেরণ গতি:{' '}
+              <strong className="text-[#122622]">
+                {deliveryIntel.avgClaimToSentSec !== null
+                  ? `${formatNumber(deliveryIntel.avgClaimToSentSec)} সে.`
+                  : 'তথ্য নেই'}
+              </strong>
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-lg bg-[#FAF6F0] px-2.5 py-1 border border-[#E8E2D9]">
+              সাফল্যের হার:{' '}
+              <strong className="brand-text">
+                {deliveryIntel.lowData || deliveryIntel.deliveryRatePct === null
+                  ? 'তথ্য কম (< ২০)'
+                  : `${formatNumber(deliveryIntel.deliveryRatePct)}%`}
+              </strong>
+            </span>
+          </div>
+        </div>
+
+        {/* Breakdown Tabs (Device / SIM / Recipient Prefix / Message Type) */}
+        <div className="space-y-3">
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                { id: 'device', label: 'ফোন অনুযায়ী' },
+                { id: 'sim', label: 'SIM অনুযায়ী' },
+                { id: 'prefix', label: 'অপারেটর প্রিফিক্স' },
+                { id: 'type', label: 'বার্তার ধরন' },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setIntelBreakdownTab(tab.id)}
+                className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-semibold cursor-pointer ${
+                  intelBreakdownTab === tab.id
+                    ? 'bg-[#0E6B5C] text-white'
+                    : 'bg-[#FAF6F0] border border-[#E5DED3] text-[#44544F]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {intelBreakdownTab === 'prefix' && (
+            <p className="text-[11px] text-[#5A6A65] bg-[#FAF6F0] px-3 py-2 rounded-xl border border-[#ECE5DA]">
+              নোট: প্রিফিক্স (017/013, 018, 016, 019/014, 015) অনুযায়ী আনুমানিক অপারেটর দেখানো হয়েছে। MNP-র মাধ্যমে পোর্ট করা নম্বর প্রকৃতপক্ষে ভিন্ন অপারেটরে থাকতে পারে।
+            </p>
+          )}
+
+          {activeBreakdownRows.length === 0 ? (
+            <p className="text-sm text-[#5A6A65] py-4 text-center">
+              নির্বাচিত সময়কালে কোনো বিশ্লেষণযোগ্য বার্তা নেই।
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {activeBreakdownRows.map((row) => (
+                <div
+                  key={row.key}
+                  className="rounded-xl bg-[#FAF6F0]/70 border border-[#ECE5DA] p-3.5 space-y-1.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-[#122622] truncate">{row.label}</div>
+                      {row.subLabel && (
+                        <div className="text-[11px] text-[#5A6A65] truncate">{row.subLabel}</div>
+                      )}
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold shrink-0 tabular-nums ${
+                        row.lowData || row.deliveryRatePct === null
+                          ? 'bg-[#FFF3DC] text-[#8A5A00]'
+                          : row.deliveryRatePct >= 85
+                            ? 'bg-[#EEF6F4] text-[#0E6B5C]'
+                            : 'bg-[#FDF2F2] text-[#9B1C1C]'
+                      }`}
+                    >
+                      {row.lowData || row.deliveryRatePct === null
+                        ? 'তথ্য কম'
+                        : `${formatNumber(row.deliveryRatePct)}%`}
+                    </span>
+                  </div>
+                  <div className="text-xs text-[#4E5E59] flex items-center justify-between tabular-nums">
+                    <span>মোট: {formatNumber(row.total)}</span>
+                    <span>
+                      সফল: {formatNumber(row.sentAndDelivered)} · ব্যর্থ: {formatNumber(row.failed)}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* 24h Asia/Dhaka Hourly Activity Chart */}
+        <div className="rounded-2xl bg-[#FAF6F0]/70 p-4 border border-[#ECE5DA] space-y-3">
+          <div className="flex items-center justify-between text-xs font-semibold text-[#4E5E59]">
+            <span>ঘণ্টাভিত্তিক প্রেরণ (বাংলাদেশ সময় · ২৪ ঘণ্টা)</span>
+            <span>সবুজ: সফল · লাল: ব্যর্থ</span>
+          </div>
+          {deliveryIntel.totalMessages === 0 ? (
+            <p className="text-xs text-[#5A6A65] py-4 text-center">কোনো ডেটা নেই।</p>
+          ) : (
+            <div className="grid grid-cols-12 sm:grid-cols-24 gap-1 items-end h-24 pt-2">
+              {deliveryIntel.hourlyDhaka.map((h) => {
+                const okH = Math.round((h.sentAndDelivered / maxHourlyTotal) * 68);
+                const failH = Math.round((h.failed / maxHourlyTotal) * 68);
+                return (
+                  <div
+                    key={h.key}
+                    title={`${h.label} — মোট: ${h.total}, সফল: ${h.sentAndDelivered}, ব্যর্থ: ${h.failed}`}
+                    className="flex flex-col items-center justify-end h-full gap-0.5"
+                  >
+                    <div className="w-full max-w-[14px] flex flex-col justify-end flex-1 bg-white/70 rounded-t">
+                      {h.failed > 0 && (
+                        <div
+                          className="w-full bg-[#C0392B] rounded-t-xs"
+                          style={{ height: `${Math.max(3, failH)}px` }}
+                        />
+                      )}
+                      {h.sentAndDelivered > 0 && (
+                        <div
+                          className="w-full brand-bg"
+                          style={{ height: `${Math.max(3, okH)}px` }}
+                        />
+                      )}
+                    </div>
+                    <span className="text-[9px] text-[#5A6A65] tabular-nums">
+                      {Number(h.key) % 3 === 0 ? h.key : ''}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Failure Reason Breakdown + Top Problem Lists */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          {/* Failure Breakdown (Clickable) */}
+          <div className="lg:col-span-5 rounded-2xl bg-[#FAF6F0]/70 p-4 border border-[#ECE5DA] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-[#122622] inline-flex items-center gap-1.5">
+                <AlertOctagon className="w-4 h-4 text-[#9B1C1C]" />
+                ব্যর্থতার কারণ বিশ্লেষণ (ক্লিক করে ফিল্টার করুন)
+              </span>
+              {selectedFailureCategory !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedFailureCategory('all')}
+                  className="text-[11px] font-semibold text-[#9B1C1C] underline cursor-pointer"
+                >
+                  ফিল্টার সরান
+                </button>
+              )}
+            </div>
+
+            {deliveryIntel.failureBreakdown.length === 0 ? (
+              <p className="text-xs text-[#5A6A65] py-4 text-center">
+                নির্বাচিত সময়কালে কোনো ব্যর্থ SMS নেই।
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {deliveryIntel.failureBreakdown.map((f) => {
+                  const active = selectedFailureCategory === f.category;
+                  return (
+                    <button
+                      key={f.category}
+                      type="button"
+                      onClick={() => {
+                        if (active) {
+                          setSelectedFailureCategory('all');
+                        } else {
+                          setSelectedFailureCategory(f.category);
+                          setSelectedStatus('failed');
+                        }
+                      }}
+                      className={`w-full text-left rounded-xl px-3 py-2 border text-xs transition-colors cursor-pointer space-y-1 ${
+                        active
+                          ? 'bg-[#FDF2F2] border-[#9B1C1C] ring-1 ring-[#9B1C1C]/20'
+                          : 'bg-white border-[#ECE5DA] hover:border-[#D8B4B4]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#122622]">{f.labelBn}</span>
+                        <span className="font-bold text-[#9B1C1C] tabular-nums">
+                          {formatNumber(f.count)} ({formatNumber(f.sharePct)}%)
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-[#F5E6E6] overflow-hidden">
+                        <div
+                          className="h-full bg-[#C0392B]"
+                          style={{ width: `${Math.max(4, f.sharePct)}%` }}
+                        />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Clickable Top Problem Lists */}
+          <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {!singleUserMode && (
+              <div className="rounded-2xl bg-[#FAF6F0]/70 p-4 border border-[#ECE5DA] space-y-2.5">
+                <div className="text-xs font-bold text-[#122622]">
+                  অতিরিক্ত ব্যর্থ গ্রাহক (≥ ৫০ প্রেরণ)
+                </div>
+                {deliveryIntel.topFailingCustomers.length === 0 ? (
+                  <p className="text-xs text-[#5A6A65] py-3">
+                    সর্বনিম্ন ৫০টি প্রেরণের কোনো উচ্চ-ব্যর্থ গ্রাহক নেই।
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {deliveryIntel.topFailingCustomers.map((c) => (
+                      <button
+                        key={c.userId}
+                        type="button"
+                        onClick={() => {
+                          if (onOpenCustomer) {
+                            onOpenCustomer(c.userId);
+                          } else {
+                            setSelectedCustomerId(c.userId);
+                          }
+                        }}
+                        className="w-full text-left bg-white rounded-xl px-3 py-2 border border-[#ECE5DA] hover:border-[#0E6B5C] text-xs flex items-center justify-between gap-2 cursor-pointer"
+                      >
+                        <span className="font-semibold text-[#122622] truncate">{c.userName}</span>
+                        <span className="text-[#9B1C1C] font-bold tabular-nums shrink-0">
+                          {formatNumber(c.failureRatePct)}% ({formatNumber(c.failed)}/{formatNumber(c.resolved)})
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="rounded-2xl bg-[#FAF6F0]/70 p-4 border border-[#ECE5DA] space-y-2.5">
+              <div className="text-xs font-bold text-[#122622]">পুনরাবৃত্ত ভুল নম্বর (≥ ২ বার)</div>
+              {deliveryIntel.repeatedInvalidNumbers.length === 0 ? (
+                <p className="text-xs text-[#5A6A65] py-3">একাধিকবার ভুল নম্বর পাওয়া যায়নি।</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {deliveryIntel.repeatedInvalidNumbers.map((row) => (
+                    <button
+                      key={`${row.maskedPhone}_${row.count}`}
+                      type="button"
+                      onClick={() => {
+                        setSelectedFailureCategory('invalid_number');
+                        setSelectedStatus('failed');
+                        if (row.last4) setPhoneSearch(row.last4);
+                      }}
+                      className="w-full text-left bg-white rounded-xl px-3 py-2 border border-[#ECE5DA] hover:border-[#0E6B5C] text-xs flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <span className="font-mono font-semibold text-[#122622]">
+                        {row.maskedPhone} · {row.prefixOperator}
+                      </span>
+                      <span className="font-bold text-[#9B1C1C] tabular-nums">
+                        {formatNumber(row.count)} বার
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className={`${singleUserMode ? 'sm:col-span-1' : 'sm:col-span-2'} rounded-2xl bg-[#FAF6F0]/70 p-4 border border-[#ECE5DA] space-y-2.5`}>
+              <div className="text-xs font-bold text-[#122622]">নিম্ন ডেলিভারি ক্যাম্পেইন</div>
+              {deliveryIntel.lowestDeliveryCampaigns.length === 0 ? (
+                <p className="text-xs text-[#5A6A65] py-2">কোনো সমস্যাজনক ক্যাম্পেইন পাওয়া যায়নি।</p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {deliveryIntel.lowestDeliveryCampaigns.map((camp) => (
+                    <button
+                      key={camp.campaignId}
+                      type="button"
+                      onClick={() => setSelectedCampaignId(camp.campaignId)}
+                      className={`text-left bg-white rounded-xl px-3 py-2 border text-xs flex items-center justify-between gap-2 cursor-pointer ${
+                        selectedCampaignId === camp.campaignId
+                          ? 'border-[#0E6B5C] ring-1 ring-[#0E6B5C]/25'
+                          : 'border-[#ECE5DA] hover:border-[#0E6B5C]'
+                      }`}
+                    >
+                      <span className="font-semibold text-[#122622] truncate">
+                        {camp.campaignName}
+                      </span>
+                      <span className="font-bold text-[#9B1C1C] tabular-nums shrink-0">
+                        {camp.lowData || camp.deliveryRatePct === null
+                          ? 'তথ্য কম'
+                          : `${formatNumber(camp.deliveryRatePct)}%`}{' '}
+                        ({formatNumber(camp.failed)} ব্যর্থ)
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {(selectedFailureCategory !== 'all' || selectedCampaignId) && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            {selectedFailureCategory !== 'all' && (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FDF2F2] border border-[#F5C6C6] text-xs font-semibold text-[#9B1C1C]">
+                ব্যর্থতা: {FAILURE_CATEGORY_LABELS_BN[selectedFailureCategory]}
+                <button
+                  type="button"
+                  onClick={() => setSelectedFailureCategory('all')}
+                  aria-label="ব্যর্থতা ফিল্টার সরান"
+                  className="cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            )}
+            {selectedCampaignId && (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#EEF6F4] border border-[#C8DFDA] text-xs font-semibold text-[#0E6B5C]">
+                ক্যাম্পেইন ফিল্টার সক্রিয়
+                <button
+                  type="button"
+                  onClick={() => setSelectedCampaignId(null)}
+                  aria-label="ক্যাম্পেইন ফিল্টার সরান"
+                  className="cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Mobile Compact Search + Filter Modal Button */}

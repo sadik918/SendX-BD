@@ -1,5 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
+  Bell,
   CheckCircle2,
   Clock,
   CreditCard,
@@ -10,6 +13,7 @@ import {
   Home,
   KeyRound,
   LayoutDashboard,
+  LifeBuoy,
   LogOut,
   MoreHorizontal,
   ReceiptText,
@@ -21,16 +25,20 @@ import {
   X,
 } from 'lucide-react';
 import {
+  fetchCustomerAbuseStatusApi,
   logoutAccount,
   logoutAllDevicesApi,
+  markCustomerNotificationReadApi,
   sendPortalPasswordResetEmail,
   subscribeContactGroups,
   subscribeContacts,
   subscribeCustomerApiKey,
   subscribeCustomerLedger,
   subscribeCustomerMessages,
+  subscribeCustomerNotifications,
   subscribeCustomerPurchaseRequests,
   subscribeCustomerPurchases,
+  subscribeCustomerSupportTickets,
   subscribeCustomerWebhookConfig,
   subscribeCustomerWebhookLogs,
   subscribeCustomerWebsites,
@@ -38,12 +46,14 @@ import {
   subscribeTemplates,
   subscribeUserCampaigns,
   updateCustomerProfileName,
+  type CustomerAbuseStatusPayload,
 } from '../../services/firestoreService';
 import type {
   ApiKeyRecord,
   CampaignRecord,
   ContactGroupRecord,
   ContactRecord,
+  CustomerNotificationRecord,
   CustomerWebhookConfig,
   CustomerWebhookLog,
   LedgerEntry,
@@ -53,6 +63,7 @@ import type {
   PurchaseRequest,
   SmsMessageRecord,
   SmsTemplateRecord,
+  SupportTicketRecord,
   UserProfile,
   WebsiteRecord,
 } from '../../types/models';
@@ -64,6 +75,7 @@ import type { MerchantTabId } from '../../utils/portalRules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { getStatusLabelBn, getTodayDateKey } from '../../utils/gatewayRules';
 import { exportLedgerToCsv, exportMessagesToCsv } from '../../utils/prompt05Rules';
+import { computeDeliveryIntelligence, type DeliveryRange } from '../../utils/prompt08Rules';
 import { useBrand } from '../BrandContext';
 import { BrandWordmark } from '../BrandWordmark';
 import { CustomerApiKey } from './CustomerApiKey';
@@ -71,6 +83,7 @@ import { CustomerCampaigns } from './CustomerCampaigns';
 import { CustomerContacts } from './CustomerContacts';
 import { CustomerPlans } from './CustomerPlans';
 import { CustomerSendSms } from './CustomerSendSms';
+import { CustomerSupport } from './CustomerSupport';
 import { CustomerTemplates } from './CustomerTemplates';
 import { CustomerWebsites } from './CustomerWebsites';
 
@@ -111,7 +124,7 @@ export function CustomerPanel({
   const isSingleUser = edition.mode === 'single_user';
 
   const sanitizeTab = (candidate: MerchantTabId): MerchantTabId => {
-    if (isSingleUser && (candidate === 'plans' || candidate === 'ledger')) {
+    if (isSingleUser && (candidate === 'plans' || candidate === 'ledger' || candidate === 'support')) {
       return 'dashboard';
     }
     return candidate;
@@ -146,6 +159,10 @@ export function CustomerPanel({
   const [campaigns, setCampaigns] = useState<CampaignRecord[]>([]);
   const [pendingTemplateForCampaign, setPendingTemplateForCampaign] =
     useState<SmsTemplateRecord | null>(null);
+  const [abuseStatus, setAbuseStatus] = useState<CustomerAbuseStatusPayload | null>(null);
+  const [notifications, setNotifications] = useState<CustomerNotificationRecord[]>([]);
+  const [supportTickets, setSupportTickets] = useState<SupportTicketRecord[]>([]);
+  const [ownIntelRange, setOwnIntelRange] = useState<DeliveryRange>('7d');
 
   const [paymentSettings, setPaymentSettings] = useState<PaymentPublicSettings>({
     topUpRateBdt: DEFAULT_TOPUP_RATE_BDT,
@@ -191,6 +208,18 @@ export function CustomerPanel({
     const unsubGroups = subscribeContactGroups(user.uid, setContactGroups);
     const unsubTemplates = subscribeTemplates(user.uid, setTemplates);
     const unsubCampaigns = subscribeUserCampaigns(user.uid, setCampaigns);
+    const unsubNotifs = isSingleUser
+      ? () => {}
+      : subscribeCustomerNotifications(user.uid, setNotifications);
+    const unsubTickets = isSingleUser
+      ? () => {}
+      : subscribeCustomerSupportTickets(user.uid, setSupportTickets);
+
+    if (!isSingleUser) {
+      void fetchCustomerAbuseStatusApi()
+        .then(setAbuseStatus)
+        .catch(() => {});
+    }
 
     return () => {
       unsubKey();
@@ -206,11 +235,48 @@ export function CustomerPanel({
       unsubGroups();
       unsubTemplates();
       unsubCampaigns();
+      unsubNotifs();
+      unsubTickets();
     };
-  }, [user.uid]);
+  }, [user.uid, isSingleUser]);
 
   const pendingCount = messages.filter((m) => m.status === 'pending' || m.status === 'claimed').length;
   const sentCount = messages.filter((m) => m.status === 'sent' || m.status === 'delivered').length;
+  const unreadTicketCount = supportTickets.filter((t) => t.unreadByCustomer).length;
+  const unreadNotifs = notifications.filter((n) => !n.isRead);
+
+  const ownDeliveryIntel = useMemo(
+    () =>
+      computeDeliveryIntelligence({
+        messages: messages.map((m) => ({
+          id: m.id,
+          userId: m.userId,
+          userName: m.userName,
+          campaignId: m.campaignId ?? null,
+          campaignName: m.campaignName ?? null,
+          recipient: m.recipient,
+          smsType: m.smsType ?? null,
+          priority: m.priority ?? null,
+          status: m.status,
+          parts: m.parts,
+          claimedByDeviceId: m.claimedByDeviceId ?? null,
+          claimedByDeviceName: m.claimedByDeviceName ?? null,
+          simSlot: m.simSlot ?? null,
+          simNumber: m.simNumber ?? null,
+          failureReason: m.failureReason ?? null,
+          failureCategory: m.failureCategory ?? null,
+          createdAtMs: m.createdAt ? m.createdAt.toMillis() : null,
+          claimedAtMs: m.claimedAt ? m.claimedAt.toMillis() : null,
+          sentAtMs: m.sentAt ? m.sentAt.toMillis() : null,
+          deliveredAtMs: m.deliveredAt ? m.deliveredAt.toMillis() : null,
+        })),
+        devices: [],
+        range: ownIntelRange,
+        singleUserMode: true,
+        targetUserId: user.uid,
+      }),
+    [messages, ownIntelRange, user.uid]
+  );
 
   const navItems = useMemo(() => {
     const all: {
@@ -218,6 +284,7 @@ export function CustomerPanel({
       label: string;
       icon: React.ComponentType<{ className?: string }>;
       providerOnly?: boolean;
+      badgeCount?: number;
     }[] = [
       { id: 'dashboard', label: 'ড্যাশবোর্ড', icon: LayoutDashboard },
       { id: 'send', label: 'SMS পাঠান', icon: Send },
@@ -229,10 +296,17 @@ export function CustomerPanel({
       { id: 'websites', label: 'ওয়েবসাইট', icon: Globe },
       { id: 'history', label: 'ইতিহাস', icon: History },
       { id: 'ledger', label: 'লেনদেন', icon: ReceiptText, providerOnly: true },
+      {
+        id: 'support',
+        label: 'সাপোর্ট',
+        icon: LifeBuoy,
+        providerOnly: true,
+        badgeCount: unreadTicketCount,
+      },
       { id: 'settings', label: 'সেটিংস', icon: Settings },
     ];
     return isSingleUser ? all.filter((i) => !i.providerOnly) : all;
-  }, [isSingleUser]);
+  }, [isSingleUser, unreadTicketCount]);
 
   const mobilePrimaryTabs = useMemo(() => {
     if (isSingleUser) {
@@ -380,14 +454,21 @@ export function CustomerPanel({
                 key={item.id}
                 type="button"
                 onClick={() => handleSelectTab(item.id)}
-                className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-semibold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
                   active
                     ? 'brand-soft-bg brand-text'
                     : 'text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622]'
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
+                <span className="flex items-center gap-3 min-w-0">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {typeof item.badgeCount === 'number' && item.badgeCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#E9A426] text-[#122622] text-[11px] font-bold tabular-nums shrink-0">
+                    {formatNumber(item.badgeCount)}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -483,6 +564,80 @@ export function CustomerPanel({
                 </div>
               )}
 
+              {!isSingleUser && abuseStatus?.sendingSuspended && (
+                <div
+                  role="alert"
+                  data-testid="customer-sending-suspended-banner"
+                  className="card-surface p-5 border-2 border-[#9B1C1C]/40 bg-[#FDF2F2] flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="flex items-start gap-3">
+                    <AlertTriangle className="w-5 h-5 text-[#9B1C1C] shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <div className="text-sm font-bold text-[#9B1C1C]">
+                        আপনার অ্যাকাউন্ট থেকে SMS পাঠানো সাময়িকভাবে স্থগিত করা হয়েছে
+                      </div>
+                      <p className="text-xs text-[#7F1D1D]">
+                        {abuseStatus.sendingSuspendedReasonBn ||
+                          'অতিরিক্ত ভুল নম্বর বা নীতিমালা যাচাইয়ের জন্য প্রেরণ সাময়িকভাবে বন্ধ আছে। আপনার ব্যালেন্স ও ইতিহাস সুরক্ষিত রয়েছে।'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('support')}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#9B1C1C] text-white text-xs font-semibold cursor-pointer shrink-0"
+                  >
+                    সাপোর্ট টিকিট খুলুন
+                  </button>
+                </div>
+              )}
+
+              {!isSingleUser && unreadNotifs.length > 0 && (
+                <div className="space-y-2">
+                  {unreadNotifs.slice(0, 3).map((notif) => (
+                    <div
+                      key={notif.id}
+                      className={`card-surface p-4 border flex flex-wrap items-start justify-between gap-3 ${
+                        notif.type === 'abuse_warning'
+                          ? 'bg-[#FDF2F2] border-[#F5C6C6]'
+                          : notif.type === 'campaign_review' || notif.type === 'account_status'
+                            ? 'bg-[#FFFDF8] border-[#F3D79B]'
+                            : 'bg-[#EEF6F4] border-[#C8DFDA]'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <Bell className="w-4 h-4 text-[#8A5A00] shrink-0 mt-0.5" />
+                        <div className="space-y-0.5">
+                          <div className="text-sm font-bold text-[#122622]">{notif.titleBn}</div>
+                          <p className="text-xs text-[#3B4B46] leading-relaxed">{notif.messageBn}</p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {notif.targetTab && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void markCustomerNotificationReadApi(notif.id).catch(() => {});
+                              handleSelectTab(notif.targetTab as MerchantTabId);
+                            }}
+                            className="min-h-[34px] px-3 rounded-lg bg-[#0E6B5C] text-white text-xs font-semibold cursor-pointer"
+                          >
+                            দেখুন
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void markCustomerNotificationReadApi(notif.id).catch(() => {})}
+                          className="min-h-[34px] px-2.5 rounded-lg border border-[#D8D1C5] bg-white text-xs font-semibold text-[#4E5E59] cursor-pointer"
+                        >
+                          পঠিত
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* KPI Strip (Wallet/Plan metrics hidden cleanly in Single-User mode) */}
               {isSingleUser ? (
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -551,6 +706,124 @@ export function CustomerPanel({
                   </div>
                 </div>
               )}
+
+              {/* Daily Usage & Limits Card (Provider mode) */}
+              {!isSingleUser && abuseStatus && (
+                <div className="card-surface p-5 border border-[#ECE5DA] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-sm font-bold text-[#122622]">আজকের প্রেরণ ব্যবহার ও সীমা</h2>
+                    {abuseStatus.unlimited && (
+                      <span className="px-2.5 py-0.5 rounded-full bg-[#FFF3DC] text-[#8A5A00] text-xs font-bold">
+                        সীমাহীন সীমা সক্রিয়
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs tabular-nums">
+                    <div className="rounded-xl bg-[#FAF6F0] p-3 border border-[#E8E2D9] flex items-center justify-between">
+                      <span className="text-[#4E5E59]">সাধারণ ও ক্যাম্পেইন (আজ)</span>
+                      <strong className="text-[#122622]">
+                        {formatNumber(abuseStatus.usage.usedCampaignPartsToday)} /{' '}
+                        {abuseStatus.limits.maxCampaignPartsPerDay !== null
+                          ? formatNumber(abuseStatus.limits.maxCampaignPartsPerDay)
+                          : 'সীমাহীন'}
+                      </strong>
+                    </div>
+                    <div className="rounded-xl bg-[#FAF6F0] p-3 border border-[#E8E2D9] flex items-center justify-between">
+                      <span className="text-[#4E5E59]">OTP ও জরুরি অ্যালার্ট (আজ)</span>
+                      <strong className="text-[#0E6B5C]">
+                        {formatNumber(abuseStatus.usage.usedOtpPartsToday)} /{' '}
+                        {abuseStatus.limits.maxOtpPartsPerDay !== null
+                          ? formatNumber(abuseStatus.limits.maxOtpPartsPerDay)
+                          : 'সীমাহীন'}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Own Delivery Intelligence Summary (Shown for both Customer & Single-User Owner) */}
+              <div
+                data-testid="merchant-delivery-intelligence-card"
+                className="card-surface p-5 border border-[#ECE5DA] space-y-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Activity className="w-5 h-5 brand-text" />
+                    <h2 className="text-base font-bold text-[#122622]">নিজস্ব ডেলিভারি বিশ্লেষণ</h2>
+                  </div>
+                  <div className="inline-flex rounded-xl bg-[#FAF6F0] p-1 border border-[#E8E2D9]">
+                    {(
+                      [
+                        { id: 'today', label: 'আজ' },
+                        { id: '7d', label: '৭ দিন' },
+                        { id: '30d', label: '৩০ দিন' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setOwnIntelRange(opt.id)}
+                        className={`min-h-[30px] px-2.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                          ownIntelRange === opt.id
+                            ? 'bg-white brand-text shadow-xs'
+                            : 'text-[#5A6A65]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {ownDeliveryIntel.totalMessages === 0 ? (
+                  <p className="text-xs text-[#5A6A65]">
+                    নির্বাচিত সময়কালে কোনো SMS ইতিহাস নেই।
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                    <div className="rounded-xl bg-[#FAF6F0] p-3.5 border border-[#E8E2D9] space-y-1 tabular-nums">
+                      <div className="text-[#5A6A65]">ডেলিভারি সাফল্যের হার</div>
+                      <div className="text-xl font-bold brand-text">
+                        {ownDeliveryIntel.lowData || ownDeliveryIntel.deliveryRatePct === null
+                          ? 'তথ্য কম (< ২০)'
+                          : `${formatNumber(ownDeliveryIntel.deliveryRatePct)}%`}
+                      </div>
+                      <div className="text-[#4E5E59]">
+                        সফল: {formatNumber(ownDeliveryIntel.sentAndDeliveredCount)} · ব্যর্থ:{' '}
+                        {formatNumber(ownDeliveryIntel.failedCount)}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl bg-[#FAF6F0] p-3.5 border border-[#E8E2D9] space-y-1.5">
+                      <div className="text-[#5A6A65]">বার্তার ধরন অনুযায়ী</div>
+                      {ownDeliveryIntel.byMessageType.map((t) => (
+                        <div key={t.key} className="flex justify-between tabular-nums">
+                          <span className="font-semibold text-[#122622]">{t.label}</span>
+                          <span className="text-[#4E5E59]">
+                            {formatNumber(t.sentAndDelivered)}/{formatNumber(t.total)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="rounded-xl bg-[#FAF6F0] p-3.5 border border-[#E8E2D9] space-y-1.5">
+                      <div className="text-[#5A6A65]">প্রধান ব্যর্থতার কারণ</div>
+                      {ownDeliveryIntel.failureBreakdown.length === 0 ? (
+                        <div className="text-[#0E6B5C] font-semibold">কোনো ব্যর্থতা নেই</div>
+                      ) : (
+                        ownDeliveryIntel.failureBreakdown.slice(0, 3).map((f) => (
+                          <div key={f.category} className="flex justify-between tabular-nums">
+                            <span className="text-[#122622] truncate">{f.labelBn}</span>
+                            <span className="font-bold text-[#9B1C1C] shrink-0">
+                              {formatNumber(f.count)}
+                            </span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
 
               {/* Quick Actions */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -910,6 +1183,13 @@ export function CustomerPanel({
             </div>
           )}
 
+          {activeTab === 'support' && !isSingleUser && (
+            <CustomerSupport
+              tickets={supportTickets}
+              sendingSuspended={Boolean(abuseStatus?.sendingSuspended)}
+            />
+          )}
+
           {activeTab === 'settings' && (
             <div className="space-y-6 max-w-2xl">
               <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">অ্যাকাউন্ট সেটিংস</h1>
@@ -1061,14 +1341,21 @@ export function CustomerPanel({
                   key={item.id}
                   type="button"
                   onClick={() => handleSelectTab(item.id)}
-                  className={`w-full min-h-[48px] px-4 py-3 rounded-xl flex items-center gap-3 text-sm font-semibold cursor-pointer ${
+                  className={`w-full min-h-[48px] px-4 py-3 rounded-xl flex items-center justify-between gap-3 text-sm font-semibold cursor-pointer ${
                     activeTab === item.id
                       ? 'brand-soft-bg brand-text'
                       : 'text-[#1A2421] hover:bg-[#FAF6F0]'
                   }`}
                 >
-                  <Icon className="w-5 h-5 shrink-0" />
-                  <span>{item.label}</span>
+                  <span className="flex items-center gap-3">
+                    <Icon className="w-5 h-5 shrink-0" />
+                    <span>{item.label}</span>
+                  </span>
+                  {typeof item.badgeCount === 'number' && item.badgeCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-[#E9A426] text-[#122622] text-[11px] font-bold tabular-nums">
+                      {formatNumber(item.badgeCount)}
+                    </span>
+                  )}
                 </button>
               );
             })}

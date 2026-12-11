@@ -12,7 +12,9 @@ import {
 } from 'lucide-react';
 import {
   cancelScheduledCampaignApi,
+  confirmReducedCampaignApi,
   createCampaignApi,
+  declineReducedCampaignApi,
   updateScheduledCampaignApi,
 } from '../../services/firestoreService';
 import type {
@@ -87,6 +89,7 @@ export function CustomerCampaigns({
   // Cancel scheduled modal
   const [cancelTarget, setCancelTarget] = useState<CampaignRecord | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -292,6 +295,38 @@ export function CustomerCampaigns({
       });
     } finally {
       setCancelling(false);
+    }
+  };
+
+  const handleConfirmReduced = async (campaignId: string) => {
+    setConfirmingId(campaignId);
+    setFeedback(null);
+    try {
+      const res = await confirmReducedCampaignApi(campaignId);
+      setFeedback({ type: 'ok', text: res.message });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'নিশ্চিত করা যায়নি।',
+      });
+    } finally {
+      setConfirmingId(null);
+    }
+  };
+
+  const handleDeclineReduced = async (campaignId: string) => {
+    setConfirmingId(campaignId);
+    setFeedback(null);
+    try {
+      const res = await declineReducedCampaignApi(campaignId);
+      setFeedback({ type: 'ok', text: res.message });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'বাতিল করা যায়নি।',
+      });
+    } finally {
+      setConfirmingId(null);
     }
   };
 
@@ -703,9 +738,11 @@ export function CustomerCampaigns({
             const statusTone =
               c.status === 'completed'
                 ? 'bg-[#EEF6F4] text-[#0E6B5C]'
-                : c.status === 'failed_to_queue' || c.status === 'cancelled'
+                : c.status === 'failed_to_queue' || c.status === 'cancelled' || c.status === 'rejected'
                   ? 'bg-[#FDF2F2] text-[#9B1C1C]'
-                  : c.status === 'scheduled'
+                  : c.status === 'scheduled' ||
+                      c.status === 'pending_approval' ||
+                      c.status === 'reduced_pending_confirm'
                     ? 'bg-[#FFF8EB] text-[#8A5A00]'
                     : 'bg-[#E9F2FF] text-[#1D4ED8]';
 
@@ -759,6 +796,47 @@ export function CustomerCampaigns({
                   </div>
                 )}
 
+                {c.status === 'pending_approval' && (
+                  <div className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] p-3 text-xs text-[#8A5A00]">
+                    {c.approvalReasonBn ||
+                      'ক্যাম্পেইনটি নিরাপত্তার স্বার্থে অ্যাডমিন অনুমোদনের অপেক্ষায় রয়েছে।'}
+                  </div>
+                )}
+
+                {c.status === 'rejected' && (
+                  <div className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] p-3 text-xs text-[#9B1C1C] space-y-1">
+                    <div className="font-bold">ক্যাম্পেইনটি প্রত্যাখ্যাত হয়েছে (রিজার্ভ ব্যালেন্স ফেরত দেওয়া হয়েছে)</div>
+                    {c.rejectionReasonBn && <div>কারণ: {c.rejectionReasonBn}</div>}
+                  </div>
+                )}
+
+                {c.status === 'reduced_pending_confirm' && c.proposedReducedCount && (
+                  <div className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] p-4 space-y-2.5">
+                    <div className="text-xs sm:text-sm font-semibold text-[#8A5A00]">
+                      অ্যাডমিন এই ক্যাম্পেইনের প্রাপক সংখ্যা কমিয়ে{' '}
+                      <strong>{formatNumber(c.proposedReducedCount)} জন</strong> করার প্রস্তাব দিয়েছেন। আপনি নিশ্চিত করলে কেবল প্রথম {formatNumber(c.proposedReducedCount)}টি প্রাপকের কাছে SMS যাবে এবং বাকি ব্যালেন্স ফেরত দেওয়া হবে।
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={confirmingId === c.id}
+                        onClick={() => void handleConfirmReduced(c.id)}
+                        className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#0E6B5C] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        নিশ্চিত করুন ও পাঠান
+                      </button>
+                      <button
+                        type="button"
+                        disabled={confirmingId === c.id}
+                        onClick={() => void handleDeclineReduced(c.id)}
+                        className="min-h-[38px] px-4 py-1.5 rounded-xl bg-white border border-[#F5C6C6] text-[#9B1C1C] text-xs font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        বাতিল ও ফেরত নিন
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Live Progress Bar & Metrics */}
                 <div className="space-y-2">
                   {(c.status === 'running' || c.status === 'completed') && (
@@ -804,9 +882,12 @@ export function CustomerCampaigns({
                     </div>
                   </div>
 
-                  {(c.optedOutExcludedCount > 0 || c.duplicatesRemoved > 0) && (
+                  {(c.optedOutExcludedCount > 0 ||
+                    (c.globalOptOutExcludedCount ?? 0) > 0 ||
+                    c.duplicatesRemoved > 0) && (
                     <div className="text-[11px] text-[#5A6A65] tabular-nums">
-                      স্বয়ংক্রিয় ফিল্টার: অব্যাহতি প্রাপ্ত বাদ {formatNumber(c.optedOutExcludedCount)} জন · ডুপ্লিকেট বাদ{' '}
+                      স্বয়ংক্রিয় ফিল্টার: অব্যাহতি প্রাপ্ত বাদ {formatNumber(c.optedOutExcludedCount)} জন · গ্লোবাল Opt-Out বাদ{' '}
+                      {formatNumber(c.globalOptOutExcludedCount ?? 0)} জন · ডুপ্লিকেট বাদ{' '}
                       {formatNumber(c.duplicatesRemoved)}টি · মোট পার্ট {formatNumber(c.totalParts)} SMS
                     </div>
                   )}

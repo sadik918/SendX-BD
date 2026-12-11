@@ -9,6 +9,7 @@ export const API_RATE_LIMIT_PER_MIN = 60;
 export const WEBHOOK_MAX_RETRIES = 3;
 
 export type SmsApiType = 'otp' | 'alert' | 'campaign';
+export type SmsType = SmsApiType;
 export type PurchaseType = 'plan' | 'topup';
 export type PurchaseStatusV3 = 'payment_pending' | 'paid' | 'expired' | 'amount_mismatch';
 

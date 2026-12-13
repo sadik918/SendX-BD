@@ -120,8 +120,22 @@ export async function fetchPublicTenantContextApi(params?: {
       tenantSlug: params?.tenantSlug ?? null,
     };
   }
-  const data = (await res.json()) as PublicTenantContextResponse;
-  return data;
+  const data = (await res.json()) as Partial<PublicTenantContextResponse>;
+  if (!res.ok) {
+    return {
+      ok: false,
+      isTenant: false,
+      tenantId: null,
+      tenantSlug: null,
+    };
+  }
+  return {
+    ok: data.ok !== false,
+    isTenant: Boolean(data.isTenant),
+    tenantId: data.tenantId ?? null,
+    tenantSlug: data.tenantSlug ?? null,
+    ...data,
+  };
 }
 
 // =============================================================================

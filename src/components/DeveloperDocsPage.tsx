@@ -15,7 +15,7 @@ import {
   Webhook,
 } from 'lucide-react';
 import {
-  getPublicApiBaseUrl,
+  API_BASE_URLS,
   isStaticHostingWithoutApiBase,
 } from '../config/apiConfig';
 import {
@@ -115,10 +115,7 @@ export function DeveloperDocsPage({
     return () => clearTimeout(t);
   }, [initialAnchor]);
 
-  const baseUrl = useMemo(() => {
-    const resolved = getPublicApiBaseUrl(docsData?.baseUrl);
-    return resolved || 'https://your-api-host.example';
-  }, [docsData?.baseUrl]);
+  const baseUrl = API_BASE_URLS[0];
 
   const staticWithoutApi = useMemo(() => isStaticHostingWithoutApiBase(), []);
 

@@ -1,5 +1,6 @@
 import { EmailAuthProvider, reauthenticateWithCredential, updatePassword } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
+import QRCode from 'qrcode';
 import { auth, db } from '../lib/firebase';
 import type {
   AdminHealthPayload,
@@ -13,6 +14,7 @@ import type {
 } from '../types/models';
 import {
   DEFAULT_MAINTENANCE_SETTINGS,
+  normalizePublicStatusPayload,
   type BackupCollectionName,
   type RestoreCollectionPreview,
 } from '../utils/prompt11Rules';
@@ -110,8 +112,22 @@ export async function fetchPublicSecurityClientConfig(): Promise<PublicSecurityC
   const res = await apiFetch('/api/public/security-client-config', {
     headers: { ...getTenantRequestHeaders() },
   });
-  const data = (await res.json()) as PublicSecurityClientConfig;
-  return data;
+  const data = (await res.json()) as Partial<PublicSecurityClientConfig>;
+  return {
+    captchaEnabled: Boolean(data.captchaEnabled),
+    captchaSiteKey: typeof data.captchaSiteKey === 'string' ? data.captchaSiteKey : '',
+    canonicalUrl: typeof data.canonicalUrl === 'string' ? data.canonicalUrl : '',
+    maintenance: data.maintenance ?? {
+      enabled: false,
+      messageBn: DEFAULT_MAINTENANCE_SETTINGS.messageBn,
+      messageEn: DEFAULT_MAINTENANCE_SETTINGS.messageEn,
+      estimatedEndIso: null,
+      plannedBannerActive: false,
+      plannedBannerBn: '',
+      plannedBannerEn: '',
+      statusPagePublished: true,
+    },
+  };
 }
 
 export function subscribeMaintenanceSettings(
@@ -423,13 +439,21 @@ export async function start2faSetupApi(): Promise<{
     qrDataUrl?: string;
     message?: string;
   };
-  if (!res.ok || !data.ok || !data.manualKey || !data.qrDataUrl) {
+  if (!res.ok || !data.ok || !data.manualKey) {
     throw new Error(data.message || '2FA সেটআপ শুরু করা যায়নি।');
+  }
+  const otpauthUri = typeof data.otpauthUri === 'string' ? data.otpauthUri : '';
+  let qrDataUrl = typeof data.qrDataUrl === 'string' ? data.qrDataUrl : '';
+  if (!qrDataUrl && otpauthUri) {
+    qrDataUrl = await QRCode.toDataURL(otpauthUri, { width: 220, margin: 1 });
+  }
+  if (!qrDataUrl) {
+    throw new Error(data.message || '2FA QR তৈরি করা যায়নি।');
   }
   return {
     manualKey: data.manualKey,
-    otpauthUri: data.otpauthUri || '',
-    qrDataUrl: data.qrDataUrl,
+    otpauthUri,
+    qrDataUrl,
   };
 }
 
@@ -758,7 +782,8 @@ export async function fetchPublicStatusApi(): Promise<PublicStatusPayload> {
   const res = await apiFetch('/api/public/status', {
     headers: { ...getTenantRequestHeaders() },
   });
-  return (await res.json()) as PublicStatusPayload;
+  const raw = await res.json();
+  return normalizePublicStatusPayload(raw);
 }
 
 export async function fetchAdminHealthApi(): Promise<AdminHealthPayload> {

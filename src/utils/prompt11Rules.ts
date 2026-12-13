@@ -8,6 +8,7 @@ import type {
   LaunchChecklistItem,
   LaunchChecklistResult,
   MaintenanceSettings,
+  PublicStatusPayload,
   RateLimitConfig,
   SecuritySettings,
 } from '../types/models';
@@ -915,3 +916,104 @@ export function sanitizePlainTextField(raw: unknown, maxLength: number): string 
     .trim()
     .slice(0, maxLength);
 }
+
+// =============================================================================
+// 11. Public Status Response Normalization (Cloudflare Worker + Express API)
+// =============================================================================
+
+export function normalizePublicStatusPayload(raw: unknown): PublicStatusPayload {
+  const d = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const components =
+    d.components && typeof d.components === 'object'
+      ? (d.components as Record<string, unknown>)
+      : null;
+
+  const checkedAtIso =
+    typeof d.checkedAtIso === 'string' && d.checkedAtIso
+      ? d.checkedAtIso
+      : typeof d.updatedAt === 'string' && d.updatedAt
+        ? d.updatedAt
+        : new Date().toISOString();
+  const parsedCheckedMs = Date.parse(checkedAtIso);
+  const checkedAtMs =
+    typeof d.checkedAtMs === 'number' && Number.isFinite(d.checkedAtMs)
+      ? d.checkedAtMs
+      : Number.isFinite(parsedCheckedMs)
+        ? parsedCheckedMs
+        : Date.now();
+
+  const apiComponent = typeof components?.api === 'string' ? components.api : '';
+  const websiteApiStatus: 'operational' | 'degraded' =
+    d.websiteApiStatus === 'degraded'
+      ? 'degraded'
+      : d.websiteApiStatus === 'operational'
+        ? 'operational'
+        : apiComponent && apiComponent !== 'operational'
+          ? 'degraded'
+          : 'operational';
+
+  const hasDirectGatewayCount = typeof d.onlineGatewayCount === 'number';
+  const hasWorkerGatewayCount = typeof components?.gatewayPhonesOnline === 'number';
+  const gatewayCountKnown = hasDirectGatewayCount || hasWorkerGatewayCount;
+  const onlineGatewayCount = hasDirectGatewayCount
+    ? Number(d.onlineGatewayCount)
+    : hasWorkerGatewayCount
+      ? Number(components?.gatewayPhonesOnline)
+      : 0;
+
+  let queueWaitingBand: '0' | '1–50' | '50+' = '0';
+  let queueBandKnown = false;
+  if (
+    d.queueWaitingBand === '0' ||
+    d.queueWaitingBand === '1–50' ||
+    d.queueWaitingBand === '50+'
+  ) {
+    queueWaitingBand = d.queueWaitingBand;
+    queueBandKnown = true;
+  } else if (typeof components?.queuePending === 'number') {
+    const pending = Number(components.queuePending);
+    queueWaitingBand = pending <= 0 ? '0' : pending <= 50 ? '1–50' : '50+';
+    queueBandKnown = true;
+  }
+
+  const rawMaint =
+    d.maintenance && typeof d.maintenance === 'object'
+      ? (d.maintenance as Record<string, unknown>)
+      : null;
+  const rawPlanned =
+    d.plannedMaintenance && typeof d.plannedMaintenance === 'object'
+      ? (d.plannedMaintenance as Record<string, unknown>)
+      : null;
+
+  return {
+    ok: d.ok !== false,
+    statusPagePublished: d.statusPagePublished !== false,
+    websiteApiStatus,
+    onlineGatewayCount,
+    gatewayCountKnown,
+    queueWaitingBand,
+    queueBandKnown,
+    lastSmsSentAtIso: typeof d.lastSmsSentAtIso === 'string' ? d.lastSmsSentAtIso : null,
+    maintenance: {
+      enabled: Boolean(rawMaint?.enabled),
+      messageBn:
+        typeof rawMaint?.messageBn === 'string'
+          ? rawMaint.messageBn
+          : DEFAULT_MAINTENANCE_SETTINGS.messageBn,
+      messageEn:
+        typeof rawMaint?.messageEn === 'string'
+          ? rawMaint.messageEn
+          : DEFAULT_MAINTENANCE_SETTINGS.messageEn,
+      estimatedEndIso:
+        typeof rawMaint?.estimatedEndIso === 'string' ? rawMaint.estimatedEndIso : null,
+    },
+    plannedMaintenance: {
+      active: Boolean(rawPlanned?.active),
+      bannerBn: typeof rawPlanned?.bannerBn === 'string' ? rawPlanned.bannerBn : '',
+      bannerEn: typeof rawPlanned?.bannerEn === 'string' ? rawPlanned.bannerEn : '',
+    },
+    checkedAtIso,
+    checkedAtMs,
+  };
+}
+

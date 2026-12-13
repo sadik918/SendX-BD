@@ -1293,15 +1293,17 @@ export function subscribeGatewayAlerts(
 
 export interface GeneratedPairingCodeResult {
   code: string;
-  pairingToken: string;
-  expiresAtMs: number;
   serverUrl: string;
-  qrDataUrl: string;
+  qrPayload: string;
+  expiresAtMs: number;
+  pairingToken?: string;
+  qrDataUrl?: string;
 }
 
 /**
- * Generates a single-use 6-digit pairing code (valid 10 min) on the Express gateway backend.
- * The server revokes any older active pairing code and writes the new pairingCodes doc.
+ * Generates a single-use 6-digit pairing code (valid 10 min) on the backend API.
+ * Cloudflare Worker returns { code, serverUrl, qrPayload, expiresAtMs } (no qrDataUrl);
+ * the browser renders the QR directly from qrPayload.
  */
 export async function requestPairingCode(_adminUid?: string): Promise<GeneratedPairingCodeResult> {
   const currentUser = auth.currentUser;
@@ -1324,27 +1326,32 @@ export async function requestPairingCode(_adminUid?: string): Promise<GeneratedP
     pairingToken?: string;
     expiresAtMs?: number;
     serverUrl?: string;
+    qrPayload?: string;
     qrDataUrl?: string;
     message?: string;
   };
 
-  if (
-    !res.ok ||
-    !data.code ||
-    !data.pairingToken ||
-    !data.expiresAtMs ||
-    !data.serverUrl ||
-    !data.qrDataUrl
-  ) {
+  const serverUrl = typeof data.serverUrl === 'string' ? data.serverUrl.trim() : '';
+  const code = typeof data.code === 'string' ? data.code.trim() : '';
+  const expiresAtMs = typeof data.expiresAtMs === 'number' ? data.expiresAtMs : 0;
+  const qrPayload =
+    typeof data.qrPayload === 'string' && data.qrPayload.trim()
+      ? data.qrPayload.trim()
+      : serverUrl && code
+        ? JSON.stringify({ serverUrl, code })
+        : '';
+
+  if (!res.ok || !code || !expiresAtMs || !serverUrl || !qrPayload) {
     throw new Error(data.message || 'পেয়ারিং কোড তৈরি করতে সমস্যা হয়েছে।');
   }
 
   return {
-    code: data.code,
-    pairingToken: data.pairingToken,
-    expiresAtMs: data.expiresAtMs,
-    serverUrl: data.serverUrl,
-    qrDataUrl: data.qrDataUrl,
+    code,
+    serverUrl,
+    qrPayload,
+    expiresAtMs,
+    pairingToken: typeof data.pairingToken === 'string' ? data.pairingToken : undefined,
+    qrDataUrl: typeof data.qrDataUrl === 'string' ? data.qrDataUrl : undefined,
   };
 }
 

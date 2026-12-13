@@ -1,10 +1,21 @@
 // =============================================================================
-// Single Source of Truth for API Base URL & Resilient Fetch / JSON Handling
+// Single Source of Truth for API Base URLs, Failover & Resilient JSON Handling
 // =============================================================================
 
 export const FRIENDLY_API_UNAVAILABLE_BN = 'সার্ভার এখন পাওয়া যাচ্ছে না, একটু পরে চেষ্টা করুন।';
 export const FRIENDLY_API_UNAVAILABLE_EN =
   'Server is currently unavailable, please try again shortly.';
+
+/**
+ * Ordered list of API base URLs.
+ * Primary: Cloudflare Worker.
+ * Backup: Append Render backup URL here later (e.g. 'https://sendxbd-api.onrender.com').
+ */
+export const DEFAULT_API_BASE_URLS: readonly string[] = [
+  'https://sendxbd.sadikulislam45974.workers.dev',
+];
+
+export const API_FETCH_TIMEOUT_MS = 8_000;
 
 export class ApiUnavailableError extends Error {
   readonly code = 'API_UNAVAILABLE';
@@ -32,16 +43,52 @@ export function normalizeApiBaseUrl(raw?: string | null): string {
   }
 }
 
-function readEnvApiBaseUrl(): string {
-  try {
-    const meta = import.meta as unknown as { env?: Record<string, string | undefined> };
-    return normalizeApiBaseUrl(meta?.env?.VITE_API_BASE_URL ?? '');
-  } catch {
-    return '';
+export function parseApiBaseUrlList(rawList?: string | null): string[] {
+  if (!rawList || typeof rawList !== 'string') return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of rawList.split(',')) {
+    const normalized = normalizeApiBaseUrl(part);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
   }
+  return out;
 }
 
-export const API_BASE_URL: string = readEnvApiBaseUrl();
+function resolveConfiguredApiBaseUrls(): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (url: string) => {
+    const normalized = normalizeApiBaseUrl(url);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  };
+
+  try {
+    const meta = import.meta as unknown as { env?: Record<string, string | undefined> };
+    for (const u of parseApiBaseUrlList(meta?.env?.VITE_API_BASE_URLS)) {
+      add(u);
+    }
+    if (meta?.env?.VITE_API_BASE_URL) {
+      add(meta.env.VITE_API_BASE_URL);
+    }
+  } catch {
+    // Non-Vite runtime (e.g. Node unit tests)
+  }
+
+  for (const fallback of DEFAULT_API_BASE_URLS) {
+    add(fallback);
+  }
+
+  return Object.freeze(out);
+}
+
+export const API_BASE_URLS: readonly string[] = resolveConfiguredApiBaseUrls();
+export const API_BASE_URL: string = API_BASE_URLS[0] ?? DEFAULT_API_BASE_URLS[0];
 
 export function getActiveUiLanguage(): 'bn' | 'en' {
   if (typeof document !== 'undefined') {
@@ -61,12 +108,12 @@ export function apiUrl(path: string, baseOverride?: string): string {
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   const normalizedPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
   const base =
-    baseOverride !== undefined ? normalizeApiBaseUrl(baseOverride) : API_BASE_URL;
+    baseOverride !== undefined ? normalizeApiBaseUrl(baseOverride) : API_BASE_URLS[0] || '';
   return base ? `${base}${normalizedPath}` : normalizedPath;
 }
 
 export function getPublicApiBaseUrl(fallbackOrigin?: string): string {
-  if (API_BASE_URL) return API_BASE_URL;
+  if (API_BASE_URLS[0]) return API_BASE_URLS[0];
   if (fallbackOrigin) return normalizeApiBaseUrl(fallbackOrigin);
   if (typeof window !== 'undefined' && window.location?.origin) {
     return window.location.origin.replace(/\/+$/, '');
@@ -79,7 +126,7 @@ export function isStaticHostingWithoutApiBase(
   baseOverride?: string
 ): boolean {
   const base =
-    baseOverride !== undefined ? normalizeApiBaseUrl(baseOverride) : API_BASE_URL;
+    baseOverride !== undefined ? normalizeApiBaseUrl(baseOverride) : API_BASE_URLS[0] || '';
   if (base) return false;
   const host = (
     hostnameOverride ??
@@ -130,6 +177,8 @@ export function isLikelyRawParseOrNetworkError(message: string): boolean {
     lower.includes('networkerror') ||
     lower.includes('load failed') ||
     lower.includes('err_connection') ||
+    lower.includes('aborterror') ||
+    lower.includes('timed out') ||
     lower.includes('<!doctype')
   );
 }
@@ -154,29 +203,174 @@ export function sanitizeUiErrorMessage(
   return msg;
 }
 
+function isNonJsonDownloadContentType(contentType: string | null): boolean {
+  const ct = (contentType || '').toLowerCase();
+  return (
+    ct.includes('text/csv') ||
+    ct.includes('application/octet-stream') ||
+    ct.includes('application/zip')
+  );
+}
+
+function attachSafeJsonReader(res: Response, language?: 'bn' | 'en', cachedText?: string): Response {
+  if (cachedText !== undefined) {
+    const rebuilt = new Response(cachedText, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    });
+    Object.defineProperty(rebuilt, 'json', {
+      configurable: true,
+      value: async () => {
+        try {
+          return JSON.parse(cachedText);
+        } catch {
+          throw new ApiUnavailableError(getFriendlyApiErrorMessage(language), rebuilt.status || null);
+        }
+      },
+    });
+    return rebuilt;
+  }
+
+  Object.defineProperty(res, 'json', {
+    configurable: true,
+    value: () => readApiJson(res, language),
+  });
+  return res;
+}
+
+async function fetchWithTimeout(
+  target: RequestInfo | URL,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  fetchImpl: typeof fetch
+): Promise<Response> {
+  const controller = new AbortController();
+  const callerSignal = init?.signal;
+  let timedOut = false;
+
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, Math.max(500, timeoutMs));
+
+  try {
+    return await fetchImpl(target, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('Request timed out');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
+  }
+}
+
+export interface ApiFetchOptions {
+  language?: 'bn' | 'en';
+  bases?: readonly string[];
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export async function apiFetchWithOptions(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  options: ApiFetchOptions = {}
+): Promise<Response> {
+  const language = options.language;
+  const timeoutMs = options.timeoutMs ?? API_FETCH_TIMEOUT_MS;
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  const isAbsoluteOrNonString = typeof input !== 'string' || /^https?:\/\//i.test(input.trim());
+  const candidateTargets: Array<RequestInfo | URL> = isAbsoluteOrNonString
+    ? [input]
+    : (options.bases && options.bases.length > 0 ? options.bases : API_BASE_URLS).map((base) =>
+        apiUrl(input, base)
+      );
+
+  if (candidateTargets.length === 0) {
+    throw new ApiUnavailableError(getFriendlyApiErrorMessage(language), null);
+  }
+
+  let lastStatus: number | null = null;
+  let lastValidGateway5xx: Response | null = null;
+
+  for (let i = 0; i < candidateTargets.length; i++) {
+    const target = candidateTargets[i];
+    const hasMoreBases = i < candidateTargets.length - 1;
+
+    let res: Response;
+    try {
+      res = await fetchWithTimeout(target, init, timeoutMs, fetchImpl);
+    } catch {
+      continue;
+    }
+
+    lastStatus = res.status || null;
+    const contentType = res.headers.get('content-type');
+
+    // Handle 204 No Content or non-JSON file export downloads (e.g. CSV backup/export)
+    if (res.status === 204 || isNonJsonDownloadContentType(contentType)) {
+      return attachSafeJsonReader(res, language);
+    }
+
+    // Read response body so we can verify it is real JSON before committing to this base.
+    // On HTML SPA fallback, empty payload, or malformed JSON, fail over to the next base.
+    let rawText = '';
+    try {
+      rawText = await res.text();
+    } catch {
+      continue;
+    }
+
+    if (!rawText.trim() || isHtmlPayload(rawText, contentType)) {
+      continue;
+    }
+
+    try {
+      JSON.parse(rawText);
+    } catch {
+      continue;
+    }
+
+    const wrapped = attachSafeJsonReader(res, language, rawText);
+
+    // If primary returned a transient upstream gateway failure (502/503/504) and a backup URL exists,
+    // try the backup base before giving up.
+    if (hasMoreBases && (res.status === 502 || res.status === 503 || res.status === 504)) {
+      lastValidGateway5xx = wrapped;
+      continue;
+    }
+
+    return wrapped;
+  }
+
+  if (lastValidGateway5xx) {
+    return lastValidGateway5xx;
+  }
+
+  throw new ApiUnavailableError(getFriendlyApiErrorMessage(language), lastStatus);
+}
+
 export async function apiFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
   language?: 'bn' | 'en'
 ): Promise<Response> {
-  const target: RequestInfo | URL =
-    typeof input === 'string' ? apiUrl(input) : input;
-
-  let res: Response;
-  try {
-    res = await fetch(target, init);
-  } catch {
-    throw new ApiUnavailableError(getFriendlyApiErrorMessage(language), null);
-  }
-
-  // Wrap res.json() so any SPA HTML fallback or malformed response throws a clean bilingual error
-  // instead of a raw SyntaxError ("Unexpected token '<'").
-  Object.defineProperty(res, 'json', {
-    configurable: true,
-    value: () => readApiJson(res, language),
-  });
-
-  return res;
+  return apiFetchWithOptions(input, init, { language });
 }
 
 export interface ApiHealthCheckResult {

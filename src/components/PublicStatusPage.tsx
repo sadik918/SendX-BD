@@ -321,12 +321,14 @@ export function PublicStatusPage({ onNavigateHome }: PublicStatusPageProps) {
                   data-testid="status-online-gateways"
                   className="text-2xl font-bold brand-text tabular-nums"
                 >
-                  {formatNumber(status.onlineGatewayCount)}
+                  {status.gatewayCountKnown === false ? '—' : formatNumber(status.onlineGatewayCount)}
                 </div>
                 <p className="text-xs text-[#5A6A65]">
-                  {status.onlineGatewayCount > 0
-                    ? tr('সক্রিয় হার্টবিট রিপোর্ট করছে', 'Actively reporting heartbeat')
-                    : tr('এই মুহূর্তে কোনো ফোন অনলাইন নেই', 'No gateway phone currently online')}
+                  {status.gatewayCountKnown === false
+                    ? tr('লাইভ গেটওয়ে তথ্য এখনও যুক্ত হয়নি', 'Live gateway telemetry unavailable')
+                    : status.onlineGatewayCount > 0
+                      ? tr('সক্রিয় হার্টবিট রিপোর্ট করছে', 'Actively reporting heartbeat')
+                      : tr('এই মুহূর্তে কোনো ফোন অনলাইন নেই', 'No gateway phone currently online')}
                 </p>
               </div>
 
@@ -336,7 +338,9 @@ export function PublicStatusPage({ onNavigateHome }: PublicStatusPageProps) {
                   <span>{tr('অপেক্ষমাণ SMS সারি', 'SMS Queue Band')}</span>
                 </div>
                 <div data-testid="status-queue-band" className="text-lg font-bold text-[#122622]">
-                  {queueBandLabel(status.queueWaitingBand)}
+                  {status.queueBandKnown === false
+                    ? tr('তথ্য অনুপলব্ধ', 'Unavailable')
+                    : queueBandLabel(status.queueWaitingBand)}
                 </div>
                 <p className="text-xs text-[#5A6A65] tabular-nums">
                   {tr('সর্বশেষ SMS পাঠানো:', 'Last SMS sent:')}{' '}

@@ -11,7 +11,7 @@ import {
   ShieldAlert,
   Sparkles,
 } from 'lucide-react';
-import { getPublicApiBaseUrl } from '../../config/apiConfig';
+import { API_BASE_URLS } from '../../config/apiConfig';
 import {
   executePlaygroundRequestApi,
   type PlaygroundExecuteResponse,
@@ -95,7 +95,7 @@ export function CustomerPlayground({
   const [codeTab, setCodeTab] = useState<GuideCodeLanguage>('curl');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
-  const origin = getPublicApiBaseUrl() || 'https://your-api-host.example';
+  const origin = API_BASE_URLS[0];
 
   const activeEndpointSpec = useMemo(
     () => SENDX_API_ENDPOINTS.find((e) => e.id === endpoint) ?? SENDX_API_ENDPOINTS[0],

@@ -897,7 +897,9 @@ export interface PublicStatusPayload {
   statusPagePublished: boolean;
   websiteApiStatus: 'operational' | 'degraded';
   onlineGatewayCount: number;
+  gatewayCountKnown?: boolean;
   queueWaitingBand: '0' | '1–50' | '50+';
+  queueBandKnown?: boolean;
   lastSmsSentAtIso: string | null;
   maintenance: {
     enabled: boolean;

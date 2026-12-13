@@ -884,20 +884,19 @@ async function startServer() {
       const host = req.get('host') || 'localhost:3000';
       const serverUrl = envUrl && envUrl !== 'MY_APP_URL' ? envUrl : `${proto}://${host}`;
 
-      const qrDataUrl = await QRCode.toDataURL(
-        JSON.stringify({ serverUrl, code }),
-        {
-          width: 240,
-          margin: 2,
-          color: { dark: '#122622', light: '#FFFFFF' },
-        }
-      );
+      const qrPayload = JSON.stringify({ serverUrl, code });
+      const qrDataUrl = await QRCode.toDataURL(qrPayload, {
+        width: 240,
+        margin: 2,
+        color: { dark: '#122622', light: '#FFFFFF' },
+      });
 
       res.json({
         code,
         pairingToken,
         expiresAtMs,
         serverUrl,
+        qrPayload,
         qrDataUrl,
         ttlSeconds: Math.floor(PAIRING_CODE_TTL_MS / 1000),
       });

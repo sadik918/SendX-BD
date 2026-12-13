@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   AlertTriangle,
   Check,
@@ -20,6 +21,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
+import { sanitizeUiErrorMessage } from '../../config/apiConfig';
 import {
   adminDisconnectGatewayApi,
   adminDismissGatewayAlertApi,
@@ -97,9 +99,11 @@ export function AdminGatewayPhone({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [pairingData, setPairingData] = useState<GeneratedPairingCodeResult | null>(null);
+  const [qrImageUrl, setQrImageUrl] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedServerUrl, setCopiedServerUrl] = useState(false);
 
   const [busyDeviceId, setBusyDeviceId] = useState<string | null>(null);
   const [busyRemoteKey, setBusyRemoteKey] = useState<string | null>(null);
@@ -115,6 +119,34 @@ export function AdminGatewayPhone({
   const [testSmsPhone, setTestSmsPhone] = useState('');
   const [testSmsError, setTestSmsError] = useState<string | null>(null);
   const [testSmsSubmitting, setTestSmsSubmitting] = useState(false);
+
+  // Render QR in the browser whenever qrPayload updates
+  useEffect(() => {
+    let active = true;
+    if (!pairingData) {
+      setQrImageUrl(null);
+      return;
+    }
+    const payload = pairingData.qrPayload?.trim();
+    if (!payload) {
+      setQrImageUrl(pairingData.qrDataUrl ?? null);
+      return;
+    }
+    void QRCode.toDataURL(payload, {
+      width: 240,
+      margin: 2,
+      color: { dark: '#122622', light: '#FFFFFF' },
+    })
+      .then((dataUrl) => {
+        if (active) setQrImageUrl(dataUrl);
+      })
+      .catch(() => {
+        if (active) setQrImageUrl(pairingData.qrDataUrl ?? null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [pairingData]);
 
   // Tick every second while pairing modal is open, or every 30s for live online/offline & command timeout status
   useEffect(() => {
@@ -134,12 +166,19 @@ export function AdminGatewayPhone({
     setGenerating(true);
     setPairError(null);
     setCopiedCode(false);
+    setCopiedServerUrl(false);
     try {
       const result = await requestPairingCode(adminUid);
       setPairingData(result);
       setNowMs(Date.now());
     } catch (err) {
-      setPairError(err instanceof Error ? err.message : 'পেয়ারিং কোড তৈরি করতে সমস্যা হয়েছে।');
+      setPairError(
+        sanitizeUiErrorMessage(
+          err,
+          'পেয়ারিং কোড তৈরি করতে সমস্যা হয়েছে।',
+          'Could not generate pairing code.'
+        )
+      );
     } finally {
       setGenerating(false);
     }
@@ -151,6 +190,17 @@ export function AdminGatewayPhone({
       await navigator.clipboard.writeText(pairingData.code);
       setCopiedCode(true);
       setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      // Ignore clipboard permission failure
+    }
+  };
+
+  const handleCopyServerUrl = async () => {
+    if (!pairingData?.serverUrl) return;
+    try {
+      await navigator.clipboard.writeText(pairingData.serverUrl);
+      setCopiedServerUrl(true);
+      setTimeout(() => setCopiedServerUrl(false), 2000);
     } catch {
       // Ignore clipboard permission failure
     }
@@ -857,20 +907,46 @@ export function AdminGatewayPhone({
                 </div>
               </div>
 
-              {/* Scannable QR Code */}
-              {!isCodeExpired && pairingData.qrDataUrl && (
+              {/* Scannable QR Code (Rendered in Browser from qrPayload) */}
+              {!isCodeExpired && qrImageUrl && (
                 <div className="flex flex-col items-center space-y-2">
                   <div className="p-3 bg-white rounded-2xl border border-[#ECE5DA] shadow-sm">
                     <img
-                      src={pairingData.qrDataUrl}
+                      src={qrImageUrl}
                       alt="গেটওয়ে ফোন পেয়ারিং QR কোড"
                       data-testid="pairing-qr-image"
                       className="w-[200px] h-[200px] block"
                     />
                   </div>
-                  <div className="text-xs text-[#5A6A65] text-center break-all font-mono">
-                    {pairingData.serverUrl}
+                </div>
+              )}
+
+              {/* Manual Entry Server URL */}
+              {!isCodeExpired && pairingData.serverUrl && (
+                <div className="rounded-xl bg-[#FAF6F0] border border-[#E5DED3] px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-semibold text-[#5A6A65]">
+                      ম্যানুয়াল এন্ট্রির জন্য সার্ভার URL
+                    </div>
+                    <div
+                      data-testid="pairing-server-url"
+                      className="text-xs font-mono font-semibold text-[#122622] break-all"
+                    >
+                      {pairingData.serverUrl}
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyServerUrl()}
+                    className="min-h-[34px] px-2.5 rounded-lg border border-[#D8D1C5] bg-white text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    {copiedServerUrl ? (
+                      <Check className="w-3.5 h-3.5 text-[#0E6B5C]" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    {copiedServerUrl ? 'কপি হয়েছে' : 'URL কপি'}
+                  </button>
                 </div>
               )}
 

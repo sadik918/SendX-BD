@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import QRCode from 'qrcode';
 import {
+  API_BASE_URLS,
   ApiUnavailableError,
+  apiFetchWithOptions,
   apiUrl,
   FRIENDLY_API_UNAVAILABLE_BN,
   FRIENDLY_API_UNAVAILABLE_EN,
   getFriendlyApiErrorMessage,
+  getPublicApiBaseUrl,
   isHtmlPayload,
   isLikelyRawParseOrNetworkError,
   isStaticHostingWithoutApiBase,
@@ -24,7 +28,7 @@ import {
   isValidPublicContactValue,
   resolvePortalFromLocation,
 } from './portalRules';
-import { evaluateLoginLockout } from './prompt11Rules';
+import { evaluateLoginLockout, normalizePublicStatusPayload } from './prompt11Rules';
 import { DOCS_API_VERSION, DOCS_LAST_UPDATED_ISO, SENDX_API_ENDPOINTS } from './prompt12Rules';
 
 test('apiConfig normalizes API base URLs and builds safe relative/absolute API paths', () => {
@@ -242,4 +246,156 @@ test('Prompt 11 admin login lockout returns calm bilingual Bangla/English cooldo
   assert.ok(locked.messageBn && locked.messageBn.includes('১০') === false && locked.messageBn.includes('10 মিনিট'));
   assert.ok(locked.messageEn && locked.messageEn.includes('10 minute(s)'));
 });
+
+test('API_BASE_URLS defaults to Cloudflare Worker and exposes single-source Base URL for docs', () => {
+  assert.equal(API_BASE_URLS[0], 'https://sendxbd.sadikulislam45974.workers.dev');
+  assert.equal(getPublicApiBaseUrl(), API_BASE_URLS[0]);
+  assert.equal(
+    apiUrl('/api/v1/health'),
+    'https://sendxbd.sadikulislam45974.workers.dev/api/v1/health'
+  );
+});
+
+test('apiFetchWithOptions fails over to backup URL on network failure, HTML fallback, or timeout', async () => {
+  const attempted: string[] = [];
+
+  // 1. Primary returns SPA HTML, backup returns valid JSON
+  const htmlThenJsonFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    attempted.push(url);
+    if (url.startsWith('https://primary.example')) {
+      return new Response('<!doctype html><html><body>SPA</body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, source: 'backup' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const res = await apiFetchWithOptions(
+    '/api/v1/health',
+    { method: 'GET' },
+    {
+      bases: ['https://primary.example', 'https://backup.example'],
+      fetchImpl: htmlThenJsonFetch,
+    }
+  );
+  const body = (await res.json()) as { ok: boolean; source: string };
+  assert.equal(body.ok, true);
+  assert.equal(body.source, 'backup');
+  assert.deepEqual(attempted, [
+    'https://primary.example/api/v1/health',
+    'https://backup.example/api/v1/health',
+  ]);
+
+  // 2. Primary network error -> fails over to backup
+  const netErrThenJson: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.startsWith('https://primary.example')) {
+      throw new TypeError('Failed to fetch');
+    }
+    return new Response(JSON.stringify({ ok: true, recovered: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const res2 = await apiFetchWithOptions(
+    '/api/public/plans',
+    { method: 'GET' },
+    {
+      bases: ['https://primary.example', 'https://backup.example'],
+      fetchImpl: netErrThenJson,
+    }
+  );
+  const body2 = (await res2.json()) as { ok: boolean; recovered: boolean };
+  assert.equal(body2.recovered, true);
+
+  // 3. All bases fail -> friendly Bangla ApiUnavailableError (never raw JSON syntax error)
+  const alwaysHtml: typeof fetch = async () =>
+    new Response('<html>502 Bad Gateway</html>', {
+      status: 502,
+      headers: { 'content-type': 'text/html' },
+    });
+
+  await assert.rejects(
+    () =>
+      apiFetchWithOptions(
+        '/api/v1/health',
+        { method: 'GET' },
+        {
+          bases: ['https://primary.example', 'https://backup.example'],
+          language: 'bn',
+          fetchImpl: alwaysHtml,
+        }
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof ApiUnavailableError);
+      assert.equal(err.message, FRIENDLY_API_UNAVAILABLE_BN);
+      return true;
+    }
+  );
+
+  // 4. Legitimate 401 JSON auth error on primary does NOT fail over to backup
+  const authAttempts: string[] = [];
+  const auth401Fetch: typeof fetch = async (input) => {
+    authAttempts.push(String(input));
+    return new Response(
+      JSON.stringify({ ok: false, errorCode: 'UNAUTHORIZED', message: 'সেশন যাচাই করা যায়নি।' }),
+      { status: 401, headers: { 'content-type': 'application/json' } }
+    );
+  };
+  const res401 = await apiFetchWithOptions(
+    '/api/auth/portal-session',
+    { method: 'POST' },
+    {
+      bases: ['https://primary.example', 'https://backup.example'],
+      fetchImpl: auth401Fetch,
+    }
+  );
+  assert.equal(res401.status, 401);
+  assert.deepEqual(authAttempts, ['https://primary.example/api/auth/portal-session']);
+});
+
+test('normalizePublicStatusPayload handles Cloudflare Worker /api/public/status payload cleanly', () => {
+  const workerPayload = {
+    ok: true,
+    updatedAt: '2026-12-13T14:25:34.670Z',
+    components: {
+      api: 'operational',
+      gatewayPhones: 'unknown',
+      gatewayPhonesOnline: null,
+      queuePending: null,
+      database: 'unknown',
+      payments: 'unknown',
+    },
+  };
+
+  const normalized = normalizePublicStatusPayload(workerPayload);
+  assert.equal(normalized.ok, true);
+  assert.equal(normalized.statusPagePublished, true);
+  assert.equal(normalized.websiteApiStatus, 'operational');
+  assert.equal(normalized.gatewayCountKnown, false);
+  assert.equal(normalized.queueBandKnown, false);
+  assert.equal(normalized.checkedAtIso, '2026-12-13T14:25:34.670Z');
+  assert.equal(normalized.maintenance.enabled, false);
+});
+
+test('browser pairing QR generation produces a valid PNG data URL from Worker qrPayload', async () => {
+  const qrPayload = JSON.stringify({
+    serverUrl: 'https://sendxbd.sadikulislam45974.workers.dev',
+    code: '482910',
+  });
+  const dataUrl = await QRCode.toDataURL(qrPayload, {
+    width: 240,
+    margin: 2,
+    color: { dark: '#122622', light: '#FFFFFF' },
+  });
+  assert.ok(dataUrl.startsWith('data:image/png;base64,'));
+  assert.ok(dataUrl.length > 200);
+});
+
 

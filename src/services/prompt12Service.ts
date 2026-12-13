@@ -316,7 +316,7 @@ export async function fetchPublicDeveloperDocsApi(): Promise<PublicDeveloperDocs
     throw new Error(data.message || 'ডেভেলপার ডকুমেন্টেশন লোড করা যায়নি।');
   }
   return {
-    baseUrl: getPublicApiBaseUrl(data.baseUrl),
+    baseUrl: getPublicApiBaseUrl(),
     endpoints: data.endpoints,
     errors: data.errors || [],
     testNumbers: data.testNumbers || [],

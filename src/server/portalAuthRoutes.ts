@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from 'express';
-import { doc, getDoc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, limit, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
 import {
   PROJECT_OWNER_GOOGLE_EMAIL,
   SUPER_ADMIN_EMAILS,
@@ -7,10 +7,20 @@ import {
 import {
   evaluateServerAdminEligibility,
   evaluateServerMerchantEligibility,
+  isSessionRevokedByTimestamp,
 } from '../utils/portalRules';
+import {
+  createAllStaffPermissions,
+  createEmptyStaffPermissions,
+  maskEmailForAudit,
+  sanitizeStaffPermissions,
+} from '../utils/prompt09Rules';
+import { isSessionIdleExpired } from '../utils/prompt11Rules';
+import type { StaffRolePreset } from '../types/models';
 import { getEditionModeAndOwner, type BackendSvcContext } from './licenceAndBrandingRoutes';
 import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { writeAdminAudit } from './prompt05Routes';
+import { getLiveSecuritySettings } from './prompt11Routes';
 
 export function getEffectiveSuperAdminEmails(): string[] {
   const fromEnv = (process.env.SUPER_ADMIN_EMAILS ?? '')
@@ -102,9 +112,17 @@ export function registerPortalAuthRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const [userSnap, edition] = await Promise.all([
+      const rawSessionId = (req.header('x-sendx-session') ?? '').trim();
+      const validSessionId =
+        rawSessionId && /^[a-zA-Z0-9_-]{8,80}$/.test(rawSessionId) ? rawSessionId : '';
+
+      const [userSnap, staffSnap, edition, userSecSnap, sessionSnap, secSettings] = await Promise.all([
         getDoc(doc(db, 'users', fbUser.uid)),
+        getDoc(doc(db, 'adminStaff', fbUser.uid)),
         getEditionModeAndOwner(db),
+        getDoc(doc(db, 'userSecurity', fbUser.uid)),
+        validSessionId ? getDoc(doc(db, 'userSessions', validSessionId)) : Promise.resolve(null),
+        getLiveSecuritySettings(getBackendService),
       ]);
 
       const userData = userSnap.exists() ? userSnap.data() : null;
@@ -115,7 +133,7 @@ export function registerPortalAuthRoutes(params: {
           ? userData.sessionInvalidBeforeMs
           : null;
 
-      const adminEval = evaluateServerAdminEligibility({
+      const ownerEval = evaluateServerAdminEligibility({
         email: fbUser.email,
         emailVerified: fbUser.emailVerified,
         storedRole,
@@ -125,25 +143,121 @@ export function registerPortalAuthRoutes(params: {
         tokenAuthTimeMs: fbUser.authTimeMs,
       });
 
+      // Evaluate Staff access (ONLY when not Owner)
+      let isStaff = false;
+      let staffId: string | null = null;
+      let staffName: string | null = null;
+      let staffRole: StaffRolePreset | null = null;
+      let staffPermissions = createEmptyStaffPermissions();
+      let staffSessionRevoked = false;
+      let adminAllowed = ownerEval.allowed;
+      let adminRejectedReasonBn = ownerEval.messageBn;
+
+      if (ownerEval.allowed) {
+        staffPermissions = createAllStaffPermissions();
+      } else if (staffSnap.exists()) {
+        const sd = staffSnap.data();
+        const staffEmail = typeof sd.email === 'string' ? sd.email.trim().toLowerCase() : '';
+        const staffInvalidBefore =
+          typeof sd.sessionInvalidBeforeMs === 'number' ? sd.sessionInvalidBeforeMs : null;
+
+        if (
+          isSessionRevokedByTimestamp(fbUser.authTimeMs, staffInvalidBefore) ||
+          isSessionRevokedByTimestamp(fbUser.authTimeMs, sessionInvalidBeforeMs)
+        ) {
+          staffSessionRevoked = true;
+          adminAllowed = false;
+          adminRejectedReasonBn =
+            'আপনার সেশন সব ডিভাইস থেকে লগআউট করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।';
+        } else if (sd.status === 'active' && (!staffEmail || staffEmail === fbUser.email)) {
+          isStaff = true;
+          staffId = staffSnap.id;
+          staffName = typeof sd.name === 'string' && sd.name.trim() ? sd.name.trim() : fbUser.email;
+          const rawPreset = String(sd.rolePreset || 'custom');
+          staffRole =
+            rawPreset === 'support' || rawPreset === 'operations' || rawPreset === 'accounts'
+              ? rawPreset
+              : 'custom';
+          staffPermissions = sanitizeStaffPermissions(sd.permissions);
+          adminAllowed = true;
+          adminRejectedReasonBn = null;
+
+          // Update lastLoginAt quietly when checking session from /admin
+          void updateDoc(doc(db, 'adminStaff', fbUser.uid), {
+            lastLoginAt: serverTimestamp(),
+          }).catch(() => {});
+        } else if (sd.status === 'disabled') {
+          adminAllowed = false;
+          adminRejectedReasonBn =
+            'আপনার স্টাফ অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। মালিকের সাথে যোগাযোগ করুন।';
+        }
+      }
+
+      // Merchant eligibility is strictly separate — staff role NEVER grants special merchant access
       const merchantEval = evaluateServerMerchantEligibility({
         isActive,
         editionMode: edition.mode,
         ownerUid: edition.ownerUid,
         uid: fbUser.uid,
-        isSuperAdmin: adminEval.allowed,
+        isSuperAdmin: ownerEval.allowed,
         sessionInvalidBeforeMs,
         tokenAuthTimeMs: fbUser.authTimeMs,
       });
+
+      // Per-session revocation, idle timeout & TOTP 2FA gate
+      const totpEnabled = Boolean(userSecSnap.exists() && userSecSnap.data().totpEnabled === true);
+      let perSessionRevoked = false;
+      let sessionIdleExpired = false;
+      let sessionTotpVerified = false;
+
+      if (sessionSnap && sessionSnap.exists() && sessionSnap.data().uid === fbUser.uid) {
+        const sd = sessionSnap.data();
+        const nowMs = Date.now();
+        if (typeof sd.revokedAtMs === 'number' && sd.revokedAtMs > 0) {
+          perSessionRevoked = true;
+        } else {
+          const isAdmSession = sd.portal === 'admin' || adminAllowed;
+          const idleHours = isAdmSession
+            ? secSettings.adminIdleTimeoutHours
+            : secSettings.merchantIdleTimeoutHours;
+          const lastActiveMs = Number(sd.lastActiveAtMs || sd.createdAtMs || nowMs);
+          if (isSessionIdleExpired(lastActiveMs, idleHours, nowMs)) {
+            sessionIdleExpired = true;
+            perSessionRevoked = true;
+            void updateDoc(doc(db, 'userSessions', validSessionId), {
+              revokedAtMs: nowMs,
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          } else {
+            sessionTotpVerified = Boolean(sd.totpVerified);
+          }
+        }
+      }
+
+      const totpRequired = totpEnabled && !sessionTotpVerified;
 
       res.json({
         ok: true,
         uid: fbUser.uid,
         email: fbUser.email,
-        isSuperAdmin: adminEval.allowed,
+        isSuperAdmin: ownerEval.allowed,
+        isOwner: ownerEval.allowed,
+        isStaff,
+        staffId,
+        staffName,
+        staffRole,
+        staffPermissions,
         isActive,
-        sessionRevoked: adminEval.sessionRevoked || merchantEval.sessionRevoked,
-        adminAllowed: adminEval.allowed,
-        adminRejectedReasonBn: adminEval.messageBn,
+        sessionRevoked:
+          ownerEval.sessionRevoked ||
+          staffSessionRevoked ||
+          merchantEval.sessionRevoked ||
+          perSessionRevoked,
+        sessionIdleExpired,
+        totpEnabled,
+        totpRequired,
+        adminAllowed,
+        adminRejectedReasonBn,
         merchantAllowed: merchantEval.allowed,
         singleUserBlockedForMerchant: merchantEval.singleUserBlocked,
         merchantRejectedReasonBn: merchantEval.messageBn,
@@ -173,15 +287,22 @@ export function registerPortalAuthRoutes(params: {
     try {
       const { db } = await getBackendService();
       const userRef = doc(db, 'users', fbUser.uid);
-      const userSnap = await getDoc(userRef);
+      const staffRef = doc(db, 'adminStaff', fbUser.uid);
+      const [userSnap, staffSnap] = await Promise.all([getDoc(userRef), getDoc(staffRef)]);
       const userData = userSnap.exists() ? userSnap.data() : null;
-      const prevInvalidBefore =
+      const staffData = staffSnap.exists() ? staffSnap.data() : null;
+
+      const prevInvalidBefore = Math.max(
         userData && typeof userData.sessionInvalidBeforeMs === 'number'
           ? userData.sessionInvalidBeforeMs
-          : null;
+          : 0,
+        staffData && typeof staffData.sessionInvalidBeforeMs === 'number'
+          ? staffData.sessionInvalidBeforeMs
+          : 0
+      );
 
       if (
-        prevInvalidBefore !== null &&
+        prevInvalidBefore > 0 &&
         fbUser.authTimeMs !== null &&
         fbUser.authTimeMs < prevInvalidBefore
       ) {
@@ -200,6 +321,25 @@ export function registerPortalAuthRoutes(params: {
           updatedAt: serverTimestamp(),
         });
       }
+      if (staffSnap.exists()) {
+        await updateDoc(staffRef, {
+          sessionInvalidBeforeMs: invalidBeforeMs,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // Also mark all active userSessions as revoked
+      const activeSessSnap = await getDocs(
+        query(collection(db, 'userSessions'), where('uid', '==', fbUser.uid), limit(50))
+      );
+      for (const s of activeSessSnap.docs) {
+        if (!s.data().revokedAtMs) {
+          await updateDoc(s.ref, {
+            revokedAtMs: invalidBeforeMs,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+      }
 
       const storedRole = userData && typeof userData.role === 'string' ? userData.role : null;
       const adminEval = evaluateServerAdminEligibility({
@@ -210,19 +350,19 @@ export function registerPortalAuthRoutes(params: {
         verifiedProjectOwnerEmail: PROJECT_OWNER_GOOGLE_EMAIL,
       });
 
-      if (adminEval.allowed) {
+      if (adminEval.allowed || (staffData && staffData.status === 'active')) {
         await writeAdminAudit(db, {
-          category: 'customer',
+          category: 'auth',
           action: 'logout_all_devices',
-          detailBn: `সুপার অ্যাডমিন (${fbUser.email}) সব ডিভাইস থেকে লগআউট সম্পন্ন করেছেন।`,
+          detailBn: `${adminEval.allowed ? 'মালিক' : 'স্টাফ'} (${maskEmailForAudit(fbUser.email)}) সব ডিভাইস থেকে লগআউট সম্পন্ন করেছেন।`,
           targetId: fbUser.uid,
+          actorRole: adminEval.allowed ? 'owner' : 'staff',
           adminUid: fbUser.uid,
-          adminName: String(userData?.name || fbUser.email),
+          adminName: String(staffData?.name || userData?.name || fbUser.email),
           adminEmail: fbUser.email,
         });
       }
 
-      // Wait to the next whole second so an immediate subsequent sign-in receives an auth_time >= invalidBeforeMs
       const nextWholeSecondMs = Math.ceil(invalidBeforeMs / 1000) * 1000;
       const waitMs = Math.max(0, Math.min(1050, nextWholeSecondMs - Date.now() + 20));
       if (waitMs > 0) {

@@ -21,15 +21,16 @@ import {
   X,
 } from 'lucide-react';
 import {
-  disconnectGatewayDevice,
-  dismissGatewayAlert,
+  adminDisconnectGatewayApi,
+  adminDismissGatewayAlertApi,
+  adminSetGatewayPausedApi,
   requestPairingCode,
   resendGatewayRemoteCommand,
   sendGatewayRemoteCommand,
-  setGatewayDevicePaused,
   type GeneratedPairingCodeResult,
 } from '../../services/firestoreService';
 import type {
+  AdminActorSession,
   GatewayAlertRecord,
   GatewayDeviceRecord,
   GatewayRemoteCommandRecord,
@@ -44,11 +45,17 @@ import {
   type RemoteCommandStatus,
   type RemoteCommandType,
 } from '../../utils/prompt04Rules';
+import {
+  canActorPerformPermission,
+  createOwnerActorSession,
+} from '../../utils/prompt09Rules';
 import { formatDateTime, formatNumber, validateBdPhone } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import { useOffline } from '../OfflineContext';
 
 interface AdminGatewayPhoneProps {
   adminUid: string;
+  actorSession?: AdminActorSession;
   devices: GatewayDeviceRecord[];
   alerts: GatewayAlertRecord[];
   alertSettings: SimAlertSettings;
@@ -77,11 +84,16 @@ function statusColorClass(status: RemoteCommandStatus): string {
 
 export function AdminGatewayPhone({
   adminUid,
+  actorSession = createOwnerActorSession(),
   devices,
   alerts,
   alertSettings,
   commands,
 }: AdminGatewayPhoneProps) {
+  const { isOnline, getBlockedMessage } = useOffline();
+  const canPairDisconnect = canActorPerformPermission(actorSession, 'pairDisconnectPhone');
+  const canRemoteControl = canActorPerformPermission(actorSession, 'remotePhoneCommands');
+
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [pairingData, setPairingData] = useState<GeneratedPairingCodeResult | null>(null);
@@ -114,6 +126,10 @@ export function AdminGatewayPhone({
   }, [pairModalOpen, pairingData]);
 
   const handleGeneratePairingCode = async () => {
+    if (!isOnline) {
+      setActionError(getBlockedMessage());
+      return;
+    }
     setPairModalOpen(true);
     setGenerating(true);
     setPairError(null);
@@ -141,11 +157,17 @@ export function AdminGatewayPhone({
   };
 
   const handleTogglePause = async (device: GatewayDeviceRecord) => {
+    if (!canRemoteControl) return;
     setActionError(null);
     setActionSuccess(null);
+    if (!isOnline) {
+      setActionError(getBlockedMessage());
+      return;
+    }
     setBusyDeviceId(device.uid);
     try {
-      await setGatewayDevicePaused(device.uid, !device.paused);
+      const res = await adminSetGatewayPausedApi(device.uid, !device.paused);
+      setActionSuccess(res.message);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'ফোনের অবস্থা পরিবর্তন করা যায়নি।');
     } finally {
@@ -154,13 +176,19 @@ export function AdminGatewayPhone({
   };
 
   const handleConfirmDisconnect = async () => {
-    if (!disconnectTarget) return;
+    if (!disconnectTarget || !canPairDisconnect) return;
     setActionError(null);
     setActionSuccess(null);
+    if (!isOnline) {
+      setActionError(getBlockedMessage());
+      setDisconnectTarget(null);
+      return;
+    }
     setBusyDeviceId(disconnectTarget.uid);
     try {
-      await disconnectGatewayDevice(disconnectTarget.uid);
+      const res = await adminDisconnectGatewayApi(disconnectTarget.uid);
       setDisconnectTarget(null);
+      setActionSuccess(res.message);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'ফোন সংযোগ বিচ্ছিন্ন করা যায়নি।');
     } finally {
@@ -174,6 +202,10 @@ export function AdminGatewayPhone({
   ) => {
     setActionError(null);
     setActionSuccess(null);
+    if (!isOnline) {
+      setActionError(getBlockedMessage());
+      return;
+    }
     const key = `${device.uid}:${command}`;
     setBusyRemoteKey(key);
     try {
@@ -194,6 +226,10 @@ export function AdminGatewayPhone({
   ) => {
     setActionError(null);
     setActionSuccess(null);
+    if (!isOnline) {
+      setActionError(getBlockedMessage());
+      return;
+    }
     if (cmd.command === 'test_sms') {
       setTestSmsTarget({ device, resendFromCommandId: cmd.commandId });
       setTestSmsPhone('');
@@ -217,6 +253,10 @@ export function AdminGatewayPhone({
     e.preventDefault();
     if (!testSmsTarget) return;
     setTestSmsError(null);
+    if (!isOnline) {
+      setTestSmsError(getBlockedMessage());
+      return;
+    }
     const check = validateBdPhone(testSmsPhone);
     if (!check.valid) {
       setTestSmsError('সঠিক বাংলাদেশি মোবাইল নম্বর লিখুন (যেমন: 017XXXXXXXX)।');
@@ -263,15 +303,17 @@ export function AdminGatewayPhone({
       {/* Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">গেটওয়ে ফোন</h1>
-        <button
-          type="button"
-          data-testid="add-gateway-phone-btn"
-          onClick={() => void handleGeneratePairingCode()}
-          className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          ফোন যোগ করুন
-        </button>
+        {canPairDisconnect && (
+          <button
+            type="button"
+            data-testid="add-gateway-phone-btn"
+            onClick={() => void handleGeneratePairingCode()}
+            className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            ফোন যোগ করুন
+          </button>
+        )}
       </div>
 
       {/* Low-Bundle / Hard-Stop Warning Banner */}
@@ -445,40 +487,46 @@ export function AdminGatewayPhone({
                   </div>
 
                   {/* Device Actions */}
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void handleTogglePause(device)}
-                      className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
-                        device.paused
-                          ? 'brand-bg text-white'
-                          : 'border border-[#D8D1C5] text-[#2A3A35] hover:bg-[#FAF6F0]'
-                      }`}
-                    >
-                      {device.paused ? (
-                        <>
-                          <Play className="w-4 h-4" />
-                          চালু করুন
-                        </>
-                      ) : (
-                        <>
-                          <Pause className="w-4 h-4" />
-                          বিরতি দিন
-                        </>
+                  {(canRemoteControl || canPairDisconnect) && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {canRemoteControl && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleTogglePause(device)}
+                          className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
+                            device.paused
+                              ? 'brand-bg text-white'
+                              : 'border border-[#D8D1C5] text-[#2A3A35] hover:bg-[#FAF6F0]'
+                          }`}
+                        >
+                          {device.paused ? (
+                            <>
+                              <Play className="w-4 h-4" />
+                              চালু করুন
+                            </>
+                          ) : (
+                            <>
+                              <Pause className="w-4 h-4" />
+                              বিরতি দিন
+                            </>
+                          )}
+                        </button>
                       )}
-                    </button>
 
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => setDisconnectTarget(device)}
-                      className="min-h-[42px] px-4 py-2 rounded-xl border border-[#F0C8C8] text-sm font-semibold text-[#9B1C1C] hover:bg-[#FDF2F2] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
-                    >
-                      <Unplug className="w-4 h-4" />
-                      সংযোগ বিচ্ছিন্ন
-                    </button>
-                  </div>
+                      {canPairDisconnect && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => setDisconnectTarget(device)}
+                          className="min-h-[42px] px-4 py-2 rounded-xl border border-[#F0C8C8] text-sm font-semibold text-[#9B1C1C] hover:bg-[#FDF2F2] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                        >
+                          <Unplug className="w-4 h-4" />
+                          সংযোগ বিচ্ছিন্ন
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Metadata Grid */}
@@ -529,52 +577,58 @@ export function AdminGatewayPhone({
                       </span>
                     ) : null}
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                    <button
-                      type="button"
-                      data-testid={`remote-pause-${device.deviceId}`}
-                      disabled={busyRemoteKey !== null}
-                      onClick={() => void handleSendRemoteCommand(device, 'pause')}
-                      className="min-h-[42px] px-3 py-2 rounded-xl border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] text-xs sm:text-sm font-semibold text-[#2A3A35] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
-                    >
-                      <Pause className="w-4 h-4 text-[#A66E0A]" />
-                      বন্ধ করুন
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`remote-resume-${device.deviceId}`}
-                      disabled={busyRemoteKey !== null}
-                      onClick={() => void handleSendRemoteCommand(device, 'resume')}
-                      className="min-h-[42px] px-3 py-2 rounded-xl border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] text-xs sm:text-sm font-semibold text-[#2A3A35] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
-                    >
-                      <Play className="w-4 h-4 brand-text" />
-                      চালু করুন
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`remote-sync-${device.deviceId}`}
-                      disabled={busyRemoteKey !== null}
-                      onClick={() => void handleSendRemoteCommand(device, 'sync_now')}
-                      className="min-h-[42px] px-3 py-2 rounded-xl border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] text-xs sm:text-sm font-semibold text-[#2A3A35] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
-                    >
-                      <RefreshCw className="w-4 h-4 brand-text" />
-                      এখনই সিঙ্ক করুন
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`remote-test-sms-${device.deviceId}`}
-                      disabled={busyRemoteKey !== null}
-                      onClick={() => {
-                        setTestSmsTarget({ device });
-                        setTestSmsPhone('');
-                        setTestSmsError(null);
-                      }}
-                      className="min-h-[42px] px-3 py-2 rounded-xl brand-soft-bg hover:opacity-90 text-xs sm:text-sm font-semibold brand-text inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
-                    >
-                      <Send className="w-4 h-4" />
-                      টেস্ট SMS পাঠান
-                    </button>
-                  </div>
+                  {canRemoteControl ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                      <button
+                        type="button"
+                        data-testid={`remote-pause-${device.deviceId}`}
+                        disabled={busyRemoteKey !== null}
+                        onClick={() => void handleSendRemoteCommand(device, 'pause')}
+                        className="min-h-[42px] px-3 py-2 rounded-xl border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] text-xs sm:text-sm font-semibold text-[#2A3A35] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        <Pause className="w-4 h-4 text-[#A66E0A]" />
+                        বন্ধ করুন
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`remote-resume-${device.deviceId}`}
+                        disabled={busyRemoteKey !== null}
+                        onClick={() => void handleSendRemoteCommand(device, 'resume')}
+                        className="min-h-[42px] px-3 py-2 rounded-xl border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] text-xs sm:text-sm font-semibold text-[#2A3A35] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        <Play className="w-4 h-4 brand-text" />
+                        চালু করুন
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`remote-sync-${device.deviceId}`}
+                        disabled={busyRemoteKey !== null}
+                        onClick={() => void handleSendRemoteCommand(device, 'sync_now')}
+                        className="min-h-[42px] px-3 py-2 rounded-xl border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] text-xs sm:text-sm font-semibold text-[#2A3A35] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw className="w-4 h-4 brand-text" />
+                        এখনই সিঙ্ক করুন
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`remote-test-sms-${device.deviceId}`}
+                        disabled={busyRemoteKey !== null}
+                        onClick={() => {
+                          setTestSmsTarget({ device });
+                          setTestSmsPhone('');
+                          setTestSmsError(null);
+                        }}
+                        className="min-h-[42px] px-3 py-2 rounded-xl brand-soft-bg hover:opacity-90 text-xs sm:text-sm font-semibold brand-text inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        <Send className="w-4 h-4" />
+                        টেস্ট SMS পাঠান
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[#6B7A75]">
+                      রিমোট কমান্ড পাঠানোর অনুমতি আপনার অ্যাকাউন্টে নেই (শুধুমাত্র দেখার অনুমতি)।
+                    </p>
+                  )}
 
                   {/* Per-Phone Remote Command History */}
                   {deviceCommands.length > 0 && (
@@ -625,7 +679,7 @@ export function AdminGatewayPhone({
                                 <span className={`font-bold ${statusColorClass(effectiveStatus)}`}>
                                   {getRemoteCommandStatusLabelBn(effectiveStatus)}
                                 </span>
-                                {effectiveStatus === 'timed_out' && (
+                                {effectiveStatus === 'timed_out' && canRemoteControl && (
                                   <button
                                     type="button"
                                     disabled={busyRemoteKey !== null}
@@ -715,7 +769,7 @@ export function AdminGatewayPhone({
                 </div>
                 <button
                   type="button"
-                  onClick={() => void dismissGatewayAlert(alert.id)}
+                  onClick={() => void adminDismissGatewayAlertApi(alert.id)}
                   aria-label="সতর্কতা মুছুন"
                   className="min-h-[36px] min-w-[36px] rounded-lg text-[#6B7A75] hover:text-[#9B1C1C] hover:bg-[#FDF2F2] flex items-center justify-center shrink-0 cursor-pointer"
                 >

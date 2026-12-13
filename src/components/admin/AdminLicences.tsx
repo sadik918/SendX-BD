@@ -32,6 +32,7 @@ import {
 } from '../../utils/prompt04Rules';
 import { formatDateOnly, formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import { useOffline } from '../OfflineContext';
 
 interface AdminLicencesProps {
   licences: LicenceRecord[];
@@ -53,6 +54,7 @@ function toDateInputValue(ms: number | null): string {
 }
 
 export function AdminLicences({ licences, audits }: AdminLicencesProps) {
+  const { isOnline, getBlockedMessage } = useOffline();
   const [statusFilter, setStatusFilter] = useState<'all' | EffectiveLicenceStatus>('all');
   const [editionFilter, setEditionFilter] = useState<'all' | LicenceEdition>('all');
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
@@ -146,6 +148,10 @@ export function AdminLicences({ licences, audits }: AdminLicencesProps) {
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setCreateError(null);
+    if (!isOnline) {
+      setCreateError(getBlockedMessage());
+      return;
+    }
     setCreating(true);
     try {
       const res = await createAdminLicence({
@@ -198,6 +204,10 @@ export function AdminLicences({ licences, audits }: AdminLicencesProps) {
   const handleConfirmAction = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedLicence || !actionMode) return;
+    if (!isOnline) {
+      setActionFeedback({ type: 'err', text: getBlockedMessage() });
+      return;
+    }
     setActionSaving(true);
     setActionFeedback(null);
     try {

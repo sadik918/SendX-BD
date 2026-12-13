@@ -50,7 +50,10 @@ import {
   getEditionModeAndOwner,
   type BackendSvcContext,
 } from './licenceAndBrandingRoutes';
+import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { writeAdminAudit } from './prompt05Routes';
+import { requireAdminActorOrSend } from './prompt09Routes';
+import { validateMandatoryReason } from '../utils/prompt09Rules';
 
 function randomDocId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(10).toString('hex')}`;
@@ -582,6 +585,7 @@ export async function checkAndTriggerInvalidRateHealth(
 
 export function registerPrompt08Routes(params: {
   app: Express;
+  firebaseConfig: ServerFirebaseConfig;
   getBackendService: () => Promise<BackendSvcContext>;
   verifyCustomerBearerToken: (idToken: string) => Promise<{ uid: string; email: string } | null>;
   verifySuperAdminBearerToken: (idToken: string) => Promise<{ uid: string; email: string } | null>;
@@ -603,6 +607,7 @@ export function registerPrompt08Routes(params: {
 }): void {
   const {
     app,
+    firebaseConfig,
     getBackendService,
     verifyCustomerBearerToken,
     verifySuperAdminBearerToken,
@@ -1214,11 +1219,10 @@ export function registerPrompt08Routes(params: {
   // 5. SUPER ADMIN — ABUSE SETTINGS, CUSTOMER LIMITS, GLOBAL OPT-OUT & APPROVAL QUEUE
   // ---------------------------------------------------------------------------
   app.get('/api/admin/abuse/settings', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      anyOfPermissions: ['manageBlockedWordsOptOut', 'campaignApproval', 'viewCustomers'],
+    });
+    if (!admin) return;
 
     try {
       const { db } = await getBackendService();
@@ -1230,11 +1234,10 @@ export function registerPrompt08Routes(params: {
   });
 
   app.post('/api/admin/abuse/settings', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'manageBlockedWordsOptOut',
+    });
+    if (!admin) return;
 
     const body = req.body ?? {};
     const posInt = (v: unknown, fb: number, min = 1, max = 5_000_000) => {
@@ -1287,14 +1290,14 @@ export function registerPrompt08Routes(params: {
         updatedAt: serverTimestamp(),
       });
 
-      const adminName = await resolveAdminName(db, admin.uid, admin.email);
       await writeAdminAudit(db, {
         category: 'abuse',
         action: 'abuse_settings_updated',
         detailBn: `অপব্যবহার সুরক্ষা নিয়ম আপডেট করা হয়েছে (দৈনিক ক্যাম্পেইন: ${nextSettings.defaultMaxCampaignPartsPerDay}, OTP: ${nextSettings.defaultMaxOtpPartsPerDay}, ব্লক শব্দ: ${nextSettings.blockedWords.length}টি)।`,
         targetId: 'abuseProtection',
+        actorRole: admin.isOwner ? 'owner' : 'staff',
         adminUid: admin.uid,
-        adminName,
+        adminName: admin.name,
         adminEmail: admin.email,
       });
 
@@ -1305,11 +1308,10 @@ export function registerPrompt08Routes(params: {
   });
 
   app.get('/api/admin/abuse/customers-usage', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      anyOfPermissions: ['viewCustomers', 'manageBlockedWordsOptOut', 'campaignApproval'],
+    });
+    if (!admin) return;
 
     try {
       const { db } = await getBackendService();
@@ -1360,11 +1362,10 @@ export function registerPrompt08Routes(params: {
   });
 
   app.post('/api/admin/abuse/customers/:uid', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'manageBlockedWordsOptOut',
+    });
+    if (!admin) return;
 
     const targetUid = String(req.params.uid || '').trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(targetUid)) {
@@ -1381,6 +1382,18 @@ export function registerPrompt08Routes(params: {
     const unlimited = Boolean(body.unlimited);
     const isTrustedCustomer = Boolean(body.isTrustedCustomer);
     const sendingSuspended = Boolean(body.sendingSuspended);
+    const auditReasonCheck = validateMandatoryReason(
+      body.reason ?? body.sendingSuspendedReasonBn,
+      4
+    );
+    if (!auditReasonCheck.ok) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'REASON_REQUIRED',
+        message: auditReasonCheck.errorBn,
+      });
+      return;
+    }
     const sendingSuspendedReasonBn =
       typeof body.sendingSuspendedReasonBn === 'string' && body.sendingSuspendedReasonBn.trim()
         ? body.sendingSuspendedReasonBn.trim().slice(0, 240)
@@ -1415,7 +1428,6 @@ export function registerPrompt08Routes(params: {
       await setDoc(doc(db, 'customerAbuseLimits', targetUid), payload, { merge: true });
 
       const custName = String(userSnap.data().name || userSnap.data().email || targetUid);
-      const adminName = await resolveAdminName(db, admin.uid, admin.email);
 
       const notes: string[] = [];
       if (prevOverride.isTrustedCustomer !== isTrustedCustomer) {
@@ -1431,7 +1443,7 @@ export function registerPrompt08Routes(params: {
           type: 'account_status',
           titleBn: sendingSuspended ? 'SMS পাঠানো স্থগিত' : 'SMS পাঠানো পুনরায় চালু',
           messageBn: sendingSuspended
-            ? sendingSuspendedReasonBn || 'অ্যাডমিন আপনার SMS পাঠানো সাময়িক স্থগিত করেছেন। সহায়তার জন্য সাপোর্ট টিকিট খুলুন।'
+            ? 'আপনার অ্যাকাউন্ট থেকে SMS পাঠানো সাময়িকভাবে স্থগিত করা হয়েছে। সহায়তার জন্য সাপোর্ট টিকিট খুলুন।'
             : 'আপনার অ্যাকাউন্টের SMS পাঠানো পুনরায় চালু করা হয়েছে।',
           targetTab: 'support',
           isRead: false,
@@ -1444,10 +1456,14 @@ export function registerPrompt08Routes(params: {
         category: 'abuse',
         action: 'customer_abuse_limits_updated',
         detailBn: `${custName}-এর প্রেরণ সীমা ও অবস্থা আপডেট করা হয়েছে${notes.length > 0 ? ` (${notes.join(', ')})` : ''}।`,
-        reason: sendingSuspended ? sendingSuspendedReasonBn : null,
+        reason: auditReasonCheck.value,
         targetId: targetUid,
+        targetLabel: custName,
+        beforeValue: `দৈনিক:${prevOverride.maxCampaignPartsPerDay || 'ডিফল্ট'}/OTP:${prevOverride.maxOtpPartsPerDay || 'ডিফল্ট'}/স্থগিত:${prevOverride.sendingSuspended ? 'হ্যাঁ' : 'না'}`,
+        afterValue: `দৈনিক:${payload.maxCampaignPartsPerDay || 'ডিফল্ট'}/OTP:${payload.maxOtpPartsPerDay || 'ডিফল্ট'}/স্থগিত:${sendingSuspended ? 'হ্যাঁ' : 'না'}`,
+        actorRole: admin.isOwner ? 'owner' : 'staff',
         adminUid: admin.uid,
-        adminName,
+        adminName: admin.name,
         adminEmail: admin.email,
       });
 
@@ -1458,11 +1474,10 @@ export function registerPrompt08Routes(params: {
   });
 
   app.get('/api/admin/abuse/opt-outs', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      anyOfPermissions: ['manageBlockedWordsOptOut', 'campaignApproval'],
+    });
+    if (!admin) return;
 
     try {
       const { db } = await getBackendService();
@@ -1487,11 +1502,10 @@ export function registerPrompt08Routes(params: {
   });
 
   app.post('/api/admin/abuse/opt-outs', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'manageBlockedWordsOptOut',
+    });
+    if (!admin) return;
 
     const phoneRaw = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
     const reason =
@@ -1516,13 +1530,12 @@ export function registerPrompt08Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const adminName = await resolveAdminName(db, admin.uid, admin.email);
       await setDoc(doc(db, 'globalOptOuts', entryId), {
         phoneHash,
         maskedPhone,
         reason,
         addedBy: admin.uid,
-        addedByName: adminName,
+        addedByName: admin.name,
         createdAt: serverTimestamp(),
       });
 
@@ -1532,8 +1545,9 @@ export function registerPrompt08Routes(params: {
         detailBn: `গ্লোবাল Opt-Out তালিকায় ${maskedPhone} যোগ করা হয়েছে।`,
         reason,
         targetId: entryId,
+        actorRole: admin.isOwner ? 'owner' : 'staff',
         adminUid: admin.uid,
-        adminName,
+        adminName: admin.name,
         adminEmail: admin.email,
       });
 
@@ -1544,11 +1558,10 @@ export function registerPrompt08Routes(params: {
   });
 
   app.delete('/api/admin/abuse/opt-outs/:id', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'manageBlockedWordsOptOut',
+    });
+    if (!admin) return;
 
     const entryId = String(req.params.id || '').trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(entryId)) {
@@ -1567,14 +1580,14 @@ export function registerPrompt08Routes(params: {
       const maskedPhone = String(snap.data().maskedPhone || entryId);
       await deleteDoc(ref);
 
-      const adminName = await resolveAdminName(db, admin.uid, admin.email);
       await writeAdminAudit(db, {
         category: 'abuse',
         action: 'global_opt_out_removed',
         detailBn: `গ্লোবাল Opt-Out তালিকা থেকে ${maskedPhone} অপসারণ করা হয়েছে।`,
         targetId: entryId,
+        actorRole: admin.isOwner ? 'owner' : 'staff',
         adminUid: admin.uid,
-        adminName,
+        adminName: admin.name,
         adminEmail: admin.email,
       });
 
@@ -1586,11 +1599,10 @@ export function registerPrompt08Routes(params: {
 
   // Campaign Review Actions (Approve, Reject + Full Refund, Propose Reduced Count)
   app.post('/api/admin/campaigns/:id/approve', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'campaignApproval',
+    });
+    if (!admin) return;
 
     const campaignId = String(req.params.id || '').trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(campaignId)) {
@@ -1653,14 +1665,14 @@ export function registerPrompt08Routes(params: {
         readAt: null,
       });
 
-      const adminName = await resolveAdminName(db, admin.uid, admin.email);
       await writeAdminAudit(db, {
         category: 'abuse',
         action: 'campaign_approved',
         detailBn: `${claim.userName}-এর "${claim.name}" ক্যাম্পেইন অনুমোদন করা হয়েছে।`,
         targetId: campaignId,
+        actorRole: admin.isOwner ? 'owner' : 'staff',
         adminUid: admin.uid,
-        adminName,
+        adminName: admin.name,
         adminEmail: admin.email,
       });
 
@@ -1671,22 +1683,22 @@ export function registerPrompt08Routes(params: {
   });
 
   app.post('/api/admin/campaigns/:id/reject', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'campaignApproval',
+    });
+    if (!admin) return;
 
     const campaignId = String(req.params.id || '').trim();
-    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : '';
+    const reasonCheck = validateMandatoryReason(req.body?.reason, 4);
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(campaignId)) {
       res.status(400).json({ ok: false, errorCode: 'INVALID_ID', message: 'সঠিক ক্যাম্পেইন ID নয়।' });
       return;
     }
-    if (!reason) {
-      res.status(400).json({ ok: false, errorCode: 'REASON_REQUIRED', message: 'প্রত্যাখ্যানের কারণ বাংলায় লিখুন।' });
+    if (!reasonCheck.ok) {
+      res.status(400).json({ ok: false, errorCode: 'REASON_REQUIRED', message: reasonCheck.errorBn });
       return;
     }
+    const reason = reasonCheck.value;
 
     try {
       const { db, uid: svcUid } = await getBackendService();
@@ -1753,15 +1765,15 @@ export function registerPrompt08Routes(params: {
         readAt: null,
       });
 
-      const adminName = await resolveAdminName(db, admin.uid, admin.email);
       await writeAdminAudit(db, {
         category: 'abuse',
         action: 'campaign_rejected',
         detailBn: `${txRes.userName}-এর "${txRes.name}" ক্যাম্পেইন প্রত্যাখ্যান করে ${txRes.refunded} SMS ফেরত দেওয়া হয়েছে।`,
         reason,
         targetId: campaignId,
+        actorRole: admin.isOwner ? 'owner' : 'staff',
         adminUid: admin.uid,
-        adminName,
+        adminName: admin.name,
         adminEmail: admin.email,
       });
 
@@ -1772,11 +1784,10 @@ export function registerPrompt08Routes(params: {
   });
 
   app.post('/api/admin/campaigns/:id/propose-reduce', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'campaignApproval',
+    });
+    if (!admin) return;
 
     const campaignId = String(req.params.id || '').trim();
     const reducedCount = Math.floor(Number(req.body?.reducedCount || 0));
@@ -1826,14 +1837,14 @@ export function registerPrompt08Routes(params: {
         readAt: null,
       });
 
-      const adminName = await resolveAdminName(db, admin.uid, admin.email);
       await writeAdminAudit(db, {
         category: 'abuse',
         action: 'campaign_reduced_proposed',
         detailBn: `"${String(d.name || '')}" ক্যাম্পেইন প্রথম ${reducedCount} জনে অনুমোদনের প্রস্তাব পাঠানো হয়েছে।`,
         targetId: campaignId,
+        actorRole: admin.isOwner ? 'owner' : 'staff',
         adminUid: admin.uid,
-        adminName,
+        adminName: admin.name,
         adminEmail: admin.email,
       });
 
@@ -2043,11 +2054,10 @@ export function registerPrompt08Routes(params: {
   });
 
   app.post('/api/admin/tickets/:id/read', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'replySupportTickets',
+    });
+    if (!admin) return;
 
     const ticketId = String(req.params.id || '').trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(ticketId)) {
@@ -2069,11 +2079,10 @@ export function registerPrompt08Routes(params: {
   });
 
   app.post('/api/admin/tickets/:id/reply', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'replySupportTickets',
+    });
+    if (!admin) return;
 
     const ticketId = String(req.params.id || '').trim();
     const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 4000) : '';
@@ -2095,7 +2104,7 @@ export function registerPrompt08Routes(params: {
         return;
       }
       const td = tSnap.data();
-      const adminName = await resolveAdminName(db, admin.uid, admin.email);
+      const adminName = admin.name;
       const safePreview = maskSecretsInText(message).slice(0, 140);
 
       const batch = writeBatch(db);
@@ -2135,6 +2144,7 @@ export function registerPrompt08Routes(params: {
         action: 'ticket_replied',
         detailBn: `${String(td.userName || 'গ্রাহক')}-এর সাপোর্ট টিকিটে উত্তর দেওয়া হয়েছে (${nextStatus})।`,
         targetId: ticketId,
+        actorRole: admin.isOwner ? 'owner' : 'staff',
         adminUid: admin.uid,
         adminName,
         adminEmail: admin.email,
@@ -2147,11 +2157,10 @@ export function registerPrompt08Routes(params: {
   });
 
   app.post('/api/admin/tickets/:id/status', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'replySupportTickets',
+    });
+    if (!admin) return;
 
     const ticketId = String(req.params.id || '').trim();
     const statusRaw = String(req.body?.status || '') as SupportTicketStatus;
@@ -2172,6 +2181,7 @@ export function registerPrompt08Routes(params: {
         return;
       }
 
+      const prevStatus = String(tSnap.data().status || 'open');
       await updateDoc(tRef, {
         status: statusRaw,
         closedAt: statusRaw === 'closed' ? serverTimestamp() : null,
@@ -2179,14 +2189,16 @@ export function registerPrompt08Routes(params: {
         updatedAt: serverTimestamp(),
       });
 
-      const adminName = await resolveAdminName(db, admin.uid, admin.email);
       await writeAdminAudit(db, {
         category: 'support',
         action: 'ticket_status_changed',
         detailBn: `সাপোর্ট টিকিট (${ticketId}) অবস্থা "${statusRaw}" করা হয়েছে।`,
         targetId: ticketId,
+        beforeValue: prevStatus,
+        afterValue: statusRaw,
+        actorRole: admin.isOwner ? 'owner' : 'staff',
         adminUid: admin.uid,
-        adminName,
+        adminName: admin.name,
         adminEmail: admin.email,
       });
 
@@ -2197,11 +2209,10 @@ export function registerPrompt08Routes(params: {
   });
 
   app.post('/api/admin/tickets/:id/internal-note', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'replySupportTickets',
+    });
+    if (!admin) return;
 
     const ticketId = String(req.params.id || '').trim();
     const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 2000) : '';
@@ -2218,14 +2229,25 @@ export function registerPrompt08Routes(params: {
         return;
       }
 
-      const adminName = await resolveAdminName(db, admin.uid, admin.email);
       const noteId = randomDocId('tnote');
       await setDoc(doc(db, 'supportInternalNotes', noteId), {
         ticketId,
         note,
         adminUid: admin.uid,
-        adminName,
+        adminName: admin.name,
         createdAt: serverTimestamp(),
+      });
+
+      // Audit existence ONLY — never store internal note text in audit log or exports
+      await writeAdminAudit(db, {
+        category: 'support',
+        action: 'ticket_internal_note_added',
+        detailBn: `সাপোর্ট টিকিট (${ticketId})-এ একটি অভ্যন্তরীণ নোট যোগ করা হয়েছে।`,
+        targetId: ticketId,
+        actorRole: admin.isOwner ? 'owner' : 'staff',
+        adminUid: admin.uid,
+        adminName: admin.name,
+        adminEmail: admin.email,
       });
 
       res.status(201).json({ ok: true, noteId, message: 'অভ্যন্তরীণ নোট সংরক্ষিত হয়েছে (শুধুমাত্র অ্যাডমিনের জন্য)।' });

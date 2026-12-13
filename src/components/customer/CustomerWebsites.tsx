@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -16,6 +16,7 @@ import {
   deleteCustomerWebsite,
   rotateWebsiteRechargeToken,
 } from '../../services/firestoreService';
+import { fetchPublicSecurityClientConfig } from '../../services/prompt11Service';
 import type { UserProfile, WebsiteRecord } from '../../types/models';
 import { buildRechargeButtonSnippet } from '../../utils/paymentClientUtils';
 import { formatDateOnly } from '../../utils/smsUtils';
@@ -44,8 +45,24 @@ export function CustomerWebsites({
   const [snippetSite, setSnippetSite] = useState<WebsiteRecord | null>(null);
   const [rotateTarget, setRotateTarget] = useState<WebsiteRecord | null>(null);
   const [rotatingId, setRotatingId] = useState<string | null>(null);
+  const [canonicalOrigin, setCanonicalOrigin] = useState<string>('');
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  useEffect(() => {
+    let active = true;
+    void fetchPublicSecurityClientConfig()
+      .then((cfg) => {
+        if (active && cfg.canonicalUrl) {
+          setCanonicalOrigin(cfg.canonicalUrl.replace(/\/+$/, ''));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const fallbackOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const origin = canonicalOrigin || fallbackOrigin;
 
   const getRechargeUrl = (site: WebsiteRecord) =>
     site.rechargeToken ? `${origin}/recharge/${site.rechargeToken}` : '';

@@ -26,7 +26,10 @@ export function BrandWordmark({ size = 'md', override }: BrandWordmarkProps) {
 
   if (isDefaultWordmark) {
     return (
-      <span className={`inline-flex items-baseline font-bold tracking-tight whitespace-nowrap shrink-0 select-none ${sizeClass}`}>
+      <span
+        data-no-translate="true"
+        className={`inline-flex items-baseline font-bold tracking-tight whitespace-nowrap shrink-0 select-none ${sizeClass}`}
+      >
         <span style={{ color: primaryColor }}>Send</span>
         <span className="text-[#E9A426]">X</span>
         <span
@@ -40,7 +43,10 @@ export function BrandWordmark({ size = 'md', override }: BrandWordmarkProps) {
   }
 
   return (
-    <span className={`inline-flex items-center gap-2 font-bold tracking-tight whitespace-nowrap shrink-0 select-none ${sizeClass}`}>
+    <span
+      data-no-translate="true"
+      className={`inline-flex items-center gap-2 font-bold tracking-tight whitespace-nowrap shrink-0 select-none ${sizeClass}`}
+    >
       {logoUrl && (
         <img
           src={logoUrl}

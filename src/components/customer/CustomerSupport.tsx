@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -15,6 +15,7 @@ import {
   replySupportTicketCustomerApi,
   subscribeTicketMessages,
 } from '../../services/firestoreService';
+import { botCheckApi } from '../../services/prompt11Service';
 import type {
   SupportTicketCategory,
   SupportTicketMessageRecord,
@@ -26,8 +27,11 @@ import {
   SUPPORT_CATEGORY_LABELS_BN,
   SUPPORT_STATUS_LABELS_BN,
 } from '../../utils/prompt08Rules';
+import { auth } from '../../lib/firebase';
 import { formatDateTime } from '../../utils/smsUtils';
 import { useBrand } from '../BrandContext';
+import { useOffline, useOfflineDraft } from '../OfflineContext';
+import { usePreferences } from '../PreferencesContext';
 
 interface CustomerSupportProps {
   tickets: SupportTicketRecord[];
@@ -36,6 +40,8 @@ interface CustomerSupportProps {
 
 export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerSupportProps) {
   const { branding } = useBrand();
+  const { isOnline, getBlockedMessage } = useOffline();
+  const { tr } = usePreferences();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | SupportTicketStatus>('all');
   const [messages, setMessages] = useState<SupportTicketMessageRecord[]>([]);
@@ -49,8 +55,41 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
   const [relatedTicketId, setRelatedTicketId] = useState<string | null>(null);
+  const [honeypot, setHoneypot] = useState('');
+  const ticketFormLoadedAtRef = useRef<number>(Date.now());
 
   const selectedTicket = tickets.find((t) => t.id === selectedId) ?? tickets[0] ?? null;
+
+  const replyDraft = useOfflineDraft(
+    `merchant_support_reply_${selectedTicket?.id || 'none'}`,
+    auth.currentUser?.uid,
+    { replyText: '' }
+  );
+  const newTicketDraft = useOfflineDraft('merchant_support_new', auth.currentUser?.uid, {
+    subject: '',
+    body: '',
+  });
+
+  useEffect(() => {
+    const saved = replyDraft.loadDraft();
+    if (saved?.replyText) {
+      setReplyText(saved.replyText);
+      replyDraft.setRestoredFromDraft(true);
+    } else {
+      setReplyText('');
+      replyDraft.setRestoredFromDraft(false);
+    }
+  }, [selectedTicket?.id, replyDraft.loadDraft, replyDraft.setRestoredFromDraft]);
+
+  useEffect(() => {
+    if (!selectedTicket) return;
+    replyDraft.saveDraft({ replyText });
+  }, [replyText, selectedTicket?.id, replyDraft.saveDraft]);
+
+  useEffect(() => {
+    if (!createOpen) return;
+    newTicketDraft.saveDraft({ subject, body });
+  }, [createOpen, subject, body, newTicketDraft.saveDraft]);
 
   useEffect(() => {
     if (!selectedTicket) {
@@ -74,23 +113,38 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
     relatedId?: string | null;
   }) => {
     setCategory(opts?.cat ?? (sendingSuspended ? 'account' : 'delivery'));
-    setSubject(opts?.subj ?? '');
-    setBody('');
+    const saved = !opts?.subj ? newTicketDraft.loadDraft() : null;
+    setSubject(opts?.subj ?? saved?.subject ?? '');
+    setBody(opts?.subj ? '' : saved?.body ?? '');
+    if (saved && (saved.subject || saved.body)) {
+      newTicketDraft.setRestoredFromDraft(true);
+    }
     setRelatedTicketId(opts?.relatedId ?? null);
+    setHoneypot('');
+    ticketFormLoadedAtRef.current = Date.now();
     setCreateOpen(true);
   };
 
   const handleCreateTicket = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isOnline) {
+      setFeedback({ type: 'err', text: getBlockedMessage() });
+      return;
+    }
     setSubmitting(true);
     setFeedback(null);
     try {
+      await botCheckApi({
+        website: honeypot,
+        formLoadedAtMs: ticketFormLoadedAtRef.current,
+      });
       const res = await createSupportTicketApi({
         category,
         subject: subject.trim(),
         message: body.trim(),
         relatedTicketId,
       });
+      newTicketDraft.clearDraft();
       setCreateOpen(false);
       setSelectedId(res.ticketId);
       setFeedback({ type: 'ok', text: res.message });
@@ -107,11 +161,16 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
   const handleSendReply = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedTicket || !replyText.trim()) return;
+    if (!isOnline) {
+      setFeedback({ type: 'err', text: getBlockedMessage() });
+      return;
+    }
     setSubmitting(true);
     setFeedback(null);
     try {
       const res = await replySupportTicketCustomerApi(selectedTicket.id, replyText.trim());
       setReplyText('');
+      replyDraft.clearDraft();
       setFeedback({ type: 'ok', text: res.message });
     } catch (err) {
       setFeedback({
@@ -149,12 +208,12 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
         {(branding.supportPhone || branding.supportEmail) && (
           <div className="flex flex-wrap items-center gap-3 text-xs font-semibold text-[#0E6B5C]">
             {branding.supportPhone && (
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-1" data-no-translate="true">
                 <Phone className="w-3.5 h-3.5" /> {branding.supportPhone}
               </span>
             )}
             {branding.supportEmail && (
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-1" data-no-translate="true">
                 <Mail className="w-3.5 h-3.5" /> {branding.supportEmail}
               </span>
             )}
@@ -238,7 +297,7 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                         {t.unreadByCustomer && (
                           <span className="w-2 h-2 rounded-full bg-[#E9A426] shrink-0" />
                         )}
-                        {t.subject}
+                        <span data-no-translate="true">{t.subject}</span>
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${
@@ -252,7 +311,9 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                         {SUPPORT_STATUS_LABELS_BN[t.status]}
                       </span>
                     </div>
-                    <p className="text-xs text-[#5A6A65] line-clamp-1">{t.lastMessagePreview}</p>
+                    <p className="text-xs text-[#5A6A65] line-clamp-1" data-no-translate="true">
+                      {t.lastMessagePreview}
+                    </p>
                     <div className="flex items-center justify-between text-[11px] text-[#6B7A75]">
                       <span>{SUPPORT_CATEGORY_LABELS_BN[t.category]}</span>
                       <span>{formatDateTime(t.updatedAt)}</span>
@@ -269,7 +330,9 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
               <div className="card-surface p-5 border border-[#ECE5DA] space-y-4">
                 <div className="border-b border-[#ECE5DA] pb-3 flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <h2 className="font-bold text-base text-[#122622]">{selectedTicket.subject}</h2>
+                    <h2 className="font-bold text-base text-[#122622]" data-no-translate="true">
+                      {selectedTicket.subject}
+                    </h2>
                     <p className="text-xs text-[#5A6A65] mt-0.5">
                       বিভাগ: {SUPPORT_CATEGORY_LABELS_BN[selectedTicket.category]} · অবস্থা:{' '}
                       <span className="font-semibold text-[#122622]">
@@ -298,13 +361,22 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                       >
                         <div className="flex items-center justify-between gap-2 mb-1">
                           <span className="text-xs font-bold text-[#122622]">
-                            {isCustomer ? 'আপনি' : `সাপোর্ট টিম (${m.senderName})`}
+                            {isCustomer ? (
+                              'আপনি'
+                            ) : (
+                              <>
+                                সাপোর্ট টিম (<span data-no-translate="true">{m.senderName}</span>)
+                              </>
+                            )}
                           </span>
                           <span className="text-[11px] text-[#6B7A75]">
                             {formatDateTime(m.createdAt)}
                           </span>
                         </div>
-                        <p className="text-sm text-[#1A2421] whitespace-pre-wrap leading-relaxed">
+                        <p
+                          data-no-translate="true"
+                          className="text-sm text-[#1A2421] whitespace-pre-wrap leading-relaxed"
+                        >
                           {m.body}
                         </p>
                       </div>
@@ -338,6 +410,14 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                         এই টিকিটটি বন্ধ রয়েছে (১৪ দিনের মধ্যে উত্তর দিলে টিকিট পুনরায় খোলা হবে)।
                       </p>
                     )}
+                    {(replyDraft.restoredFromDraft || (!isOnline && replyText.trim())) && (
+                      <p className="text-xs text-[#8A5A00]">
+                        {tr(
+                          'অপ্রেরিত উত্তর খসড়া ডিভাইসে সংরক্ষিত আছে (নিজে থেকে পাঠানো হবে না)।',
+                          'Unsent reply draft saved on this device (will not auto-send).'
+                        )}
+                      </p>
+                    )}
                     <textarea
                       rows={3}
                       required
@@ -349,10 +429,11 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                     <div className="flex justify-end">
                       <button
                         type="submit"
-                        disabled={submitting || !replyText.trim()}
+                        disabled={submitting || !replyText.trim() || !isOnline}
                         className="min-h-[42px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
                       >
-                        <Send className="w-4 h-4" /> উত্তর পাঠান
+                        <Send className="w-4 h-4" />{' '}
+                        {!isOnline ? tr('অফলাইন', 'Offline') : 'উত্তর পাঠান'}
                       </button>
                     </div>
                   </form>
@@ -370,6 +451,16 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
             onSubmit={handleCreateTicket}
             className="bg-white rounded-[16px] max-w-lg w-full p-5 sm:p-6 space-y-4 shadow-xl"
           >
+            <input
+              type="text"
+              name="website"
+              tabIndex={-1}
+              autoComplete="off"
+              aria-hidden="true"
+              value={honeypot}
+              onChange={(e) => setHoneypot(e.target.value)}
+              className="sr-only"
+            />
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold text-[#122622]">নতুন সাপোর্ট টিকিট খুলুন</h3>
               <button
@@ -438,10 +529,14 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
               </button>
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || !isOnline}
                 className="min-h-[42px] px-5 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
               >
-                {submitting ? 'পাঠানো হচ্ছে...' : 'টিকিট জমা দিন'}
+                {!isOnline
+                  ? tr('অফলাইন — জমা দেওয়া বন্ধ', 'Offline — Paused')
+                  : submitting
+                    ? 'পাঠানো হচ্ছে...'
+                    : 'টিকিট জমা দিন'}
               </button>
             </div>
           </form>

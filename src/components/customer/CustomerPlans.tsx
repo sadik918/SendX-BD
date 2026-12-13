@@ -30,6 +30,7 @@ import {
 } from '../../utils/paymentClientUtils';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import { useOffline } from '../OfflineContext';
 
 interface CustomerPlansProps {
   user: UserProfile;
@@ -52,6 +53,7 @@ export function CustomerPlans({
   returnReference,
   onClearReturnRef,
 }: CustomerPlansProps) {
+  const { isOnline, getBlockedMessage } = useOffline();
   const [submittingPlanId, setSubmittingPlanId] = useState<string | null>(null);
   const [topUpSmsInput, setTopUpSmsInput] = useState(String(paymentSettings.minTopUpSms));
   const [submittingTopUp, setSubmittingTopUp] = useState(false);
@@ -97,6 +99,10 @@ export function CustomerPlans({
 
   const handleBuyPlan = async (plan: PlanRecord) => {
     setError(null);
+    if (!isOnline) {
+      setError(getBlockedMessage());
+      return;
+    }
     setSubmittingPlanId(plan.id);
     try {
       const res = await createCustomerCheckout({ type: 'plan', planId: plan.id });
@@ -111,6 +117,10 @@ export function CustomerPlans({
   const handleBuyTopUp = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (!isOnline) {
+      setError(getBlockedMessage());
+      return;
+    }
     if (topUpBelowMin) {
       setError(`সর্বনিম্ন ${formatNumber(paymentSettings.minTopUpSms)} SMS টপ-আপ করতে হবে।`);
       return;
@@ -132,7 +142,9 @@ export function CustomerPlans({
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">প্ল্যান ও রিচার্জ</h1>
         <div className="text-sm text-[#4E5E59] tabular-nums">
           বর্তমান প্ল্যান:{' '}
-          <strong className="text-[#122622]">{user.planName ?? 'কোনো প্ল্যান নেই'}</strong>
+          <strong className="text-[#122622]" data-no-translate={user.planName ? 'true' : undefined}>
+            {user.planName ?? 'কোনো প্ল্যান নেই'}
+          </strong>
         </div>
       </div>
 
@@ -231,7 +243,9 @@ export function CustomerPlans({
               >
                 <div className="space-y-4">
                   <div className="flex items-center justify-between gap-2">
-                    <h2 className="text-xl font-bold text-[#122622]">{plan.name}</h2>
+                    <h2 className="text-xl font-bold text-[#122622]" data-no-translate="true">
+                      {plan.name}
+                    </h2>
                     {plan.isPopular && (
                       <span className="text-xs font-bold text-[#A66E0A]">জনপ্রিয়</span>
                     )}
@@ -264,7 +278,7 @@ export function CustomerPlans({
 
                 <button
                   type="button"
-                  disabled={busy || !user.isActive}
+                  disabled={busy || !user.isActive || !isOnline}
                   onClick={() => void handleBuyPlan(plan)}
                   className={`mt-6 w-full min-h-[46px] px-4 py-2.5 rounded-xl font-semibold text-sm transition-colors disabled:opacity-60 cursor-pointer ${
                     plan.isPopular
@@ -323,7 +337,7 @@ export function CustomerPlans({
 
           <button
             type="submit"
-            disabled={submittingTopUp || !user.isActive || topUpBelowMin}
+            disabled={submittingTopUp || !user.isActive || topUpBelowMin || !isOnline}
             className="min-h-[46px] px-5 py-2.5 rounded-xl bg-[#0E6B5C] text-white font-semibold text-sm hover:bg-[#0B564A] disabled:opacity-60 transition-colors cursor-pointer"
           >
             {submittingTopUp ? 'তৈরি হচ্ছে...' : 'টপ-আপ করুন'}
@@ -378,11 +392,16 @@ export function CustomerPlans({
                           {p.reference}
                         </td>
                         <td className="px-4 py-3">
-                          <div className="font-semibold text-[#122622]">
+                          <div
+                            className="font-semibold text-[#122622]"
+                            data-no-translate={p.type === 'plan' && p.planName ? 'true' : undefined}
+                          >
                             {p.type === 'plan' ? p.planName || 'প্ল্যান' : 'কাস্টম টপ-আপ'}
                           </div>
                           {p.websiteName && (
-                            <div className="text-xs text-[#5A6A65]">{p.websiteName}</div>
+                            <div className="text-xs text-[#5A6A65]" data-no-translate="true">
+                              {p.websiteName}
+                            </div>
                           )}
                         </td>
                         <td className="px-4 py-3 text-right tabular-nums">
@@ -446,7 +465,9 @@ export function CustomerPlans({
                 <tbody className="divide-y divide-[#F0EAE1]">
                   {legacyRequests.map((req) => (
                     <tr key={req.id}>
-                      <td className="px-4 py-3 font-semibold text-[#122622]">{req.planName}</td>
+                      <td className="px-4 py-3 font-semibold text-[#122622]" data-no-translate="true">
+                        {req.planName}
+                      </td>
                       <td className="px-4 py-3 text-right tabular-nums">{formatNumber(req.smsCount)}</td>
                       <td className="px-4 py-3 text-right tabular-nums">৳{formatNumber(req.priceBdt)}</td>
                       <td className="px-4 py-3 text-xs font-semibold text-[#A66E0A]">
@@ -483,7 +504,10 @@ export function CustomerPlans({
               </div>
               <div className="flex justify-between">
                 <span className="text-[#5A6A65]">প্যাকেজ</span>
-                <span className="font-semibold text-[#122622]">
+                <span
+                  className="font-semibold text-[#122622]"
+                  data-no-translate={checkoutModal.type === 'plan' ? 'true' : undefined}
+                >
                   {checkoutModal.type === 'plan'
                     ? checkoutModal.planName
                     : 'কাস্টম SMS টপ-আপ'}

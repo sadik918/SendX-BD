@@ -3,25 +3,31 @@ import {
   Activity,
   AlertTriangle,
   Bell,
+  Check,
   CheckCircle2,
+  ChevronRight,
   Clock,
   CreditCard,
   Download,
   FileText,
+  FlaskConical,
   Globe,
   History,
   Home,
   KeyRound,
   LayoutDashboard,
   LifeBuoy,
+  ListChecks,
   LogOut,
   MoreHorizontal,
+  Play,
   ReceiptText,
   Rocket,
   Send,
   Settings,
   ShieldAlert,
   Users,
+  Webhook,
   X,
 } from 'lucide-react';
 import {
@@ -48,6 +54,13 @@ import {
   updateCustomerProfileName,
   type CustomerAbuseStatusPayload,
 } from '../../services/firestoreService';
+import {
+  subscribeCustomerSandboxUsage,
+  subscribePlaygroundHistory,
+  subscribeSandboxKey,
+  subscribeSandboxMessages,
+  type CustomerSandboxUsageState,
+} from '../../services/prompt12Service';
 import type {
   ApiKeyRecord,
   CampaignRecord,
@@ -57,10 +70,14 @@ import type {
   CustomerWebhookConfig,
   CustomerWebhookLog,
   LedgerEntry,
+  MaintenanceSettings,
   PaymentPublicSettings,
   PlanRecord,
+  PlaygroundHistoryRecord,
   PurchaseRecord,
   PurchaseRequest,
+  SandboxKeyRecord,
+  SandboxMessageRecord,
   SmsMessageRecord,
   SmsTemplateRecord,
   SupportTicketRecord,
@@ -76,15 +93,24 @@ import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { getStatusLabelBn, getTodayDateKey } from '../../utils/gatewayRules';
 import { exportLedgerToCsv, exportMessagesToCsv } from '../../utils/prompt05Rules';
 import { computeDeliveryIntelligence, type DeliveryRange } from '../../utils/prompt08Rules';
+import { evaluateMerchantGoingLiveChecklist } from '../../utils/prompt12Rules';
+import { AccountSecurityPanel } from '../AccountSecurityPanel';
 import { useBrand } from '../BrandContext';
 import { BrandWordmark } from '../BrandWordmark';
+import { LastKnownBadge, OfflineBanner, useOffline } from '../OfflineContext';
+import { AppearanceAccessibilityPanel, QuickThemeLangControls } from '../PreferenceControls';
+import { usePreferences } from '../PreferencesContext';
+import { PWAInstallBanner } from '../PWAInstallBanner';
 import { CustomerApiKey } from './CustomerApiKey';
 import { CustomerCampaigns } from './CustomerCampaigns';
 import { CustomerContacts } from './CustomerContacts';
 import { CustomerPlans } from './CustomerPlans';
+import { CustomerPlayground } from './CustomerPlayground';
+import { CustomerSandboxLog } from './CustomerSandboxLog';
 import { CustomerSendSms } from './CustomerSendSms';
 import { CustomerSupport } from './CustomerSupport';
 import { CustomerTemplates } from './CustomerTemplates';
+import { CustomerWebhookLogs } from './CustomerWebhookLogs';
 import { CustomerWebsites } from './CustomerWebsites';
 
 function downloadCsvFile(filename: string, content: string) {
@@ -103,6 +129,9 @@ interface CustomerPanelProps {
   user: UserProfile;
   plans: PlanRecord[];
   plansLoading: boolean;
+  maintenance?: MaintenanceSettings | null;
+  loginSecurityNotice?: string | null;
+  onDismissLoginSecurityNotice?: () => void;
   initialTab?: MerchantTabId;
   initialApiSubTab?: 'key' | 'webhook' | 'docs' | null;
   onNavigateTab?: (tab: MerchantTabId) => void;
@@ -114,13 +143,19 @@ export function CustomerPanel({
   user,
   plans,
   plansLoading,
+  maintenance = null,
+  loginSecurityNotice = null,
+  onDismissLoginSecurityNotice,
   initialTab = 'dashboard',
   initialApiSubTab = null,
   onNavigateTab,
   onBackHome,
   onAfterSignOut,
 }: CustomerPanelProps) {
-  const { edition } = useBrand();
+  const { branding, edition } = useBrand();
+  const { language, tr } = usePreferences();
+  const { isOnline, reconnectTick, markSynced, getBlockedMessage, clearPortalOfflineData } =
+    useOffline();
   const isSingleUser = edition.mode === 'single_user';
 
   const sanitizeTab = (candidate: MerchantTabId): MerchantTabId => {
@@ -146,6 +181,23 @@ export function CustomerPanel({
 
   const [apiKey, setApiKey] = useState<ApiKeyRecord | null>(null);
   const [apiKeyLoading, setApiKeyLoading] = useState(true);
+  const [sandboxKey, setSandboxKey] = useState<SandboxKeyRecord | null>(null);
+  const [sandboxKeyLoading, setSandboxKeyLoading] = useState(true);
+  const [sandboxMessages, setSandboxMessages] = useState<SandboxMessageRecord[]>([]);
+  const [playgroundHistory, setPlaygroundHistory] = useState<PlaygroundHistoryRecord[]>([]);
+  const [sandboxUsage, setSandboxUsage] = useState<CustomerSandboxUsageState | null>(null);
+  const [apiSubTabOverride, setApiSubTabOverride] = useState<'key' | 'webhook' | 'docs' | null>(
+    initialApiSubTab
+  );
+  const [docsAnchor, setDocsAnchor] = useState<string | null>(null);
+  const [checklistHidden, setChecklistHidden] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(`sendx_going_live_hidden_${user.uid}`) === '1';
+    } catch {
+      return false;
+    }
+  });
+
   const [websites, setWebsites] = useState<WebsiteRecord[]>([]);
   const [messages, setMessages] = useState<SmsMessageRecord[]>([]);
   const [ledger, setLedger] = useState<LedgerEntry[]>([]);
@@ -187,19 +239,48 @@ export function CustomerPanel({
   }, [initialTab, isSingleUser]);
 
   useEffect(() => {
+    if (initialApiSubTab) {
+      setApiSubTabOverride(initialApiSubTab);
+    }
+  }, [initialApiSubTab]);
+
+  useEffect(() => {
     sessionStorage.setItem('sendx_customer_tab', activeTab);
   }, [activeTab]);
 
   useEffect(() => {
     setApiKeyLoading(true);
+    setSandboxKeyLoading(true);
     const unsubKey = subscribeCustomerApiKey(user.uid, (rec) => {
       setApiKey(rec);
       setApiKeyLoading(false);
     });
-    const unsubWeb = subscribeCustomerWebsites(user.uid, setWebsites);
-    const unsubMsg = subscribeCustomerMessages(user.uid, setMessages);
-    const unsubLedger = subscribeCustomerLedger(user.uid, setLedger);
-    const unsubPurchases = subscribeCustomerPurchases(user.uid, setPurchases);
+    const unsubSandboxKey = subscribeSandboxKey(user.uid, (rec) => {
+      setSandboxKey(rec);
+      setSandboxKeyLoading(false);
+    });
+    const unsubSandboxMsgs = subscribeSandboxMessages(user.uid, (items) => {
+      setSandboxMessages(items);
+      markSynced();
+    });
+    const unsubPlaygroundHist = subscribePlaygroundHistory(user.uid, setPlaygroundHistory);
+    const unsubSandboxUsage = subscribeCustomerSandboxUsage(user.uid, setSandboxUsage);
+    const unsubWeb = subscribeCustomerWebsites(user.uid, (items) => {
+      setWebsites(items);
+      markSynced();
+    });
+    const unsubMsg = subscribeCustomerMessages(user.uid, (items) => {
+      setMessages(items);
+      markSynced();
+    });
+    const unsubLedger = subscribeCustomerLedger(user.uid, (items) => {
+      setLedger(items);
+      markSynced();
+    });
+    const unsubPurchases = subscribeCustomerPurchases(user.uid, (items) => {
+      setPurchases(items);
+      markSynced();
+    });
     const unsubReqs = subscribeCustomerPurchaseRequests(user.uid, setPurchaseRequests);
     const unsubWhCfg = subscribeCustomerWebhookConfig(user.uid, setWebhookConfig);
     const unsubWhLogs = subscribeCustomerWebhookLogs(user.uid, setWebhookLogs);
@@ -217,12 +298,19 @@ export function CustomerPanel({
 
     if (!isSingleUser) {
       void fetchCustomerAbuseStatusApi()
-        .then(setAbuseStatus)
+        .then((res) => {
+          setAbuseStatus(res);
+          markSynced();
+        })
         .catch(() => {});
     }
 
     return () => {
       unsubKey();
+      unsubSandboxKey();
+      unsubSandboxMsgs();
+      unsubPlaygroundHist();
+      unsubSandboxUsage();
       unsubWeb();
       unsubMsg();
       unsubLedger();
@@ -238,7 +326,17 @@ export function CustomerPanel({
       unsubNotifs();
       unsubTickets();
     };
-  }, [user.uid, isSingleUser]);
+  }, [user.uid, isSingleUser, markSynced]);
+
+  useEffect(() => {
+    if (reconnectTick === 0 || isSingleUser) return;
+    void fetchCustomerAbuseStatusApi()
+      .then((res) => {
+        setAbuseStatus(res);
+        markSynced();
+      })
+      .catch(() => {});
+  }, [reconnectTick, isSingleUser, markSynced]);
 
   const pendingCount = messages.filter((m) => m.status === 'pending' || m.status === 'claimed').length;
   const sentCount = messages.filter((m) => m.status === 'sent' || m.status === 'delivered').length;
@@ -278,6 +376,29 @@ export function CustomerPanel({
     [messages, ownIntelRange, user.uid]
   );
 
+  const goingLiveChecklist = useMemo(
+    () =>
+      evaluateMerchantGoingLiveChecklist({
+        sandboxMessageCount: sandboxMessages.length,
+        hasSuccessfulWebhook: webhookLogs.some((l) => l.ok),
+        liveSmsBalance: user.smsBalance,
+        totalCreditsGiven: user.totalCreditsGiven,
+        totalLiveMessages: messages.length,
+        isSingleUserMode: isSingleUser,
+      }),
+    [sandboxMessages.length, webhookLogs, user.smsBalance, user.totalCreditsGiven, messages.length, isSingleUser]
+  );
+
+  const toggleChecklistVisibility = (hide: boolean) => {
+    setChecklistHidden(hide);
+    try {
+      if (hide) localStorage.setItem(`sendx_going_live_hidden_${user.uid}`, '1');
+      else localStorage.removeItem(`sendx_going_live_hidden_${user.uid}`);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const navItems = useMemo(() => {
     const all: {
       id: MerchantTabId;
@@ -293,6 +414,9 @@ export function CustomerPanel({
       { id: 'templates', label: 'টেমপ্লেট', icon: FileText },
       { id: 'plans', label: 'প্ল্যান ও রিচার্জ', icon: CreditCard, providerOnly: true },
       { id: 'apikey', label: 'API Key', icon: KeyRound },
+      { id: 'playground', label: tr('API টেস্ট করুন', 'API Playground'), icon: Play },
+      { id: 'sandbox', label: tr('স্যান্ডবক্স লগ', 'Sandbox Logs'), icon: FlaskConical },
+      { id: 'webhooks', label: tr('Webhook লগ', 'Webhook Logs'), icon: Webhook },
       { id: 'websites', label: 'ওয়েবসাইট', icon: Globe },
       { id: 'history', label: 'ইতিহাস', icon: History },
       { id: 'ledger', label: 'লেনদেন', icon: ReceiptText, providerOnly: true },
@@ -306,7 +430,7 @@ export function CustomerPanel({
       { id: 'settings', label: 'সেটিংস', icon: Settings },
     ];
     return isSingleUser ? all.filter((i) => !i.providerOnly) : all;
-  }, [isSingleUser, unreadTicketCount]);
+  }, [isSingleUser, unreadTicketCount, tr]);
 
   const mobilePrimaryTabs = useMemo(() => {
     if (isSingleUser) {
@@ -331,12 +455,24 @@ export function CustomerPanel({
 
   const handleSelectTab = (tab: MerchantTabId) => {
     const safe = sanitizeTab(tab);
+    if (safe !== 'apikey') {
+      setDocsAnchor(null);
+    }
     setActiveTab(safe);
     setMoreSheetOpen(false);
     onNavigateTab?.(safe);
   };
 
+  const openApiKeySection = (subTab: 'key' | 'webhook' | 'docs', anchor?: string | null) => {
+    setApiSubTabOverride(subTab);
+    setDocsAnchor(anchor ?? null);
+    setActiveTab('apikey');
+    setMoreSheetOpen(false);
+    onNavigateTab?.('apikey');
+  };
+
   const handleSignOut = async () => {
+    clearPortalOfflineData('merchant', user.uid);
     await logoutAccount();
     onAfterSignOut();
   };
@@ -344,6 +480,10 @@ export function CustomerPanel({
   const handleSaveName = async (e: React.FormEvent) => {
     e.preventDefault();
     setSettingsMsg(null);
+    if (!isOnline) {
+      setSettingsMsg({ ok: false, text: getBlockedMessage() });
+      return;
+    }
     setNameSaving(true);
     try {
       await updateCustomerProfileName(user.uid, profileName);
@@ -360,6 +500,10 @@ export function CustomerPanel({
 
   const handleSendPasswordReset = async () => {
     setSettingsMsg(null);
+    if (!isOnline) {
+      setSettingsMsg({ ok: false, text: getBlockedMessage() });
+      return;
+    }
     setResetSending(true);
     try {
       await sendPortalPasswordResetEmail(user.email, 'merchant');
@@ -379,8 +523,13 @@ export function CustomerPanel({
 
   const handleLogoutAllDevices = async () => {
     setSettingsMsg(null);
+    if (!isOnline) {
+      setSettingsMsg({ ok: false, text: getBlockedMessage() });
+      return;
+    }
     setLoggingOutAll(true);
     try {
+      clearPortalOfflineData('merchant', user.uid);
       await logoutAllDevicesApi();
       onAfterSignOut();
     } catch (err) {
@@ -431,6 +580,9 @@ export function CustomerPanel({
       className="min-h-screen bg-[#FAF6F0] text-[#1A2421] flex flex-col lg:flex-row"
       data-testid="merchant-panel-shell"
     >
+      <a href="#main-content" className="skip-to-content">
+        {tr('মূল অংশে যান', 'Skip to content')}
+      </a>
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-[#E8E2D9] z-30">
         <div className="h-16 px-5 flex items-center justify-between border-b border-[#F0EAE1]">
@@ -476,8 +628,8 @@ export function CustomerPanel({
 
         <div className="p-4 border-t border-[#F0EAE1] space-y-2.5">
           <div className="min-w-0">
-            <div className="text-sm font-bold text-[#122622] truncate">{user.name}</div>
-            <div className="text-xs text-[#5A6A65] truncate">{user.email}</div>
+            <div data-no-translate="true" className="text-sm font-bold text-[#122622] truncate">{user.name}</div>
+            <div data-no-translate="true" className="text-xs text-[#5A6A65] truncate">{user.email}</div>
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -503,27 +655,28 @@ export function CustomerPanel({
       </aside>
 
       {/* Mobile Compact Top Bar */}
-      <header className="lg:hidden sticky top-0 z-30 h-[52px] bg-white/95 backdrop-blur-md border-b border-[#E8E2D9] px-4 flex items-center justify-between">
+      <header className="lg:hidden sticky top-0 z-30 min-h-[56px] bg-white/95 backdrop-blur-md border-b border-[#E8E2D9] px-3 py-1.5 flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={() => handleSelectTab('dashboard')}
           aria-label="মার্চেন্ট ড্যাশবোর্ড"
-          className="cursor-pointer"
+          className="cursor-pointer min-w-0"
         >
           <BrandWordmark size="sm" />
         </button>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 shrink-0">
           {!isSingleUser && (
-            <span className="text-xs font-bold brand-text tabular-nums">
+            <span className="hidden sm:inline text-xs font-bold brand-text tabular-nums">
               {formatNumber(user.smsBalance)} SMS
             </span>
           )}
+          <QuickThemeLangControls compact />
           <button
             type="button"
             onClick={() => handleSelectTab('settings')}
             aria-label="সেটিংস"
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
           >
             <Settings className="w-4 h-4" />
           </button>
@@ -531,7 +684,7 @@ export function CustomerPanel({
             type="button"
             onClick={() => void handleSignOut()}
             aria-label="লগআউট"
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
           </button>
@@ -539,8 +692,59 @@ export function CustomerPanel({
       </header>
 
       {/* Main Content Area */}
-      <main className="flex-1 lg:pl-64 pb-24 lg:pb-10">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+      <main id="main-content" className="flex-1 lg:pl-64 pb-24 lg:pb-10">
+        {/* Desktop Merchant Header Strip */}
+        <div className="no-print hidden lg:flex h-14 bg-white/90 backdrop-blur-sm border-b border-[#E8E2D9] px-8 items-center justify-between gap-4">
+          <div className="flex items-center gap-3 text-xs font-semibold text-[#5A6A65] min-w-0">
+            <span data-no-translate="true" className="text-[#122622] font-bold truncate">
+              {user.name}
+            </span>
+            {!isSingleUser && (
+              <span className="brand-text font-bold tabular-nums shrink-0">
+                {formatNumber(user.smsBalance)} SMS
+              </span>
+            )}
+          </div>
+          <QuickThemeLangControls />
+        </div>
+
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-5">
+          <OfflineBanner />
+          {maintenance?.enabled && (
+            <div
+              role="status"
+              data-testid="merchant-maintenance-banner"
+              className="rounded-[16px] bg-[#FFF8EB] border border-[#E9A426] p-4 flex items-start gap-3 text-sm text-[#7A4F00]"
+            >
+              <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-[#C27803]" />
+              <div className="space-y-0.5">
+                <div className="font-bold">সিস্টেম রক্ষণাবেক্ষণ চলছে</div>
+                <p className="text-xs sm:text-sm">
+                  {language === 'en' ? maintenance.messageEn : maintenance.messageBn}
+                </p>
+              </div>
+            </div>
+          )}
+          {loginSecurityNotice && (
+            <div
+              role="status"
+              data-testid="merchant-login-security-notice"
+              className="rounded-[16px] bg-[#FFF8EB] border border-[#F3D79B] px-4 py-3 flex items-center justify-between gap-3 text-xs sm:text-sm text-[#7A4F00]"
+            >
+              <div className="flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{loginSecurityNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={onDismissLoginSecurityNotice}
+                className="text-xs font-bold underline shrink-0 cursor-pointer"
+              >
+                ঠিক আছে
+              </button>
+            </div>
+          )}
+          <PWAInstallBanner portal="merchant" brandName={branding.brandName} />
           {activeTab === 'dashboard' && (
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -638,6 +842,93 @@ export function CustomerPanel({
                 </div>
               )}
 
+              {/* Going-Live Checklist (Real state from sandbox/webhooks/balance/messages) */}
+              {checklistHidden ? (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => toggleChecklistVisibility(false)}
+                    data-testid="going-live-show-btn"
+                    className="min-h-[34px] px-3 py-1 rounded-xl border border-[#D8D1C5] bg-white text-xs font-semibold text-[#3B4B46] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ListChecks className="w-3.5 h-3.5 brand-text" />
+                    {tr('Going-Live চেকলিস্ট দেখান', 'Show Going-Live Checklist')}
+                  </button>
+                </div>
+              ) : (
+                <div
+                  data-testid="going-live-checklist-card"
+                  className="card-surface p-5 border border-[#ECE5DA] space-y-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ListChecks className="w-5 h-5 brand-text" />
+                      <h2 className="text-base font-bold text-[#122622]">
+                        {tr('Going-Live চেকলিস্ট', 'Going-Live Checklist')}
+                      </h2>
+                      <span className="px-2 py-0.5 rounded-full bg-[#EEF6F4] text-[#0E6B5C] text-xs font-bold tabular-nums">
+                        {formatNumber(goingLiveChecklist.completedCount)}/{formatNumber(goingLiveChecklist.totalCount)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleChecklistVisibility(true)}
+                      data-testid="going-live-hide-btn"
+                      className="text-xs font-semibold text-[#5A6A65] hover:text-[#122622] underline cursor-pointer"
+                    >
+                      {tr('চেকলিস্ট লুকান', 'Hide checklist')}
+                    </button>
+                  </div>
+
+                  {goingLiveChecklist.allComplete && (
+                    <div className="rounded-xl bg-[#EEF6F4] border border-[#BBDAD3] px-3.5 py-2.5 text-xs font-semibold text-[#0E6B5C] flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>
+                        {tr(
+                          'অভিনন্দন! আপনার ইন্টিগ্রেশন লাইভ ব্যবহারের জন্য সম্পূর্ণ প্রস্তুত।',
+                          'Great! All going-live milestones are complete.'
+                        )}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {goingLiveChecklist.items.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          if (item.id === 'webhook_ok') {
+                            openApiKeySection('webhook');
+                          } else {
+                            handleSelectTab(item.targetTab as MerchantTabId);
+                          }
+                        }}
+                        className={`min-h-[46px] px-3.5 py-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                          item.done
+                            ? 'bg-[#EEF6F4]/70 border-[#BBDAD3] text-[#0E6B5C]'
+                            : 'bg-[#FAF6F0] border-[#E5DED3] text-[#122622] hover:border-[var(--brand-primary)]/40'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 text-xs sm:text-sm font-semibold">
+                          <span
+                            className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 ${
+                              item.done
+                                ? 'bg-[#0E6B5C] text-white'
+                                : 'border-2 border-[#B9C5C0] bg-white'
+                            }`}
+                          >
+                            {item.done && <Check className="w-3 h-3" />}
+                          </span>
+                          <span>{language === 'en' ? item.labelEn : item.labelBn}</span>
+                        </span>
+                        {!item.done && <ChevronRight className="w-4 h-4 text-[#5A6A65] shrink-0" />}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* KPI Strip (Wallet/Plan metrics hidden cleanly in Single-User mode) */}
               {isSingleUser ? (
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -648,7 +939,10 @@ export function CustomerPanel({
                     </div>
                   </div>
                   <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                    <div className="text-xs font-medium text-[#5A6A65]">কিউতে অপেক্ষমাণ</div>
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="text-xs font-medium text-[#5A6A65]">কিউতে অপেক্ষমাণ</div>
+                      <LastKnownBadge />
+                    </div>
                     <div
                       data-testid="customer-pending-count"
                       className="text-2xl sm:text-3xl font-bold text-[#A66E0A] tabular-nums"
@@ -672,7 +966,10 @@ export function CustomerPanel({
               ) : (
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                   <div className="card-surface p-5 border border-[#ECE5DA] col-span-2 lg:col-span-1 space-y-1.5">
-                    <div className="text-xs font-medium text-[#5A6A65]">SMS ব্যালেন্স</div>
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="text-xs font-medium text-[#5A6A65]">SMS ব্যালেন্স</div>
+                      <LastKnownBadge />
+                    </div>
                     <div
                       data-testid="customer-sms-balance"
                       className="text-3xl sm:text-4xl font-bold brand-text tabular-nums"
@@ -683,7 +980,10 @@ export function CustomerPanel({
 
                   <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
                     <div className="text-xs font-medium text-[#5A6A65]">বর্তমান প্ল্যান</div>
-                    <div className="text-lg sm:text-xl font-bold text-[#122622] truncate">
+                    <div
+                      data-no-translate={user.planName ? 'true' : undefined}
+                      className="text-lg sm:text-xl font-bold text-[#122622] truncate"
+                    >
                       {user.planName ?? 'কোনো প্ল্যান নেই'}
                     </div>
                   </div>
@@ -696,7 +996,10 @@ export function CustomerPanel({
                   </div>
 
                   <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                    <div className="text-xs font-medium text-[#5A6A65]">কিউতে অপেক্ষমাণ</div>
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="text-xs font-medium text-[#5A6A65]">কিউতে অপেক্ষমাণ</div>
+                      <LastKnownBadge />
+                    </div>
                     <div
                       data-testid="customer-pending-count"
                       className="text-2xl sm:text-3xl font-bold text-[#A66E0A] tabular-nums"
@@ -901,9 +1204,44 @@ export function CustomerPanel({
               user={user}
               apiKey={apiKey}
               loading={apiKeyLoading}
+              sandboxKey={sandboxKey}
+              sandboxKeyLoading={sandboxKeyLoading}
+              sandboxUsage={sandboxUsage}
               webhookConfig={webhookConfig}
               webhookLogs={webhookLogs}
-              initialSubTab={initialApiSubTab}
+              initialSubTab={apiSubTabOverride}
+              docsAnchor={docsAnchor}
+              onOpenPlayground={() => handleSelectTab('playground')}
+              onOpenWebhookLogs={() => handleSelectTab('webhooks')}
+            />
+          )}
+
+          {activeTab === 'playground' && (
+            <CustomerPlayground
+              apiKey={apiKey}
+              sandboxKey={sandboxKey}
+              websites={websites}
+              history={playgroundHistory}
+              isSingleUserMode={isSingleUser}
+              onOpenApiKeyPage={() => openApiKeySection('key')}
+              onOpenDocsAnchor={(anchor) => openApiKeySection('docs', anchor)}
+            />
+          )}
+
+          {activeTab === 'sandbox' && (
+            <CustomerSandboxLog
+              messages={sandboxMessages}
+              usageState={sandboxUsage}
+              onOpenPlayground={() => handleSelectTab('playground')}
+            />
+          )}
+
+          {activeTab === 'webhooks' && (
+            <CustomerWebhookLogs
+              webhookConfig={webhookConfig}
+              webhookLogs={webhookLogs}
+              usageState={sandboxUsage}
+              onOpenWebhookSettings={() => openApiKeySection('webhook')}
             />
           )}
 
@@ -994,7 +1332,7 @@ export function CustomerPanel({
                                 {msg.recipient}
                               </div>
                               {msg.websiteName && (
-                                <div className="text-xs text-[#5A6A65]">{msg.websiteName}</div>
+                                <div data-no-translate="true" className="text-xs text-[#5A6A65]">{msg.websiteName}</div>
                               )}
                             </div>
                             <span className={`text-xs font-bold ${statusColor} shrink-0`}>
@@ -1002,7 +1340,7 @@ export function CustomerPanel({
                             </span>
                           </div>
 
-                          <p className="text-sm text-[#2A3A35] break-words leading-relaxed">
+                          <p data-no-translate="true" className="text-sm text-[#2A3A35] break-words leading-relaxed">
                             {msg.text}
                           </p>
 
@@ -1061,11 +1399,11 @@ export function CustomerPanel({
                                     {msg.recipient}
                                   </div>
                                   {msg.websiteName && (
-                                    <div className="text-xs text-[#5A6A65] mt-0.5">{msg.websiteName}</div>
+                                    <div data-no-translate="true" className="text-xs text-[#5A6A65] mt-0.5">{msg.websiteName}</div>
                                   )}
                                 </td>
                                 <td className="px-4 py-3 text-[#2A3A35] max-w-xs break-words">
-                                  <div>{msg.text}</div>
+                                  <div data-no-translate="true">{msg.text}</div>
                                   {msg.status === 'failed' && msg.failureReason && (
                                     <div className="text-xs text-[#9B1C1C] mt-1">
                                       কারণ: {msg.failureReason}
@@ -1161,7 +1499,7 @@ export function CustomerPanel({
                             <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
                               {formatDateTime(entry.createdAt)}
                             </td>
-                            <td className="px-4 py-3 text-[#1A2421]">{entry.reason}</td>
+                            <td data-no-translate="true" className="px-4 py-3 text-[#1A2421]">{entry.reason}</td>
                             <td
                               className={`px-4 py-3 text-right font-bold tabular-nums whitespace-nowrap ${
                                 entry.type === 'credit' ? 'brand-text' : 'text-[#9B1C1C]'
@@ -1250,36 +1588,28 @@ export function CustomerPanel({
               </form>
 
               <div className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-4">
-                <h2 className="text-base font-bold text-[#122622]">নিরাপত্তা ও সেশন</h2>
-                <div className="flex flex-wrap gap-3">
-                  <button
-                    type="button"
-                    disabled={resetSending}
-                    onClick={handleSendPasswordReset}
-                    className="min-h-[44px] px-4 py-2 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-sm font-semibold text-[#122622] hover:bg-[#F2ECE2] disabled:opacity-60 cursor-pointer"
-                  >
-                    {resetSending ? 'পাঠানো হচ্ছে...' : 'পাসওয়ার্ড রিসেট ইমেইল পাঠান'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={loggingOutAll}
-                    onClick={handleLogoutAllDevices}
-                    data-testid="merchant-logout-all-btn"
-                    className="min-h-[44px] px-4 py-2 rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] text-sm font-semibold text-[#9B1C1C] hover:bg-[#FCE8E8] disabled:opacity-60 cursor-pointer"
-                  >
-                    {loggingOutAll ? 'প্রক্রিয়াকরণ চলছে...' : 'সব ডিভাইস থেকে লগআউট'}
-                  </button>
-                </div>
+                <h2 className="text-base font-bold text-[#122622]">
+                  {tr('থিম, ভাষা ও সহজ ব্যবহার', 'Appearance, Language & Accessibility')}
+                </h2>
+                <AppearanceAccessibilityPanel />
               </div>
+
+              <AccountSecurityPanel
+                portal="merchant"
+                userEmail={user.email}
+                isSingleUser={isSingleUser}
+                onSendPasswordReset={handleSendPasswordReset}
+                onLogoutAllDevices={handleLogoutAllDevices}
+              />
             </div>
           )}
         </div>
       </main>
 
-      {/* Mobile Bottom Navigation (60px height) */}
+      {/* Mobile Bottom Navigation */}
       <nav
         aria-label="মোবাইল নেভিগেশন"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 h-[60px] bg-white/95 backdrop-blur-md border-t border-[#E8E2D9] grid grid-cols-5 items-center"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 min-h-[60px] py-1 bg-white/95 backdrop-blur-md border-t border-[#E8E2D9] grid grid-cols-5 items-center"
       >
         {mobilePrimaryTabs.map((item) => {
           const Icon = item.icon;
@@ -1289,12 +1619,12 @@ export function CustomerPanel({
               key={item.id}
               type="button"
               onClick={() => handleSelectTab(item.id)}
-              className={`h-full flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+              className={`min-h-[52px] px-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
                 active ? 'brand-text' : 'text-[#5A6A65]'
               }`}
             >
-              <Icon className="w-5 h-5" />
-              <span className="truncate max-w-[68px]">{item.label}</span>
+              <Icon className="w-5 h-5 shrink-0" />
+              <span className="mobile-nav-label">{item.label}</span>
             </button>
           );
         })}
@@ -1302,12 +1632,12 @@ export function CustomerPanel({
         <button
           type="button"
           onClick={() => setMoreSheetOpen(true)}
-          className={`h-full flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+          className={`min-h-[52px] px-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
             mobileMoreTabs.some((t) => t.id === activeTab) ? 'brand-text' : 'text-[#5A6A65]'
           }`}
         >
-          <MoreHorizontal className="w-5 h-5" />
-          <span>আরও</span>
+          <MoreHorizontal className="w-5 h-5 shrink-0" />
+          <span className="mobile-nav-label">আরও</span>
         </button>
       </nav>
 

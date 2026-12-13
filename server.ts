@@ -77,33 +77,30 @@ import {
   queueCampaignMessages,
   registerPrompt05Routes,
   syncCampaignProgressById,
+  writeAdminAudit,
 } from './src/server/prompt05Routes';
 import { classifyFailureReason } from './src/utils/prompt08Rules';
 import {
   checkAndTriggerInvalidRateHealth,
   registerPrompt08Routes,
 } from './src/server/prompt08Routes';
+import {
+  recordPendingPhoneBundlesFromHeartbeat,
+  registerPrompt09Routes,
+  requireAdminActorOrSend,
+} from './src/server/prompt09Routes';
+import { registerPwaRoutes } from './src/server/pwaRoutes';
+import {
+  createPrompt11Middleware,
+  registerPrompt11Routes,
+} from './src/server/prompt11Routes';
+import { registerPrompt12Routes } from './src/server/prompt12Routes';
+
+import firebaseConfig from './src/config/firebaseConfig';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-interface FirebaseAppletConfig {
-  apiKey: string;
-  authDomain: string;
-  projectId: string;
-  storageBucket: string;
-  messagingSenderId: string;
-  appId: string;
-  firestoreDatabaseId: string;
-}
-
-function loadFirebaseConfig(): FirebaseAppletConfig {
-  const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
-  const raw = fs.readFileSync(configPath, 'utf8');
-  return JSON.parse(raw) as FirebaseAppletConfig;
-}
-
-const firebaseConfig = loadFirebaseConfig();
 const getBackendService = createBackendServiceGetter(firebaseConfig);
 
 // =============================================================================
@@ -239,7 +236,10 @@ async function getOrCreateDeviceSession(deviceKey: string): Promise<DeviceClient
   const appName = `gw_client_${deviceId}_${crypto.randomBytes(4).toString('hex')}`;
   const devApp = initializeApp(firebaseConfig, appName);
   const devAuth = getAuth(devApp);
-  const devDb = getFirestore(devApp, firebaseConfig.firestoreDatabaseId);
+  const devDb =
+    firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
+      ? getFirestore(devApp, firebaseConfig.firestoreDatabaseId)
+      : getFirestore(devApp);
 
   try {
     const cred = await signInWithEmailAndPassword(
@@ -627,7 +627,15 @@ function buildBundleAlertMessageBn(
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  // Allow larger backup JSON payloads strictly on owner-authenticated backup preview/restore endpoints
+  app.use(
+    ['/api/admin/backup/preview', '/api/admin/backup/restore'],
+    express.json({ limit: '5mb' })
+  );
+
   app.use(
     express.json({
       limit: '256kb',
@@ -637,6 +645,9 @@ async function startServer() {
     })
   );
 
+  // Global security headers, CSP (with per-website /recharge frame-ancestors), rate limits & maintenance guard
+  app.use(createPrompt11Middleware(getBackendService));
+
   // Basic security headers for API responses
   app.use('/api', (_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -645,25 +656,20 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // 1. Super Admin Pairing Code Generator
+  // 1. Admin / Permitted Staff Pairing Code Generator
   // ---------------------------------------------------------------------------
   app.post('/api/admin/pairing-code', async (req, res) => {
-    const authHeader = req.header('Authorization') ?? '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-
-    const admin = await verifySuperAdminBearerToken(token);
-    if (!admin) {
-      res.status(401).json({
-        errorCode: 'ADMIN_UNAUTHORIZED',
-        message: 'শুধুমাত্র সুপার অ্যাডমিন পেয়ারিং কোড তৈরি করতে পারবেন।',
-      });
-      return;
-    }
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'pairDisconnectPhone',
+    });
+    if (!actor) return;
 
     const code = String(crypto.randomInt(100000, 1000000));
     const pairingToken = crypto.randomBytes(32).toString('hex');
     const nowMs = Date.now();
     const expiresAtMs = nowMs + PAIRING_CODE_TTL_MS;
+
+    const prevToken = activePairingSlot && !activePairingSlot.used ? activePairingSlot.pairingToken : null;
 
     // Immediately invalidates any previous active pairing code
     activePairingSlot = {
@@ -674,6 +680,46 @@ async function startServer() {
       inFlight: false,
       createdAtMs: nowMs,
     };
+
+    try {
+      const { db } = await getBackendService();
+      if (prevToken) {
+        try {
+          await updateDoc(doc(db, 'pairingCodes', prevToken), {
+            status: 'revoked',
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Previous pairing code doc may already be used or missing
+        }
+      }
+
+      await setDoc(doc(db, 'pairingCodes', pairingToken), {
+        codeHint: `${code.slice(0, 2)}••••`,
+        status: 'active',
+        expiresAt: Timestamp.fromMillis(expiresAtMs),
+        createdBy: actor.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await writeAdminAudit(db, {
+        category: 'gateway',
+        action: 'gateway_pairing_code_created',
+        detailBn: `নতুন ৬ সংখ্যার ফোন পেয়ারিং কোড তৈরি হয়েছে (মেয়াদ ১০ মিনিট)।`,
+        targetId: pairingToken.slice(0, 12),
+        actorRole: actor.isOwner ? 'owner' : 'staff',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
+      });
+    } catch {
+      res.status(500).json({
+        errorCode: 'PAIRING_DOC_CREATE_FAILED',
+        message: 'পেয়ারিং কোড সংরক্ষণ করা সম্ভব হয়নি।',
+      });
+      return;
+    }
 
     const envUrl = (process.env.APP_URL ?? '').trim().replace(/\/+$/, '');
     const proto = (req.header('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
@@ -780,7 +826,10 @@ async function startServer() {
     const appName = `gw_pair_${deviceId}_${crypto.randomBytes(4).toString('hex')}`;
     const devApp = initializeApp(firebaseConfig, appName);
     const devAuth = getAuth(devApp);
-    const devDb = getFirestore(devApp, firebaseConfig.firestoreDatabaseId);
+    const devDb =
+      firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
+        ? getFirestore(devApp, firebaseConfig.firestoreDatabaseId)
+        : getFirestore(devApp);
 
     try {
       const cred = await createUserWithEmailAndPassword(
@@ -950,6 +999,25 @@ async function startServer() {
         session.uid,
         req.body?.commandAck ?? null
       );
+
+      // Prompt 09: Optional phone-reported bundles saved as pending confirmation only (never auto-money)
+      if (Array.isArray(req.body?.reportedBundles) && req.body.reportedBundles.length > 0) {
+        void getBackendService()
+          .then(({ db: backendDb }) =>
+            recordPendingPhoneBundlesFromHeartbeat(
+              backendDb,
+              {
+                deviceUid: session.uid,
+                deviceId: deviceData.deviceId,
+                deviceName: deviceData.deviceName,
+              },
+              req.body.reportedBundles
+            )
+          )
+          .catch(() => {
+            // Non-fatal
+          });
+      }
 
       const responsePayload: Record<string, unknown> = {
         ok: true,
@@ -1404,6 +1472,7 @@ async function startServer() {
   // Register Prompt 04 Licence, Branding, Edition Mode, and Remote Phone Control routes
   registerLicenceAndBrandingRoutes({
     app,
+    firebaseConfig,
     getBackendService,
     verifySuperAdminBearerToken,
     authenticateOptionalGatewayDevice,
@@ -1412,6 +1481,7 @@ async function startServer() {
   // Register Prompt 05 Campaigns, Owner Alerts, Audit Logs, and Public CMS routes
   registerPrompt05Routes({
     app,
+    firebaseConfig,
     getBackendService,
     verifyCustomerBearerToken: (idToken) =>
       verifyCustomerBearerToken(firebaseConfig, idToken, getBackendService),
@@ -1428,11 +1498,40 @@ async function startServer() {
   // Register Prompt 08 Delivery Intelligence, Abuse Protection & Support Tickets routes
   registerPrompt08Routes({
     app,
+    firebaseConfig,
     getBackendService,
     verifyCustomerBearerToken: (idToken) =>
       verifyCustomerBearerToken(firebaseConfig, idToken, getBackendService),
     verifySuperAdminBearerToken,
     queueCampaignMessages,
+  });
+
+  // Register Prompt 09 Admin Staff RBAC, Complete Audit Trail & SIM Bundle Cost routes
+  registerPrompt09Routes({
+    app,
+    firebaseConfig,
+    getBackendService,
+  });
+
+  // Register Prompt 10 Dual-Portal PWA Manifests, Icons & Service Worker routes
+  registerPwaRoutes({
+    app,
+    rootDir: __dirname,
+    getBackendService,
+  });
+
+  // Register Prompt 11 Security Hardening, 2FA, Sessions, Backup/Restore, Status, Health & Launch Checklist routes
+  registerPrompt11Routes({
+    app,
+    firebaseConfig,
+    getBackendService,
+  });
+
+  // Register Prompt 12 Developer Sandbox, API Playground, Docs & Webhook Resend routes
+  registerPrompt12Routes({
+    app,
+    firebaseConfig,
+    getBackendService,
   });
 
   // Catch-all 404 for unknown /api routes
@@ -1454,14 +1553,28 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // Frontend Serving (Vite middleware in dev, dist in prod)
   // ---------------------------------------------------------------------------
-  const injectAdminNoindexMeta = (html: string): string => {
-    if (/<meta\s+name=["']robots["']/i.test(html)) {
-      return html;
-    }
-    return html.replace(
-      '<head>',
-      '<head>\n    <meta name="robots" content="noindex, nofollow" />'
+  const injectPortalHtmlMeta = (html: string, pathname: string): string => {
+    let out = html;
+    const isAdmin = pathname === '/admin' || pathname.startsWith('/admin/');
+    const isMerchant = pathname === '/login' || pathname.startsWith('/login/');
+    const manifestHref = isAdmin
+      ? '/manifest-admin.webmanifest'
+      : isMerchant
+        ? '/manifest-merchant.webmanifest'
+        : '/manifest-public.webmanifest';
+
+    out = out.replace(
+      /<link\s+rel=["']manifest["'][^>]*>/i,
+      `<link rel="manifest" id="app-manifest-link" href="${manifestHref}" />`
     );
+
+    if (isAdmin && !/<meta\s+name=["']robots["']/i.test(out)) {
+      out = out.replace(
+        '<head>',
+        '<head>\n    <meta name="robots" content="noindex, nofollow" />'
+      );
+    }
+    return out;
   };
 
   if (process.env.NODE_ENV !== 'production') {
@@ -1471,20 +1584,19 @@ async function startServer() {
       appType: 'spa',
     });
 
-    app.get(['/admin', '/admin/*'], async (req, res, next) => {
+    app.get(['/admin', '/admin/*', '/login', '/login/*', '/status', '/docs', '/docs/*'], async (req, res, next) => {
       if (req.path.includes('.') || req.path.startsWith('/@')) {
         next();
         return;
       }
       try {
         const rawHtml = fs.readFileSync(path.resolve(__dirname, 'index.html'), 'utf8');
-        const withNoindex = injectAdminNoindexMeta(rawHtml);
-        const transformed = await vite.transformIndexHtml(req.originalUrl, withNoindex);
-        res
-          .status(200)
-          .setHeader('Content-Type', 'text/html')
-          .setHeader('X-Robots-Tag', 'noindex, nofollow')
-          .end(transformed);
+        const withPortalMeta = injectPortalHtmlMeta(rawHtml, req.path);
+        const transformed = await vite.transformIndexHtml(req.originalUrl, withPortalMeta);
+        if (req.path === '/admin' || req.path.startsWith('/admin/')) {
+          res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+        }
+        res.status(200).setHeader('Content-Type', 'text/html').end(transformed);
       } catch (err) {
         next(err);
       }
@@ -1494,16 +1606,13 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get(['/admin', '/admin/*'], (_req, res) => {
+    app.get('*', (req, res) => {
       const rawHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
-      res
-        .status(200)
-        .setHeader('Content-Type', 'text/html')
-        .setHeader('X-Robots-Tag', 'noindex, nofollow')
-        .send(injectAdminNoindexMeta(rawHtml));
-    });
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      const withPortalMeta = injectPortalHtmlMeta(rawHtml, req.path);
+      if (req.path === '/admin' || req.path.startsWith('/admin/')) {
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      }
+      res.status(200).setHeader('Content-Type', 'text/html').send(withPortalMeta);
     });
   }
 

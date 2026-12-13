@@ -64,6 +64,17 @@ service cloud.firestore {
         get(/databases/$(database)/documents/serverMeta/serviceIdentity).data.serviceUid == request.auth.uid;
     }
 
+    function isActiveStaff() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/adminStaff/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/adminStaff/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function hasStaffPerm(perm) {
+      return isActiveStaff() &&
+        get(/databases/$(database)/documents/adminStaff/$(request.auth.uid)).data.permissions[perm] == true;
+    }
+
     function isActiveUser(userId) {
       return exists(/databases/$(database)/documents/users/$(userId)) &&
         get(/databases/$(database)/documents/users/$(userId)).data.isActive == true;
@@ -230,7 +241,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'simNumber', 'operator', 'totalSmsBought',
-          'sentSmsCount', 'expiryDate', 'createdBy', 'createdAt'
+          'sentSmsCount', 'expiryDate', 'pricePaidBdt', 'boughtDate',
+          'boughtFromNote', 'costUpdatedAt', 'createdBy', 'createdAt'
         ]) &&
         data.simNumber is string && data.simNumber.size() >= 11 && data.simNumber.size() <= 15 &&
         data.simNumber.matches('^(\\+?88)?01[3-9][0-9]{8}$') &&
@@ -238,6 +250,10 @@ service cloud.firestore {
         data.totalSmsBought is int && data.totalSmsBought > 0 && data.totalSmsBought <= 10000000 &&
         data.sentSmsCount is int && data.sentSmsCount >= 0 && data.sentSmsCount <= data.totalSmsBought &&
         data.expiryDate is string && data.expiryDate.size() == 10 && data.expiryDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        (!('pricePaidBdt' in data) || data.pricePaidBdt == null || (data.pricePaidBdt is number && data.pricePaidBdt >= 0 && data.pricePaidBdt <= 10000000)) &&
+        (!('boughtDate' in data) || data.boughtDate == null || (data.boughtDate is string && data.boughtDate.size() == 10 && data.boughtDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))) &&
+        (!('boughtFromNote' in data) || data.boughtFromNote == null || (data.boughtFromNote is string && data.boughtFromNote.size() <= 160)) &&
+        (!('costUpdatedAt' in data) || data.costUpdatedAt == null || data.costUpdatedAt is timestamp) &&
         data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
         data.createdAt is timestamp;
     }
@@ -365,8 +381,14 @@ service cloud.firestore {
 
     // 1. Users (strict PII & per-customer isolation)
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin() || isActiveGatewayDevice() || isBackendService());
-      allow list: if isAdmin() || isBackendService();
+      allow get: if isValidId(userId) && (
+        isOwner(userId) || isAdmin() || isActiveGatewayDevice() || isBackendService() ||
+        hasStaffPerm('viewCustomers') || hasStaffPerm('viewReports') || hasStaffPerm('viewProfitCost') ||
+        hasStaffPerm('viewDashboard') || hasStaffPerm('replySupportTickets')
+      );
+      allow list: if isAdmin() || isBackendService() ||
+        hasStaffPerm('viewCustomers') || hasStaffPerm('viewReports') || hasStaffPerm('viewProfitCost') ||
+        hasStaffPerm('viewDashboard') || hasStaffPerm('replySupportTickets');
 
       allow create: if isValidId(userId) &&
         isOwner(userId) &&
@@ -447,12 +469,12 @@ service cloud.firestore {
       allow list: if true;
 
       allow create: if isValidId(planId) &&
-        isAdmin() &&
+        (isAdmin() || isBackendService()) &&
         isValidPlan(incoming(), planId) &&
         incoming().updatedAt == request.time;
 
       allow update: if isValidId(planId) &&
-        isAdmin() &&
+        (isAdmin() || isBackendService()) &&
         isValidPlan(incoming(), planId) &&
         incoming().id == existing().id &&
         incoming().diff(existing()).affectedKeys().hasOnly([
@@ -521,10 +543,12 @@ service cloud.firestore {
     // 4b. Unified PayVerify Purchases (written exclusively by trusted backend service)
     match /purchases/{purchaseId} {
       allow get: if isValidId(purchaseId) && isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+        existing().userId == request.auth.uid || isAdmin() || isBackendService() ||
+        hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost')
       );
       allow list: if isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+        existing().userId == request.auth.uid || isAdmin() || isBackendService() ||
+        hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost')
       );
       allow create, update: if isValidId(purchaseId) && isBackendService();
       allow delete: if false;
@@ -536,18 +560,18 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // 4d. Payment Audit Log (immutable; Super Admin reads, backend creates on manual mark-as-paid)
+    // 4d. Payment Audit Log (immutable; Super Admin & permitted staff read, backend creates on manual mark-as-paid)
     match /paymentAudits/{auditId} {
-      allow get: if isValidId(auditId) && (isAdmin() || isBackendService());
-      allow list: if isAdmin() || isBackendService();
+      allow get: if isValidId(auditId) && (isAdmin() || isBackendService() || hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost'));
+      allow list: if isAdmin() || isBackendService() || hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost');
       allow create: if isValidId(auditId) && isBackendService();
       allow update, delete: if false;
     }
 
-    // 4e. Webhook Rejections Log (Super Admin reads, backend writes without leaking secrets)
+    // 4e. Webhook Rejections Log (Super Admin & permitted staff read, backend writes without leaking secrets)
     match /webhookRejections/{rejectionId} {
-      allow get: if isValidId(rejectionId) && (isAdmin() || isBackendService());
-      allow list: if isAdmin() || isBackendService();
+      allow get: if isValidId(rejectionId) && (isAdmin() || isBackendService() || hasStaffPerm('viewPayments'));
+      allow list: if isAdmin() || isBackendService() || hasStaffPerm('viewPayments');
       allow create: if isValidId(rejectionId) && isBackendService();
       allow update, delete: if false;
     }
@@ -596,7 +620,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 5d. Customer Delivery Webhook Attempt Logs (owner + admin read; backend writes)
+    // 5d. Customer Delivery Webhook Attempt Logs (owner + admin read; backend writes & state updates)
     match /customerWebhookLogs/{logId} {
       allow get: if isValidId(logId) && isSignedIn() && (
         existing().userId == request.auth.uid || isAdmin() || isBackendService()
@@ -604,8 +628,8 @@ service cloud.firestore {
       allow list: if isSignedIn() && (
         existing().userId == request.auth.uid || isAdmin() || isBackendService()
       );
-      allow create: if isValidId(logId) && isBackendService();
-      allow update, delete: if false;
+      allow create, update: if isValidId(logId) && isBackendService();
+      allow delete: if false;
     }
 
     // 6. Websites (strict per-customer isolation + rechargeToken rotation)
@@ -639,13 +663,15 @@ service cloud.firestore {
       allow delete: if isValidId(websiteId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
     }
 
-    // 7. Messages / Queue (strict per-customer isolation + Super Admin + active gateway phone + backend API)
+    // 7. Messages / Queue (strict per-customer isolation + Super Admin + permitted staff + active gateway phone + backend API)
     match /messages/{messageId} {
       allow get: if isValidId(messageId) && isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isActiveGatewayDevice() || isBackendService()
+        existing().userId == request.auth.uid || isAdmin() || isActiveGatewayDevice() || isBackendService() ||
+        hasStaffPerm('viewReports') || hasStaffPerm('viewDashboard') || hasStaffPerm('viewProfitCost') || hasStaffPerm('viewCustomers')
       );
       allow list: if isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isActiveGatewayDevice() || isBackendService()
+        existing().userId == request.auth.uid || isAdmin() || isActiveGatewayDevice() || isBackendService() ||
+        hasStaffPerm('viewReports') || hasStaffPerm('viewDashboard') || hasStaffPerm('viewProfitCost') || hasStaffPerm('viewCustomers')
       );
 
       allow create: if isValidId(messageId) &&
@@ -714,38 +740,43 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 8. SIM Stock (Super Admin ONLY)
+    // 8. SIM Stock (Super Admin + backend service; permitted staff read-only)
     match /simStock/{stockId} {
-      allow get: if isValidId(stockId) && isAdmin();
-      allow list: if isAdmin();
+      allow get: if isValidId(stockId) && (
+        isAdmin() || isBackendService() ||
+        hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard')
+      );
+      allow list: if isAdmin() || isBackendService() ||
+        hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard');
 
       allow create: if isValidId(stockId) &&
-        isAdmin() &&
+        (isAdmin() || isBackendService()) &&
         isValidSimStockEntry(incoming()) &&
-        incoming().createdBy == request.auth.uid &&
         incoming().sentSmsCount == 0 &&
         incoming().createdAt == request.time;
 
       allow update: if isValidId(stockId) &&
-        isAdmin() &&
+        (isAdmin() || isBackendService()) &&
         isValidSimStockEntry(incoming()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['totalSmsBought', 'sentSmsCount', 'expiryDate']);
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'totalSmsBought', 'sentSmsCount', 'expiryDate',
+          'pricePaidBdt', 'boughtDate', 'boughtFromNote', 'costUpdatedAt'
+        ]);
 
-      allow delete: if isValidId(stockId) && isAdmin();
+      allow delete: if isValidId(stockId) && (isAdmin() || isBackendService());
     }
 
     // 9. Pairing Codes
     match /pairingCodes/{pairingToken} {
       allow get: if isValidId(pairingToken) && isSignedIn();
-      allow list: if isAdmin();
+      allow list: if isAdmin() || isBackendService();
 
       allow create: if isValidId(pairingToken) &&
-        isAdmin() &&
+        (isAdmin() || isBackendService()) &&
         isValidPairingCode(incoming()) &&
         incoming().status == 'active' &&
-        incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
@@ -759,7 +790,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           (
-            isAdmin() &&
+            (isAdmin() || isBackendService()) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           ) ||
           (
@@ -777,8 +808,14 @@ service cloud.firestore {
 
     // 10. Gateway Devices
     match /gatewayDevices/{deviceUid} {
-      allow get: if isValidId(deviceUid) && (isAdmin() || isOwner(deviceUid) || isBackendService());
-      allow list: if isAdmin() || isBackendService();
+      allow get: if isValidId(deviceUid) && (
+        isAdmin() || isOwner(deviceUid) || isBackendService() ||
+        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('remotePhoneCommands') ||
+        hasStaffPerm('pairDisconnectPhone') || hasStaffPerm('viewDashboard')
+      );
+      allow list: if isAdmin() || isBackendService() ||
+        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('remotePhoneCommands') ||
+        hasStaffPerm('pairDisconnectPhone') || hasStaffPerm('viewDashboard');
 
       allow create: if isValidId(deviceUid) &&
         isOwner(deviceUid) &&
@@ -822,6 +859,7 @@ service cloud.firestore {
           (
             isBackendService() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'paused', 'deviceName',
               'remotePaused', 'remotePauseUpdatedAt',
               'licenceId', 'licenceEdition', 'licenceStatus', 'licenceExpiryIso', 'deviceFingerprint',
               'lastSeenAt', 'updatedAt'
@@ -834,16 +872,20 @@ service cloud.firestore {
 
     // 11. Gateway Alerts
     match /gatewayAlerts/{alertId} {
-      allow get: if isValidId(alertId) && isAdmin();
-      allow list: if isAdmin();
+      allow get: if isValidId(alertId) && (
+        isAdmin() || isBackendService() ||
+        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard')
+      );
+      allow list: if isAdmin() || isBackendService() ||
+        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard');
 
       allow create: if isValidId(alertId) &&
-        (isActiveGatewayDevice() || isAdmin()) &&
+        (isActiveGatewayDevice() || isAdmin() || isBackendService()) &&
         isValidGatewayAlert(incoming()) &&
         incoming().createdAt == request.time;
 
       allow update: if false;
-      allow delete: if isValidId(alertId) && isAdmin();
+      allow delete: if isValidId(alertId) && (isAdmin() || isBackendService());
     }
 
     // 12. Settings
@@ -871,9 +913,10 @@ service cloud.firestore {
     }
 
     match /settings/simAlerts {
-      allow get: if isAdmin() || isActiveGatewayDevice() || isBackendService();
+      allow get: if isAdmin() || isActiveGatewayDevice() || isBackendService() ||
+        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard');
       allow list: if false;
-      allow create, update: if isAdmin() &&
+      allow create, update: if (isAdmin() || isBackendService()) &&
         isValidSimAlertSettings(incoming()) &&
         incoming().updatedAt == request.time;
       allow delete: if false;
@@ -931,10 +974,14 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // 15. Prompt 04: Gateway Phone Remote Control Commands (Super Admin + Backend ONLY)
+    // 15. Prompt 04: Gateway Phone Remote Control Commands (Super Admin + permitted staff read; backend writes)
     match /gatewayCommands/{commandId} {
-      allow get: if isValidId(commandId) && (isAdmin() || isBackendService());
-      allow list: if isAdmin() || isBackendService();
+      allow get: if isValidId(commandId) && (
+        isAdmin() || isBackendService() ||
+        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('remotePhoneCommands') || hasStaffPerm('pairDisconnectPhone')
+      );
+      allow list: if isAdmin() || isBackendService() ||
+        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('remotePhoneCommands') || hasStaffPerm('pairDisconnectPhone');
       allow create, update: if isValidId(commandId) && isBackendService();
       allow delete: if false;
     }
@@ -1049,13 +1096,15 @@ service cloud.firestore {
       );
     }
 
-    // Campaigns: strict owner/admin read, backend-only transactional writes (wallet & schedule safety)
+    // Campaigns: strict owner/admin/permitted staff read, backend-only transactional writes (wallet & schedule safety)
     match /campaigns/{campaignId} {
       allow get: if isValidId(campaignId) && isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+        existing().userId == request.auth.uid || isAdmin() || isBackendService() ||
+        hasStaffPerm('campaignApproval') || hasStaffPerm('viewReports')
       );
       allow list: if isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+        existing().userId == request.auth.uid || isAdmin() || isBackendService() ||
+        hasStaffPerm('campaignApproval') || hasStaffPerm('viewReports')
       );
       allow create, update: if isValidId(campaignId) && isBackendService();
       allow delete: if false;
@@ -1063,14 +1112,18 @@ service cloud.firestore {
 
     // Owner proactive alerts + configurable thresholds
     match /ownerAlerts/{alertId} {
-      allow get: if isValidId(alertId) && (isAdmin() || isBackendService());
-      allow list: if isAdmin() || isBackendService();
+      allow get: if isValidId(alertId) && (
+        isAdmin() || isBackendService() ||
+        hasStaffPerm('viewDashboard') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('campaignApproval')
+      );
+      allow list: if isAdmin() || isBackendService() ||
+        hasStaffPerm('viewDashboard') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('campaignApproval');
       allow create, update: if isValidId(alertId) && isBackendService();
       allow delete: if false;
     }
 
     match /settings/ownerAlertRules {
-      allow get: if isAdmin() || isBackendService();
+      allow get: if isAdmin() || isBackendService() || hasStaffPerm('viewDashboard');
       allow list: if false;
       allow create, update: if isBackendService();
       allow delete: if false;
@@ -1096,9 +1149,9 @@ service cloud.firestore {
     // 17. Prompt 08: Abuse Protection, Customer Notifications & Support Tickets
     // =========================================================================
 
-    // Global Abuse Settings (contains blockedWords — STRICTLY Admin & Backend ONLY)
+    // Global Abuse Settings (contains blockedWords — Admin, backend, or permitted staff)
     match /settings/abuseProtection {
-      allow get: if isAdmin() || isBackendService();
+      allow get: if isAdmin() || isBackendService() || hasStaffPerm('manageBlockedWordsOptOut') || hasStaffPerm('campaignApproval');
       allow list: if false;
       allow create, update: if isBackendService();
       allow delete: if false;
@@ -1106,16 +1159,20 @@ service cloud.firestore {
 
     // Per-Customer Abuse Limits & Suspension State
     match /customerAbuseLimits/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin() || isBackendService());
-      allow list: if isAdmin() || isBackendService();
+      allow get: if isValidId(userId) && (
+        isOwner(userId) || isAdmin() || isBackendService() ||
+        hasStaffPerm('viewCustomers') || hasStaffPerm('manageBlockedWordsOptOut')
+      );
+      allow list: if isAdmin() || isBackendService() ||
+        hasStaffPerm('viewCustomers') || hasStaffPerm('manageBlockedWordsOptOut');
       allow create, update: if isValidId(userId) && isBackendService();
       allow delete: if false;
     }
 
-    // Global Complaint-Based Opt-Out List (STRICTLY Admin & Backend ONLY — never customer readable)
+    // Global Complaint-Based Opt-Out List (Admin, backend, or permitted staff ONLY — never customer readable)
     match /globalOptOuts/{entryId} {
-      allow get: if isValidId(entryId) && (isAdmin() || isBackendService());
-      allow list: if isAdmin() || isBackendService();
+      allow get: if isValidId(entryId) && (isAdmin() || isBackendService() || hasStaffPerm('manageBlockedWordsOptOut'));
+      allow list: if isAdmin() || isBackendService() || hasStaffPerm('manageBlockedWordsOptOut');
       allow create, update, delete: if isValidId(entryId) && isBackendService();
     }
 
@@ -1143,10 +1200,10 @@ service cloud.firestore {
     // Support Tickets (strict per-customer isolation; backend handles creation/replies/reopen rules)
     match /supportTickets/{ticketId} {
       allow get: if isValidId(ticketId) && isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+        existing().userId == request.auth.uid || isAdmin() || isBackendService() || hasStaffPerm('replySupportTickets')
       );
       allow list: if isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+        existing().userId == request.auth.uid || isAdmin() || isBackendService() || hasStaffPerm('replySupportTickets')
       );
       allow create, update: if isValidId(ticketId) && isBackendService();
       allow delete: if false;
@@ -1155,23 +1212,197 @@ service cloud.firestore {
         allow get: if isValidId(ticketId) && isValidId(messageId) && isSignedIn() && (
           get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.userId == request.auth.uid ||
           isAdmin() ||
-          isBackendService()
+          isBackendService() ||
+          hasStaffPerm('replySupportTickets')
         );
         allow list: if isValidId(ticketId) && isSignedIn() && (
           get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.userId == request.auth.uid ||
           isAdmin() ||
-          isBackendService()
+          isBackendService() ||
+          hasStaffPerm('replySupportTickets')
         );
         allow create: if isValidId(ticketId) && isValidId(messageId) && isBackendService();
         allow update, delete: if false;
       }
     }
 
-    // Support Internal Notes (STRICTLY Super Admin + Backend ONLY — isolated from customers!)
+    // Support Internal Notes (Admin, backend, or support staff ONLY — strictly isolated from customers!)
     match /supportInternalNotes/{noteId} {
-      allow get: if isValidId(noteId) && (isAdmin() || isBackendService());
-      allow list: if isAdmin() || isBackendService();
+      allow get: if isValidId(noteId) && (isAdmin() || isBackendService() || hasStaffPerm('replySupportTickets'));
+      allow list: if isAdmin() || isBackendService() || hasStaffPerm('replySupportTickets');
       allow create, update, delete: if isValidId(noteId) && isBackendService();
+    }
+
+    // =========================================================================
+    // 18. Prompt 09: Admin Staff Accounts, Single-Use Invites & Pending Phone Bundles
+    // =========================================================================
+
+    // Admin Staff Accounts (Owner + Backend full; staff can only read their own doc)
+    match /adminStaff/{staffId} {
+      allow get: if isValidId(staffId) && (isAdmin() || isBackendService() || isOwner(staffId));
+      allow list: if isAdmin() || isBackendService();
+      allow create, update, delete: if isValidId(staffId) && isBackendService();
+    }
+
+    // Single-Use Staff Invite Tokens (Strictly Backend ONLY)
+    match /staffInvites/{tokenHash} {
+      allow read, write: if isValidId(tokenHash) && isBackendService();
+    }
+
+    // Phone-Reported SIM Bundles awaiting confirmation before entering simStock
+    match /pendingPhoneBundles/{bundleId} {
+      allow get: if isValidId(bundleId) && (
+        isAdmin() || isBackendService() ||
+        hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones')
+      );
+      allow list: if isAdmin() || isBackendService() ||
+        hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones');
+      allow create, update, delete: if isValidId(bundleId) && isBackendService();
+    }
+
+    // =========================================================================
+    // 19. Prompt 10: Per-Account Theme, Language & Accessibility Preferences
+    // =========================================================================
+    function isValidUserPreferences(data) {
+      return data.keys().hasAll([
+          'theme', 'language', 'textSize', 'highContrast', 'reduceMotion', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'theme', 'language', 'textSize', 'highContrast', 'reduceMotion', 'updatedAt'
+        ]) &&
+        (data.theme == 'system' || data.theme == 'light' || data.theme == 'dark') &&
+        (data.language == 'bn' || data.language == 'en') &&
+        (data.textSize == 'sm' || data.textSize == 'md' || data.textSize == 'lg' || data.textSize == 'xl') &&
+        data.highContrast is bool &&
+        data.reduceMotion is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    match /userPreferences/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create, update: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserPreferences(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 20. Prompt 11: Account Security, 2FA, Sessions, Backup, Maintenance & Health
+    // =========================================================================
+
+    match /settings/security {
+      allow get: if isAdmin() || isBackendService();
+      allow list: if false;
+      allow create, update: if isBackendService();
+      allow delete: if false;
+    }
+
+    match /settings/securitySecrets {
+      allow read, write: if isBackendService();
+    }
+
+    match /settings/maintenance {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isBackendService();
+      allow delete: if false;
+    }
+
+    match /settings/backupMeta {
+      allow get: if isAdmin() || isBackendService() || hasStaffPerm('viewDashboard');
+      allow list: if false;
+      allow create, update: if isBackendService();
+      allow delete: if false;
+    }
+
+    match /serverMeta/healthCheck {
+      allow read, write: if isBackendService();
+    }
+
+    // Login rate/lockout guards — strictly Backend ONLY (never exposes email existence)
+    match /loginGuards/{guardId} {
+      allow read, write: if isValidId(guardId) && isBackendService();
+    }
+
+    // TOTP 2FA secrets & hashed recovery codes — strictly Backend ONLY
+    match /userSecurity/{userId} {
+      allow read, write: if isValidId(userId) && isBackendService();
+    }
+
+    // Active sessions — user reads own sessions, owner/backend reads all, backend writes
+    match /userSessions/{sessionId} {
+      allow get: if isValidId(sessionId) && isSignedIn() && (
+        existing().uid == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().uid == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow create, update, delete: if isValidId(sessionId) && isBackendService();
+    }
+
+    // Customer account deletion / anonymisation requests
+    match /dataDeletionRequests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+      );
+      allow create, update, delete: if isValidId(requestId) && isBackendService();
+    }
+
+    // =========================================================================
+    // 21. Prompt 12: Developer Sandbox, Playground History, Usage & Docs CMS
+    // =========================================================================
+
+    // Sandbox API Keys (sxb_test_...) — strictly isolated from live apiKeys
+    match /sandboxKeys/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create, update: if isValidId(userId) && isBackendService();
+      allow delete: if false;
+    }
+
+    // Simulated Sandbox SMS Messages — strictly owning merchant + backend ONLY (never admin/staff readable!)
+    match /sandboxMessages/{messageId} {
+      allow get: if isValidId(messageId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isBackendService()
+      );
+      allow create, update, delete: if isValidId(messageId) && isBackendService();
+    }
+
+    // API Playground Call History (masked recipients only, NO message bodies) — strictly owning merchant + backend ONLY
+    match /playgroundHistory/{entryId} {
+      allow get: if isValidId(entryId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isBackendService()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isBackendService()
+      );
+      allow create, update, delete: if isValidId(entryId) && isBackendService();
+    }
+
+    // Per-customer Sandbox usage counts & Webhook pause metadata (no message bodies or raw phones)
+    match /customerSandboxUsage/{userId} {
+      allow get: if isValidId(userId) && (
+        isOwner(userId) || isAdmin() || isBackendService() || hasStaffPerm('viewCustomers')
+      );
+      allow list: if isAdmin() || isBackendService() || hasStaffPerm('viewCustomers');
+      allow create, update: if isValidId(userId) && isBackendService();
+      allow delete: if false;
+    }
+
+    // Owner-editable Developer Documentation Intro & Developer FAQs
+    match /settings/developerDocs {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isBackendService();
+      allow delete: if false;
     }
   }
 }

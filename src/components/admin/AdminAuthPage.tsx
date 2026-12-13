@@ -1,12 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, KeyRound, ShieldAlert, ShieldCheck } from 'lucide-react';
 import {
+  logAdminPortalAuthAttempt,
   loginGoogleOnly,
   loginOnlyCredentials,
   sendPortalPasswordResetEmail,
 } from '../../services/firestoreService';
+import {
+  botCheckApi,
+  loginPrecheckApi,
+  recordLoginFailureApi,
+} from '../../services/prompt11Service';
 import { BrandWordmark } from '../BrandWordmark';
 import { mapPortalAuthError } from '../MerchantAuthPage';
+import { OfflineBanner } from '../OfflineContext';
+import { QuickThemeLangControls } from '../PreferenceControls';
 
 interface AdminAuthPageProps {
   initialMode: 'login' | 'reset';
@@ -24,6 +32,8 @@ export function AdminAuthPage({
   const [mode, setMode] = useState<'login' | 'reset'>(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [honeypot, setHoneypot] = useState('');
+  const formLoadedAtRef = useRef<number>(Date.now());
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(externalError);
@@ -43,6 +53,7 @@ export function AdminAuthPage({
     setMode(next);
     setError(null);
     setResetSentNotice(null);
+    formLoadedAtRef.current = Date.now();
     onClearExternalError?.();
     onSyncModeUrl(next);
   };
@@ -56,15 +67,47 @@ export function AdminAuthPage({
 
     try {
       if (mode === 'reset') {
+        await botCheckApi({
+          website: honeypot,
+          formLoadedAtMs: formLoadedAtRef.current,
+        });
         await sendPortalPasswordResetEmail(email, 'admin');
         setResetSentNotice(
           'এই ইমেইলে অ্যাডমিন অ্যাকাউন্ট থাকলে পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে। রিসেটের পর /admin পেজে ফিরে আসুন।'
         );
       } else {
-        await loginOnlyCredentials(email, password);
+        await loginPrecheckApi({
+          email: email.trim(),
+          website: honeypot,
+          formLoadedAtMs: formLoadedAtRef.current,
+        });
+        try {
+          await loginOnlyCredentials(email, password);
+        } catch (loginErr) {
+          const rec = await recordLoginFailureApi({
+            email: email.trim(),
+            portal: 'admin',
+          });
+          const msg = rec.locked && rec.message ? rec.message : mapPortalAuthError(loginErr);
+          setError(msg);
+          void logAdminPortalAuthAttempt({
+            outcome: 'failed',
+            email: email.trim(),
+            reasonBn: msg,
+          });
+          return;
+        }
       }
     } catch (err) {
-      setError(mapPortalAuthError(err));
+      const msg = mapPortalAuthError(err);
+      setError(msg);
+      if (mode === 'login') {
+        void logAdminPortalAuthAttempt({
+          outcome: 'failed',
+          email: email.trim(),
+          reasonBn: msg,
+        });
+      }
     } finally {
       setSubmitting(false);
     }
@@ -79,7 +122,13 @@ export function AdminAuthPage({
     try {
       await loginGoogleOnly();
     } catch (err) {
-      setError(mapPortalAuthError(err));
+      const msg = mapPortalAuthError(err);
+      setError(msg);
+      void logAdminPortalAuthAttempt({
+        outcome: 'failed',
+        email: email.trim() || undefined,
+        reasonBn: msg,
+      });
     } finally {
       setSubmitting(false);
     }
@@ -93,7 +142,11 @@ export function AdminAuthPage({
       }}
       data-testid="admin-auth-page"
     >
-      <main className="max-w-md w-full mx-auto">
+      <div className="max-w-md w-full mx-auto mb-4 flex justify-end">
+        <QuickThemeLangControls variant="inverted" />
+      </div>
+      <main className="max-w-md w-full mx-auto space-y-4">
+        <OfflineBanner />
         <div className="card-surface p-6 sm:p-8 space-y-6 shadow-2xl">
           <div className="text-center space-y-3">
             <div className="flex justify-center">
@@ -109,17 +162,27 @@ export function AdminAuthPage({
 
             <div className="space-y-1">
               <h1 className="heading-bn text-2xl sm:text-[28px] font-bold text-[#1A2421]">
-                {mode === 'reset' ? 'অ্যাডমিন পাসওয়ার্ড রিসেট' : 'সুপার অ্যাডমিন লগইন'}
+                {mode === 'reset' ? 'অ্যাডমিন পাসওয়ার্ড রিসেট' : 'অ্যাডমিন পোর্টাল লগইন'}
               </h1>
               <p className="text-xs sm:text-sm text-[#5A6A65] leading-relaxed">
                 {mode === 'reset'
-                  ? 'অ্যাডমিন ইমেইল লিখুন — রিসেট লিংক পাঠানো হবে।'
-                  : 'সিস্টেম, গেটওয়ে ফোন ও নিরাপত্তা পরিচালনার নির্ধারিত পোর্টাল।'}
+                  ? 'অ্যাডমিন বা আমন্ত্রিত স্টাফ ইমেইল লিখুন — রিসেট লিংক পাঠানো হবে।'
+                  : 'মালিক ও আমন্ত্রিত অ্যাডমিন স্টাফদের নির্ধারিত পোর্টাল।'}
               </p>
             </div>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+            <input
+              type="text"
+              name="website"
+              tabIndex={-1}
+              autoComplete="off"
+              aria-hidden="true"
+              value={honeypot}
+              onChange={(e) => setHoneypot(e.target.value)}
+              className="sr-only"
+            />
             <div className="space-y-1.5">
               <label htmlFor="admin-email" className="block text-sm font-medium text-[#2A3A35]">
                 অ্যাডমিন ইমেইল

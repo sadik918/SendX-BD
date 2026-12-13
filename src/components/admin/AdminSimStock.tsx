@@ -1,37 +1,103 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Check, Lock, Pencil, Plus, Smartphone, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Lock,
+  Pencil,
+  Plus,
+  Smartphone,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { BD_OPERATORS, type BdOperator } from '../../config/appConfig';
 import {
-  addSimStockEntry,
-  deleteSimStockEntry,
-  saveSimAlertSettings,
+  adminAddSimStockApi,
+  adminConfirmPendingPhoneBundleApi,
+  adminDeleteSimStockApi,
+  adminDismissPendingPhoneBundleApi,
+  adminSaveSimAlertsApi,
+  adminUpdateSimStockApi,
+  subscribePendingPhoneBundles,
 } from '../../services/firestoreService';
-import type { SimAlertSettings, SimStockEntry } from '../../types/models';
-import { computeSimStockSummary, formatNumber } from '../../utils/smsUtils';
+import type {
+  AdminActorSession,
+  PendingPhoneBundleRecord,
+  SimAlertSettings,
+  SimStockEntry,
+} from '../../types/models';
+import { getDhakaYmd } from '../../utils/prompt09Rules';
+import { computeSimStockSummary, formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import { useOffline } from '../OfflineContext';
 
 interface AdminSimStockProps {
   adminUid: string;
+  actorSession?: AdminActorSession;
   entries: SimStockEntry[];
   alertSettings: SimAlertSettings;
   totalCreditsSold: number;
 }
 
+function formatUnitCostBn(entry: SimStockEntry): string {
+  if (
+    typeof entry.pricePaidBdt !== 'number' ||
+    !Number.isFinite(entry.pricePaidBdt) ||
+    entry.totalSmsBought <= 0
+  ) {
+    return 'দাম দেওয়া হয়নি';
+  }
+  const unit = entry.pricePaidBdt / entry.totalSmsBought;
+  return `৳${entry.pricePaidBdt.toLocaleString('en-US')} (৳${unit.toFixed(3)}/SMS)`;
+}
+
 export function AdminSimStock({
-  adminUid,
+  actorSession,
   entries,
   alertSettings,
   totalCreditsSold,
 }: AdminSimStockProps) {
+  const { isOnline, getBlockedMessage } = useOffline();
+  const isOwner = actorSession ? actorSession.isOwner : true;
+
+  // Pending phone-reported bundles awaiting manual confirmation
+  const [pendingBundles, setPendingBundles] = useState<PendingPhoneBundleRecord[]>([]);
+  const [confirmTarget, setConfirmTarget] = useState<PendingPhoneBundleRecord | null>(null);
+  const [confirmSms, setConfirmSms] = useState('');
+  const [confirmExpiry, setConfirmExpiry] = useState('');
+  const [confirmPrice, setConfirmPrice] = useState('');
+  const [confirmBoughtDate, setConfirmBoughtDate] = useState(() => getDhakaYmd());
+  const [confirmNote, setConfirmNote] = useState('');
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [confirmErr, setConfirmErr] = useState<string | null>(null);
+
+  // Add bundle modal
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [simNumber, setSimNumber] = useState('');
   const [operator, setOperator] = useState<BdOperator>('Robi');
   const [totalSmsBought, setTotalSmsBought] = useState('');
   const [expiryDate, setExpiryDate] = useState('');
+  const [pricePaidBdt, setPricePaidBdt] = useState('');
+  const [boughtDate, setBoughtDate] = useState(() => getDhakaYmd());
+  const [boughtFromNote, setBoughtFromNote] = useState('');
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
 
-  // Alert settings state
+  // Edit bundle & cost modal
+  const [editTarget, setEditTarget] = useState<SimStockEntry | null>(null);
+  const [editTotalSms, setEditTotalSms] = useState('');
+  const [editSentSms, setEditSentSms] = useState('');
+  const [editExpiry, setEditExpiry] = useState('');
+  const [editPrice, setEditPrice] = useState('');
+  const [editBoughtDate, setEditBoughtDate] = useState('');
+  const [editNote, setEditNote] = useState('');
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+
+  const [actionNotice, setActionNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Alert settings state (Owner-only edit)
   const [editingSettings, setEditingSettings] = useState(false);
   const [thHigh, setThHigh] = useState(String(alertSettings.thresholdHigh));
   const [thMed, setThMed] = useState(String(alertSettings.thresholdMedium));
@@ -40,6 +106,11 @@ export function AdminSimStock({
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
   const [settingsErr, setSettingsErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    const unsub = subscribePendingPhoneBundles(setPendingBundles);
+    return unsub;
+  }, []);
 
   useEffect(() => {
     if (!editingSettings) {
@@ -52,26 +123,162 @@ export function AdminSimStock({
 
   const summary = computeSimStockSummary(entries, totalCreditsSold, alertSettings);
 
+  const parseOptionalPrice = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return Number(n.toFixed(2));
+  };
+
   const handleAddBundle = async (e: React.FormEvent) => {
     e.preventDefault();
     setAddError(null);
+    if (!isOnline) {
+      setAddError(getBlockedMessage());
+      return;
+    }
     setAdding(true);
     try {
-      await addSimStockEntry({
-        adminUid,
+      const res = await adminAddSimStockApi({
         simNumber,
         operator,
         totalSmsBought: Number(totalSmsBought),
         expiryDate,
+        pricePaidBdt: parseOptionalPrice(pricePaidBdt),
+        boughtDate: boughtDate.trim() || null,
+        boughtFromNote: boughtFromNote.trim() || null,
       });
       setSimNumber('');
       setTotalSmsBought('');
       setExpiryDate('');
+      setPricePaidBdt('');
+      setBoughtDate(getDhakaYmd());
+      setBoughtFromNote('');
       setAddModalOpen(false);
+      setActionNotice({ ok: true, text: res.message });
     } catch (err) {
       setAddError(err instanceof Error ? err.message : 'SIM স্টক যোগ করা যায়নি।');
     } finally {
       setAdding(false);
+    }
+  };
+
+  const openEditModal = (entry: SimStockEntry) => {
+    setEditTarget(entry);
+    setEditTotalSms(String(entry.totalSmsBought));
+    setEditSentSms(String(entry.sentSmsCount));
+    setEditExpiry(entry.expiryDate);
+    setEditPrice(
+      typeof entry.pricePaidBdt === 'number' && Number.isFinite(entry.pricePaidBdt)
+        ? String(entry.pricePaidBdt)
+        : ''
+    );
+    setEditBoughtDate(entry.boughtDate || getDhakaYmd());
+    setEditNote(entry.boughtFromNote || '');
+    setEditError(null);
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTarget) return;
+    setEditError(null);
+    if (!isOnline) {
+      setEditError(getBlockedMessage());
+      return;
+    }
+    setEditSaving(true);
+    try {
+      const res = await adminUpdateSimStockApi(editTarget.id, {
+        totalSmsBought: Number(editTotalSms),
+        sentSmsCount: Number(editSentSms),
+        expiryDate: editExpiry,
+        pricePaidBdt: parseOptionalPrice(editPrice),
+        boughtDate: editBoughtDate.trim() || null,
+        boughtFromNote: editNote.trim() || null,
+      });
+      setEditTarget(null);
+      setActionNotice({ ok: true, text: res.message });
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'SIM বান্ডেল আপডেট করা যায়নি।');
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const handleDeleteEntry = async (entry: SimStockEntry) => {
+    if (!isOnline) {
+      setActionNotice({ ok: false, text: getBlockedMessage() });
+      return;
+    }
+    setBusyId(entry.id);
+    setActionNotice(null);
+    try {
+      const res = await adminDeleteSimStockApi(entry.id);
+      setActionNotice({ ok: true, text: res.message });
+    } catch (err) {
+      setActionNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'বান্ডেল মুছে ফেলা যায়নি।',
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openConfirmPendingModal = (b: PendingPhoneBundleRecord) => {
+    setConfirmTarget(b);
+    setConfirmSms(String(b.totalSmsBought));
+    setConfirmExpiry(b.expiryDate || '');
+    setConfirmPrice(
+      typeof b.pricePaidBdt === 'number' && Number.isFinite(b.pricePaidBdt)
+        ? String(b.pricePaidBdt)
+        : ''
+    );
+    setConfirmBoughtDate(b.boughtDate || getDhakaYmd());
+    setConfirmNote(b.note || `ফোন রিপোর্ট (${b.deviceName})`);
+    setConfirmErr(null);
+  };
+
+  const handleConfirmPendingBundle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!confirmTarget) return;
+    setConfirmErr(null);
+    if (!isOnline) {
+      setConfirmErr(getBlockedMessage());
+      return;
+    }
+    setConfirmBusy(true);
+    try {
+      const res = await adminConfirmPendingPhoneBundleApi(confirmTarget.id, {
+        totalSmsBought: Number(confirmSms),
+        expiryDate: confirmExpiry,
+        pricePaidBdt: parseOptionalPrice(confirmPrice),
+        boughtDate: confirmBoughtDate.trim() || null,
+        boughtFromNote: confirmNote.trim() || null,
+      });
+      setConfirmTarget(null);
+      setActionNotice({ ok: true, text: res.message });
+    } catch (err) {
+      setConfirmErr(err instanceof Error ? err.message : 'বান্ডেল নিশ্চিত করা যায়নি।');
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  const handleDismissPendingBundle = async (bundleId: string) => {
+    setBusyId(bundleId);
+    setActionNotice(null);
+    try {
+      const res = await adminDismissPendingPhoneBundleApi(bundleId);
+      setActionNotice({ ok: true, text: res.message });
+    } catch (err) {
+      setActionNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'রিপোর্ট বাতিল করা যায়নি।',
+      });
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -81,14 +288,14 @@ export function AdminSimStock({
     setSettingsMsg(null);
     setSavingSettings(true);
     try {
-      await saveSimAlertSettings({
+      const res = await adminSaveSimAlertsApi({
         thresholdHigh: Number(thHigh),
         thresholdMedium: Number(thMed),
         thresholdLow: Number(thLow),
         hardStopOnEmptyStock: hardStop,
       });
       setEditingSettings(false);
-      setSettingsMsg('অ্যালার্ট সেটিংস সংরক্ষিত হয়েছে।');
+      setSettingsMsg(res.message);
     } catch (err) {
       setSettingsErr(err instanceof Error ? err.message : 'সেটিংস সংরক্ষণ করা যায়নি।');
     } finally {
@@ -97,13 +304,14 @@ export function AdminSimStock({
   };
 
   const handleToggleHardStop = async () => {
+    if (!isOwner) return;
     const nextVal = !hardStop;
     setHardStop(nextVal);
     setSettingsErr(null);
     setSettingsMsg(null);
     setSavingSettings(true);
     try {
-      await saveSimAlertSettings({
+      await adminSaveSimAlertsApi({
         thresholdHigh: Number(thHigh),
         thresholdMedium: Number(thMed),
         thresholdLow: Number(thLow),
@@ -125,11 +333,12 @@ export function AdminSimStock({
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">SIM স্টক</h1>
+        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">SIM স্টক ও বান্ডেল খরচ</h1>
         <button
           type="button"
           onClick={() => {
             setAddError(null);
+            setBoughtDate(getDhakaYmd());
             setAddModalOpen(true);
           }}
           className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center gap-2 hover:bg-[#0B564A] transition-colors cursor-pointer"
@@ -138,6 +347,91 @@ export function AdminSimStock({
           বান্ডেল যোগ করুন
         </button>
       </div>
+
+      {actionNotice && (
+        <div
+          role={actionNotice.ok ? 'status' : 'alert'}
+          className={`rounded-[16px] px-4 py-3 text-sm border flex items-center justify-between gap-2 ${
+            actionNotice.ok
+              ? 'bg-[#EEF6F4] border-[#BBDAD3] text-[#0E6B5C]'
+              : 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
+          }`}
+        >
+          <span>{actionNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setActionNotice(null)}
+            className="p-1 rounded-lg hover:bg-white/60 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Pending Phone-Reported Bundles Awaiting Confirmation */}
+      {pendingBundles.length > 0 && (
+        <div className="card-surface p-5 border-2 border-[#E9A426] bg-[#FFFDF7] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-5 h-5 text-[#E9A426]" />
+              <h2 className="text-base font-bold text-[#7A4F00]">
+                গেটওয়ে ফোন থেকে প্রাপ্ত নতুন বান্ডেল ({formatNumber(pendingBundles.length)}টি নিশ্চিতকরণ বাকি)
+              </h2>
+            </div>
+            <span className="text-xs text-[#6B4A0D]">
+              নিশ্চিত না করা পর্যন্ত এগুলো স্টক বা লাভের হিসাবে যোগ হবে না
+            </span>
+          </div>
+
+          <div className="divide-y divide-[#F0E3C6]">
+            {pendingBundles.map((b) => (
+              <div
+                key={b.id}
+                className="py-3 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="space-y-0.5 text-sm">
+                  <div className="font-bold text-[#122622]">
+                    {b.operator} · <span className="font-mono">{b.simNumber}</span> ·{' '}
+                    <span className="text-[#0E6B5C] tabular-nums">
+                      {formatNumber(b.totalSmsBought)} SMS
+                    </span>
+                    {typeof b.pricePaidBdt === 'number' && (
+                      <span className="ml-1.5 text-xs text-[#7A4F00]">
+                        (দাম: ৳{b.pricePaidBdt.toLocaleString('en-US')})
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs text-[#5A6A65] tabular-nums">
+                    ফোন: {b.deviceName}
+                    {b.expiryDate ? ` · মেয়াদ: ${b.expiryDate}` : ''}
+                    {' · '}
+                    {formatDateTime(b.reportedAt)}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busyId === b.id}
+                    onClick={() => openConfirmPendingModal(b)}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#0E6B5C] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#0B564A] cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    যাচাই ও যোগ করুন
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyId === b.id}
+                    onClick={() => void handleDismissPendingBundle(b.id)}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[#DFD8CC] bg-white text-xs font-semibold text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
+                  >
+                    বাতিল
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -173,7 +467,8 @@ export function AdminSimStock({
         >
           <AlertTriangle className="w-5 h-5 text-[#E9A426] shrink-0 mt-0.5" />
           <p className="leading-relaxed">
-            সতর্কতা: গ্রাহকদের বিক্রি করা ক্রেডিট ({formatNumber(totalCreditsSold)} SMS) বর্তমান SIM স্টকের ({formatNumber(summary.remaining)} SMS) চেয়ে{' '}
+            সতর্কতা: গ্রাহকদের বিক্রি করা ক্রেডিট ({formatNumber(totalCreditsSold)} SMS) বর্তমান SIM স্টকের (
+            {formatNumber(summary.remaining)} SMS) চেয়ে{' '}
             <strong>{formatNumber(summary.deficit)} SMS বেশি</strong>। দ্রুত নতুন SIM বান্ডেল যোগ করুন।
           </p>
         </div>
@@ -183,7 +478,7 @@ export function AdminSimStock({
       <div className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-lg font-bold text-[#122622]">লো-স্টক অ্যালার্ট ও হার্ড-স্টপ</h2>
-          {!editingSettings && (
+          {isOwner && !editingSettings && (
             <button
               type="button"
               onClick={() => {
@@ -213,11 +508,11 @@ export function AdminSimStock({
             role="switch"
             aria-checked={hardStop}
             aria-label="স্টক শেষ হলে পাঠানো বন্ধ"
-            disabled={savingSettings}
+            disabled={savingSettings || !isOwner}
             onClick={handleToggleHardStop}
-            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
-              hardStop ? 'bg-[#0E6B5C]' : 'bg-[#D2CBC0]'
-            }`}
+            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
+              isOwner ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'
+            } ${hardStop ? 'bg-[#0E6B5C]' : 'bg-[#D2CBC0]'}`}
           >
             <span
               className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
@@ -239,7 +534,7 @@ export function AdminSimStock({
                 type="number"
                 min={0}
                 value={thHigh}
-                disabled={!editingSettings}
+                disabled={!editingSettings || !isOwner}
                 onChange={(e) => setThHigh(e.target.value)}
                 className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border font-mono text-sm font-semibold tabular-nums disabled:bg-[#FAF6F0] disabled:border-[#E5DED3] disabled:cursor-not-allowed bg-white border-[#0E6B5C]"
               />
@@ -254,7 +549,7 @@ export function AdminSimStock({
                 type="number"
                 min={0}
                 value={thMed}
-                disabled={!editingSettings}
+                disabled={!editingSettings || !isOwner}
                 onChange={(e) => setThMed(e.target.value)}
                 className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border font-mono text-sm font-semibold tabular-nums disabled:bg-[#FAF6F0] disabled:border-[#E5DED3] disabled:cursor-not-allowed bg-white border-[#0E6B5C]"
               />
@@ -269,7 +564,7 @@ export function AdminSimStock({
                 type="number"
                 min={0}
                 value={thLow}
-                disabled={!editingSettings}
+                disabled={!editingSettings || !isOwner}
                 onChange={(e) => setThLow(e.target.value)}
                 className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border font-mono text-sm font-semibold tabular-nums disabled:bg-[#FAF6F0] disabled:border-[#E5DED3] disabled:cursor-not-allowed bg-white border-[#0E6B5C]"
               />
@@ -279,23 +574,33 @@ export function AdminSimStock({
           {!editingSettings && (
             <div className="flex items-center gap-1.5 text-xs text-[#6B7A75]">
               <Lock className="w-3.5 h-3.5" />
-              <span>বর্তমান সীমা: {alertSettings.thresholdHigh} / {alertSettings.thresholdMedium} / {alertSettings.thresholdLow} SMS</span>
+              <span>
+                বর্তমান সীমা: {alertSettings.thresholdHigh} / {alertSettings.thresholdMedium} /{' '}
+                {alertSettings.thresholdLow} SMS
+                {!isOwner ? ' (শুধুমাত্র মালিক পরিবর্তন করতে পারবেন)' : ''}
+              </span>
             </div>
           )}
 
           {settingsErr && (
-            <div role="alert" className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3.5 py-2.5 text-sm text-[#9B1C1C]">
+            <div
+              role="alert"
+              className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3.5 py-2.5 text-sm text-[#9B1C1C]"
+            >
               {settingsErr}
             </div>
           )}
 
           {settingsMsg && (
-            <div role="status" className="rounded-xl bg-[#EEF6F4] border border-[#BBDAD3] px-3.5 py-2.5 text-sm text-[#0E6B5C]">
+            <div
+              role="status"
+              className="rounded-xl bg-[#EEF6F4] border border-[#BBDAD3] px-3.5 py-2.5 text-sm text-[#0E6B5C]"
+            >
               {settingsMsg}
             </div>
           )}
 
-          {editingSettings && (
+          {isOwner && editingSettings && (
             <div className="flex justify-end gap-2.5">
               <button
                 type="button"
@@ -329,7 +634,7 @@ export function AdminSimStock({
             </div>
             <p className="text-base font-semibold text-[#122622]">কোনো SIM বান্ডেল যোগ করা হয়নি</p>
             <p className="text-sm text-[#5A6A65]">
-              আপনার গেটওয়ে SIM-এ কেনা SMS বান্ডেলের হিসাব এখানে যুক্ত করুন।
+              আপনার গেটওয়ে SIM-এ কেনা SMS বান্ডেল ও দাম এখানে যুক্ত করুন।
             </p>
           </div>
         ) : (
@@ -340,9 +645,8 @@ export function AdminSimStock({
                   <tr>
                     <th className="px-4 py-3 font-semibold">SIM নম্বর</th>
                     <th className="px-4 py-3 font-semibold">অপারেটর</th>
-                    <th className="px-4 py-3 font-semibold text-right">কেনা SMS</th>
-                    <th className="px-4 py-3 font-semibold text-right">পাঠানো</th>
-                    <th className="px-4 py-3 font-semibold text-right">বাকি</th>
+                    <th className="px-4 py-3 font-semibold text-right">কেনা / পাঠানো / বাকি</th>
+                    <th className="px-4 py-3 font-semibold">ক্রয়মূল্য ও তারিখ</th>
                     <th className="px-4 py-3 font-semibold">মেয়াদ</th>
                     <th className="px-4 py-3 font-semibold text-right">অ্যাকশন</th>
                   </tr>
@@ -350,27 +654,62 @@ export function AdminSimStock({
                 <tbody className="divide-y divide-[#F0EAE1]">
                   {entries.map((entry) => {
                     const remaining = Math.max(0, entry.totalSmsBought - entry.sentSmsCount);
+                    const hasPrice =
+                      typeof entry.pricePaidBdt === 'number' && Number.isFinite(entry.pricePaidBdt);
                     return (
                       <tr key={entry.id} className="hover:bg-[#FAF6F0]/50">
                         <td className="px-4 py-3 font-mono text-xs sm:text-sm font-semibold text-[#122622] tabular-nums whitespace-nowrap">
                           {entry.simNumber}
                         </td>
-                        <td className="px-4 py-3 text-[#2A3A35]">{entry.operator}</td>
-                        <td className="px-4 py-3 text-right tabular-nums">{formatNumber(entry.totalSmsBought)}</td>
-                        <td className="px-4 py-3 text-right tabular-nums text-[#5A6A65]">{formatNumber(entry.sentSmsCount)}</td>
-                        <td className="px-4 py-3 text-right font-bold text-[#0E6B5C] tabular-nums">{formatNumber(remaining)}</td>
+                        <td className="px-4 py-3 text-[#2A3A35]">
+                          <div>{entry.operator}</div>
+                          {entry.boughtFromNote && (
+                            <div className="text-[11px] text-[#6B7A75]">{entry.boughtFromNote}</div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap">
+                          <span className="text-[#122622] font-medium">
+                            {formatNumber(entry.totalSmsBought)}
+                          </span>{' '}
+                          /{' '}
+                          <span className="text-[#5A6A65]">{formatNumber(entry.sentSmsCount)}</span>{' '}
+                          /{' '}
+                          <span className="font-bold text-[#0E6B5C]">{formatNumber(remaining)}</span>
+                        </td>
+                        <td className="px-4 py-3 text-xs whitespace-nowrap">
+                          <div className={hasPrice ? 'font-semibold text-[#122622]' : 'text-[#8A5A00]'}>
+                            {formatUnitCostBn(entry)}
+                          </div>
+                          {entry.boughtDate && (
+                            <div className="text-[11px] text-[#6B7A75] font-mono">
+                              ক্রয়: {entry.boughtDate}
+                            </div>
+                          )}
+                        </td>
                         <td className="px-4 py-3 font-mono text-xs text-[#4E5E59] tabular-nums whitespace-nowrap">
                           {entry.expiryDate}
                         </td>
-                        <td className="px-4 py-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => void deleteSimStockEntry(entry.id)}
-                            aria-label={`${entry.simNumber} মুছে ফেলুন`}
-                            className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-[#8A3A3A] hover:bg-[#FDF2F2] cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(entry)}
+                              aria-label={`${entry.simNumber} সম্পাদনা ও দাম`}
+                              className="min-h-[36px] px-2.5 inline-flex items-center justify-center gap-1 rounded-lg border border-[#DDD5C7] text-xs font-semibold text-[#0E6B5C] hover:bg-[#EEF6F4] cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              সম্পাদনা
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === entry.id}
+                              onClick={() => void handleDeleteEntry(entry)}
+                              aria-label={`${entry.simNumber} মুছে ফেলুন`}
+                              className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-[#8A3A3A] hover:bg-[#FDF2F2] cursor-pointer disabled:opacity-50"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -389,71 +728,129 @@ export function AdminSimStock({
         onClose={() => !adding && setAddModalOpen(false)}
       >
         <form onSubmit={handleAddBundle} className="space-y-4" noValidate>
-          <div className="space-y-1.5">
-            <label htmlFor="sim-number" className="block text-sm font-medium text-[#2A3A35]">
-              SIM নম্বর
-            </label>
-            <input
-              id="sim-number"
-              type="tel"
-              value={simNumber}
-              onChange={(e) => setSimNumber(e.target.value)}
-              placeholder="01812345678"
-              required
-              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm focus:outline-none focus:border-[#0E6B5C]"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="space-y-1.5">
+              <label htmlFor="sim-number" className="block text-sm font-medium text-[#2A3A35]">
+                SIM নম্বর
+              </label>
+              <input
+                id="sim-number"
+                type="tel"
+                value={simNumber}
+                onChange={(e) => setSimNumber(e.target.value)}
+                placeholder="01812345678"
+                required
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm focus:outline-none focus:border-[#0E6B5C]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="sim-operator" className="block text-sm font-medium text-[#2A3A35]">
+                অপারেটর
+              </label>
+              <select
+                id="sim-operator"
+                value={operator}
+                onChange={(e) => setOperator(e.target.value as BdOperator)}
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm focus:outline-none focus:border-[#0E6B5C]"
+              >
+                {BD_OPERATORS.map((op) => (
+                  <option key={op} value={op}>
+                    {op}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
-          <div className="space-y-1.5">
-            <label htmlFor="sim-operator" className="block text-sm font-medium text-[#2A3A35]">
-              অপারেটর
-            </label>
-            <select
-              id="sim-operator"
-              value={operator}
-              onChange={(e) => setOperator(e.target.value as BdOperator)}
-              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm focus:outline-none focus:border-[#0E6B5C]"
-            >
-              {BD_OPERATORS.map((op) => (
-                <option key={op} value={op}>
-                  {op}
-                </option>
-              ))}
-            </select>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="space-y-1.5">
+              <label htmlFor="sim-sms-bought" className="block text-sm font-medium text-[#2A3A35]">
+                মোট কেনা SMS
+              </label>
+              <input
+                id="sim-sms-bought"
+                type="number"
+                min={1}
+                value={totalSmsBought}
+                onChange={(e) => setTotalSmsBought(e.target.value)}
+                placeholder="1000"
+                required
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm tabular-nums focus:outline-none focus:border-[#0E6B5C]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="sim-expiry" className="block text-sm font-medium text-[#2A3A35]">
+                মেয়াদোত্তীর্ণের তারিখ
+              </label>
+              <input
+                id="sim-expiry"
+                type="date"
+                value={expiryDate}
+                onChange={(e) => setExpiryDate(e.target.value)}
+                required
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm focus:outline-none focus:border-[#0E6B5C]"
+              />
+            </div>
           </div>
 
-          <div className="space-y-1.5">
-            <label htmlFor="sim-sms-bought" className="block text-sm font-medium text-[#2A3A35]">
-              মোট কেনা SMS
-            </label>
-            <input
-              id="sim-sms-bought"
-              type="number"
-              min={1}
-              value={totalSmsBought}
-              onChange={(e) => setTotalSmsBought(e.target.value)}
-              placeholder="1000"
-              required
-              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm tabular-nums focus:outline-none focus:border-[#0E6B5C]"
-            />
-          </div>
+          <div className="pt-2 border-t border-[#F0EAE1] space-y-3">
+            <div className="text-xs font-bold text-[#0E6B5C]">
+              বান্ডেল খরচের তথ্য (ঐচ্ছিক — লাভের হিসাবের জন্য)
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="space-y-1.5">
+                <label htmlFor="sim-price" className="block text-sm font-medium text-[#2A3A35]">
+                  কত টাকায় কিনেছেন (৳)
+                </label>
+                <input
+                  id="sim-price"
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={pricePaidBdt}
+                  onChange={(e) => setPricePaidBdt(e.target.value)}
+                  placeholder="যেমন: 200"
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm tabular-nums focus:outline-none focus:border-[#0E6B5C]"
+                />
+              </div>
 
-          <div className="space-y-1.5">
-            <label htmlFor="sim-expiry" className="block text-sm font-medium text-[#2A3A35]">
-              মেয়াদোত্তীর্ণের তারিখ
-            </label>
-            <input
-              id="sim-expiry"
-              type="date"
-              value={expiryDate}
-              onChange={(e) => setExpiryDate(e.target.value)}
-              required
-              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm focus:outline-none focus:border-[#0E6B5C]"
-            />
+              <div className="space-y-1.5">
+                <label htmlFor="sim-bought-date" className="block text-sm font-medium text-[#2A3A35]">
+                  কেনার তারিখ
+                </label>
+                <input
+                  id="sim-bought-date"
+                  type="date"
+                  value={boughtDate}
+                  onChange={(e) => setBoughtDate(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm focus:outline-none focus:border-[#0E6B5C]"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="sim-bought-note" className="block text-sm font-medium text-[#2A3A35]">
+                কোথা থেকে কিনেছেন / নোট (ঐচ্ছিক)
+              </label>
+              <input
+                id="sim-bought-note"
+                type="text"
+                maxLength={120}
+                value={boughtFromNote}
+                onChange={(e) => setBoughtFromNote(e.target.value)}
+                placeholder="যেমন: MyRobi App / MyGP প্যাকেজ"
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm focus:outline-none focus:border-[#0E6B5C]"
+              />
+            </div>
           </div>
 
           {addError && (
-            <div role="alert" className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3.5 py-2.5 text-sm text-[#9B1C1C]">
+            <div
+              role="alert"
+              className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3.5 py-2.5 text-sm text-[#9B1C1C]"
+            >
               {addError}
             </div>
           )}
@@ -476,6 +873,221 @@ export function AdminSimStock({
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Edit SIM Stock / Cost Modal */}
+      <Modal
+        open={Boolean(editTarget)}
+        title={editTarget ? `বান্ডেল ও খরচ সম্পাদনা — ${editTarget.simNumber}` : ''}
+        onClose={() => !editSaving && setEditTarget(null)}
+      >
+        {editTarget && (
+          <form onSubmit={handleSaveEdit} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="space-y-1.5">
+                <label className="block text-sm font-medium text-[#2A3A35]">মোট কেনা SMS</label>
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={editTotalSms}
+                  onChange={(e) => setEditTotalSms(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm tabular-nums"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-sm font-medium text-[#2A3A35]">পাঠানো SMS</label>
+                <input
+                  type="number"
+                  min={0}
+                  required
+                  value={editSentSms}
+                  onChange={(e) => setEditSentSms(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="space-y-1.5">
+                <label className="block text-sm font-medium text-[#2A3A35]">কেনার দাম (৳)</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={editPrice}
+                  onChange={(e) => setEditPrice(e.target.value)}
+                  placeholder="খালি রাখলে দামহীন থাকবে"
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm tabular-nums"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-sm font-medium text-[#2A3A35]">কেনার তারিখ</label>
+                <input
+                  type="date"
+                  value={editBoughtDate}
+                  onChange={(e) => setEditBoughtDate(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="space-y-1.5">
+                <label className="block text-sm font-medium text-[#2A3A35]">মেয়াদোত্তীর্ণের তারিখ</label>
+                <input
+                  type="date"
+                  required
+                  value={editExpiry}
+                  onChange={(e) => setEditExpiry(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-sm font-medium text-[#2A3A35]">নোট</label>
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={editNote}
+                  onChange={(e) => setEditNote(e.target.value)}
+                  placeholder="যেমন: MyRobi App"
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm"
+                />
+              </div>
+            </div>
+
+            {editError && (
+              <div
+                role="alert"
+                className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3.5 py-2.5 text-sm text-[#9B1C1C]"
+              >
+                {editError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={editSaving}
+                onClick={() => setEditTarget(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              >
+                বাতিল
+              </button>
+              <button
+                type="submit"
+                disabled={editSaving}
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+              >
+                {editSaving ? 'সংরক্ষণ হচ্ছে...' : 'আপডেট করুন'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Confirm Pending Phone Bundle Modal */}
+      <Modal
+        open={Boolean(confirmTarget)}
+        title="ফোন থেকে প্রাপ্ত বান্ডেল নিশ্চিত করুন"
+        onClose={() => !confirmBusy && setConfirmTarget(null)}
+      >
+        {confirmTarget && (
+          <form onSubmit={handleConfirmPendingBundle} className="space-y-4">
+            <div className="rounded-xl bg-[#FAF6F0] border border-[#E6DFD3] p-3.5 text-xs space-y-1 text-[#4E5E59]">
+              <div className="font-bold text-[#122622]">
+                {confirmTarget.operator} · <span className="font-mono">{confirmTarget.simNumber}</span>
+              </div>
+              <div>ফোন: {confirmTarget.deviceName}</div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="space-y-1.5">
+                <label className="block text-sm font-medium text-[#2A3A35]">মোট SMS</label>
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={confirmSms}
+                  onChange={(e) => setConfirmSms(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-sm font-medium text-[#2A3A35]">মেয়াদ</label>
+                <input
+                  type="date"
+                  required
+                  value={confirmExpiry}
+                  onChange={(e) => setConfirmExpiry(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="space-y-1.5">
+                <label className="block text-sm font-medium text-[#2A3A35]">কেনার দাম (৳, ঐচ্ছিক)</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={confirmPrice}
+                  onChange={(e) => setConfirmPrice(e.target.value)}
+                  placeholder="যেমন: 200"
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-sm font-medium text-[#2A3A35]">কেনার তারিখ</label>
+                <input
+                  type="date"
+                  value={confirmBoughtDate}
+                  onChange={(e) => setConfirmBoughtDate(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-sm font-medium text-[#2A3A35]">নোট</label>
+              <input
+                type="text"
+                maxLength={120}
+                value={confirmNote}
+                onChange={(e) => setConfirmNote(e.target.value)}
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm"
+              />
+            </div>
+
+            {confirmErr && (
+              <div
+                role="alert"
+                className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3.5 py-2.5 text-sm text-[#9B1C1C]"
+              >
+                {confirmErr}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={() => setConfirmTarget(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              >
+                বাতিল
+              </button>
+              <button
+                type="submit"
+                disabled={confirmBusy}
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+              >
+                {confirmBusy ? 'নিশ্চিত হচ্ছে...' : 'স্টকে যোগ করুন'}
+              </button>
+            </div>
+          </form>
+        )}
       </Modal>
     </div>
   );

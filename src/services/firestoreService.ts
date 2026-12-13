@@ -41,6 +41,7 @@ import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import type {
   AdminAuditCategory,
   AdminAuditRecord,
+  AdminStaffRecord,
   ApiKeyRecord,
   BrandingSettings,
   CampaignRecord,
@@ -63,6 +64,7 @@ import type {
   OwnerAlertRuleSettings,
   PaymentAuditRecord,
   PaymentPublicSettings,
+  PendingPhoneBundleRecord,
   PlanRecord,
   PublicFaqItem,
   PublicSettings,
@@ -73,6 +75,8 @@ import type {
   SimStockEntry,
   SmsMessageRecord,
   SmsTemplateRecord,
+  StaffPermissionsMap,
+  StaffRolePreset,
   SupportInternalNoteRecord,
   SupportTicketCategory,
   SupportTicketMessageRecord,
@@ -382,7 +386,10 @@ export async function seedInitialAdminDataIfEmpty(): Promise<void> {
 // Public & Shared Reads
 // =============================================================================
 
-export function subscribePlans(onChange: (plans: PlanRecord[]) => void): Unsubscribe {
+export function subscribePlans(
+  onChange: (plans: PlanRecord[]) => void,
+  onError?: (error: unknown) => void
+): Unsubscribe {
   const q = query(collection(db, 'plans'), orderBy('sortOrder', 'asc'), limit(10));
   return onSnapshot(
     q,
@@ -391,7 +398,11 @@ export function subscribePlans(onChange: (plans: PlanRecord[]) => void): Unsubsc
       onChange(items);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'plans');
+      if (onError) {
+        onError(error);
+      } else {
+        onChange([]);
+      }
     }
   );
 }
@@ -1149,10 +1160,10 @@ export interface GeneratedPairingCodeResult {
 }
 
 /**
- * Generates a single-use 6-digit pairing code (valid 10 min) on the Express gateway backend,
- * revokes any older active pairing codes in Firestore, and persists the new code token.
+ * Generates a single-use 6-digit pairing code (valid 10 min) on the Express gateway backend.
+ * The server revokes any older active pairing code and writes the new pairingCodes doc.
  */
-export async function requestPairingCode(adminUid: string): Promise<GeneratedPairingCodeResult> {
+export async function requestPairingCode(_adminUid?: string): Promise<GeneratedPairingCodeResult> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
     throw new Error('অ্যাডমিন লগইন সেশন পাওয়া যায়নি।');
@@ -1186,31 +1197,6 @@ export async function requestPairingCode(adminUid: string): Promise<GeneratedPai
     !data.qrDataUrl
   ) {
     throw new Error(data.message || 'পেয়ারিং কোড তৈরি করতে সমস্যা হয়েছে।');
-  }
-
-  try {
-    // Revoke any previous active pairing codes in Firestore so old codes cannot be reused
-    const activeSnap = await getDocs(
-      query(collection(db, 'pairingCodes'), where('status', '==', 'active'), limit(20))
-    );
-    const batch = writeBatch(db);
-    for (const d of activeSnap.docs) {
-      batch.update(d.ref, {
-        status: 'revoked',
-        updatedAt: serverTimestamp(),
-      });
-    }
-    batch.set(doc(db, 'pairingCodes', data.pairingToken), {
-      codeHint: `${data.code.slice(0, 2)}••••`,
-      status: 'active',
-      expiresAt: Timestamp.fromMillis(data.expiresAtMs),
-      createdBy: adminUid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `pairingCodes/${data.pairingToken}`);
   }
 
   return {
@@ -1582,13 +1568,19 @@ export async function createCustomerCheckout(
 }
 
 export async function saveCustomerWebhookConfig(payload: {
-  url: string;
+  url?: string;
   secret?: string;
   rotateSecret?: boolean;
+  sandboxUrl?: string;
+  sandboxSecret?: string;
+  rotateSandboxSecret?: boolean;
 }): Promise<{
   url: string | null;
   maskedSecret: string | null;
   freshSecret: string | null;
+  sandboxUrl: string | null;
+  sandboxMaskedSecret: string | null;
+  freshSandboxSecret: string | null;
   message: string;
 }> {
   const token = await getAuthBearerToken();
@@ -1605,6 +1597,9 @@ export async function saveCustomerWebhookConfig(payload: {
     url?: string | null;
     maskedSecret?: string | null;
     freshSecret?: string | null;
+    sandboxUrl?: string | null;
+    sandboxMaskedSecret?: string | null;
+    freshSandboxSecret?: string | null;
     message?: string;
   };
   if (!res.ok || !data.ok) {
@@ -1614,12 +1609,18 @@ export async function saveCustomerWebhookConfig(payload: {
     url: data.url ?? null,
     maskedSecret: data.maskedSecret ?? null,
     freshSecret: data.freshSecret ?? null,
+    sandboxUrl: data.sandboxUrl ?? null,
+    sandboxMaskedSecret: data.sandboxMaskedSecret ?? null,
+    freshSandboxSecret: data.freshSandboxSecret ?? null,
     message: data.message || 'Webhook সংরক্ষিত হয়েছে।',
   };
 }
 
-export async function sendCustomerTestWebhook(): Promise<{
+export async function sendCustomerTestWebhook(
+  mode: 'live' | 'sandbox' = 'live'
+): Promise<{
   delivered: boolean;
+  resumedWebhooks?: boolean;
   messageBn: string;
 }> {
   const token = await getAuthBearerToken();
@@ -1629,11 +1630,12 @@ export async function sendCustomerTestWebhook(): Promise<{
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({}),
+    body: JSON.stringify({ mode }),
   });
   const data = (await res.json()) as {
     ok?: boolean;
     delivered?: boolean;
+    resumedWebhooks?: boolean;
     messageBn?: string;
     message?: string;
   };
@@ -1642,6 +1644,7 @@ export async function sendCustomerTestWebhook(): Promise<{
   }
   return {
     delivered: Boolean(data.delivered),
+    resumedWebhooks: Boolean(data.resumedWebhooks),
     messageBn: data.messageBn || data.message || 'টেস্ট সম্পন্ন হয়েছে।',
   };
 }
@@ -2742,8 +2745,17 @@ export interface PortalSessionStatus {
   uid: string;
   email: string;
   isSuperAdmin: boolean;
+  isOwner?: boolean;
+  isStaff?: boolean;
+  staffId?: string | null;
+  staffName?: string | null;
+  staffRole?: StaffRolePreset | null;
+  staffPermissions?: StaffPermissionsMap | null;
   isActive: boolean;
   sessionRevoked: boolean;
+  sessionIdleExpired?: boolean;
+  totpEnabled?: boolean;
+  totpRequired?: boolean;
   adminAllowed: boolean;
   adminRejectedReasonBn: string | null;
   merchantAllowed: boolean;
@@ -2760,11 +2772,18 @@ export async function fetchPortalSessionStatus(
     throw new Error('সেশন পাওয়া যায়নি।');
   }
   const token = await user.getIdToken(forceRefresh);
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+  };
+  try {
+    const sid = localStorage.getItem('sendx_session_id') || sessionStorage.getItem('sendx_session_id');
+    if (sid) headers['x-sendx-session'] = sid;
+  } catch {
+    // ignore storage access issues
+  }
   const res = await fetch('/api/auth/portal-session', {
     method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+    headers,
   });
   const data = (await res.json()) as PortalSessionStatus & { message?: string };
   if (!res.ok || !data.ok) {
@@ -3237,6 +3256,7 @@ export async function saveAdminCustomerAbuseLimitsApi(
     isTrustedCustomer: boolean;
     sendingSuspended: boolean;
     sendingSuspendedReasonBn?: string | null;
+    reason?: string;
   }
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
@@ -3373,5 +3393,598 @@ export async function proposeReduceCampaignAdminApi(
   }
   return { message: data.message || 'প্রস্তাব পাঠানো হয়েছে।' };
 }
+
+// =============================================================================
+// Prompt 09: Admin Staff Roles, Complete Audit Trail & Bundle Cost / Profit APIs
+// =============================================================================
+
+export interface SerializedAdminStaffItem {
+  id: string;
+  uid: string | null;
+  name: string;
+  email: string;
+  rolePreset: StaffRolePreset;
+  permissions: StaffPermissionsMap;
+  status: AdminStaffRecord['status'];
+  lastLoginAtMs: number | null;
+  invitedAtMs: number | null;
+  activatedAtMs: number | null;
+  inviteExpiresAtMs: number | null;
+  createdAtMs: number | null;
+}
+
+export interface SerializedAuditItem {
+  id: string;
+  category: AdminAuditCategory;
+  action: string;
+  detailBn: string;
+  reason: string | null;
+  targetId: string | null;
+  targetLabel: string | null;
+  beforeValue: string | null;
+  afterValue: string | null;
+  actorRole: 'owner' | 'staff' | 'system';
+  adminUid: string;
+  adminName: string;
+  adminEmailMasked: string | null;
+  createdAtMs: number | null;
+}
+
+export async function logAdminPortalAuthAttempt(payload: {
+  outcome: 'success' | 'failed' | 'rejected';
+  email?: string;
+  reasonBn?: string;
+}): Promise<void> {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (auth.currentUser) {
+      const token = await auth.currentUser.getIdToken();
+      headers.Authorization = `Bearer ${token}`;
+    }
+    await fetch('/api/auth/admin-login-audit', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        success: payload.outcome === 'success',
+        email: payload.email,
+        reason: payload.reasonBn,
+      }),
+    });
+  } catch {
+    // Non-fatal best-effort audit
+  }
+}
+
+export async function fetchAdminStaffListApi(): Promise<SerializedAdminStaffItem[]> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/staff', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    items?: SerializedAdminStaffItem[];
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'স্টাফ তালিকা লোড করা যায়নি।');
+  }
+  return data.items ?? [];
+}
+
+export async function inviteAdminStaffApi(payload: {
+  name: string;
+  email: string;
+  rolePreset: StaffRolePreset;
+  permissions: StaffPermissionsMap;
+}): Promise<{ staffId: string; inviteUrl: string; expiresAtMs: number; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/staff/invite', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    staffId?: string;
+    inviteUrl?: string;
+    expiresAtMs?: number;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.inviteUrl || !data.staffId) {
+    throw new Error(data.message || 'স্টাফ আমন্ত্রণ তৈরি করা যায়নি।');
+  }
+  return {
+    staffId: data.staffId,
+    inviteUrl: data.inviteUrl,
+    expiresAtMs: Number(data.expiresAtMs || 0),
+    message: data.message || 'আমন্ত্রণ লিংক তৈরি হয়েছে।',
+  };
+}
+
+export async function updateAdminStaffPermissionsApi(
+  staffId: string,
+  payload: { rolePreset: StaffRolePreset; permissions: StaffPermissionsMap }
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}/permissions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'অনুমতি আপডেট করা যায়নি।');
+  }
+  return { message: data.message || 'অনুমতি আপডেট হয়েছে।' };
+}
+
+export async function toggleAdminStaffStatusApi(
+  staffId: string,
+  active: boolean,
+  reason?: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}/status`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ active, reason }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'স্টাফ অবস্থা পরিবর্তন করা যায়নি।');
+  }
+  return { message: data.message || 'স্টাফ অবস্থা আপডেট হয়েছে।' };
+}
+
+export async function resendAdminStaffInviteApi(
+  staffId: string
+): Promise<{ inviteUrl: string; expiresAtMs: number; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}/resend-invite`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    inviteUrl?: string;
+    expiresAtMs?: number;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.inviteUrl) {
+    throw new Error(data.message || 'নতুন আমন্ত্রণ লিংক তৈরি করা যায়নি।');
+  }
+  return {
+    inviteUrl: data.inviteUrl,
+    expiresAtMs: Number(data.expiresAtMs || 0),
+    message: data.message || 'নতুন আমন্ত্রণ লিংক তৈরি হয়েছে।',
+  };
+}
+
+export async function forceLogoutAdminStaffApi(staffId: string): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}/logout-all`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'স্টাফ সেশন বাতিল করা যায়নি।');
+  }
+  return { message: data.message || 'স্টাফের সব সেশন বাতিল হয়েছে।' };
+}
+
+export interface StaffInviteLookupResult {
+  ok: boolean;
+  name?: string;
+  email?: string;
+  rolePreset?: StaffRolePreset;
+  expiresAtMs?: number;
+  errorCode?: string;
+  message?: string;
+}
+
+export async function lookupStaffInviteApi(token: string): Promise<StaffInviteLookupResult> {
+  const res = await fetch(`/api/admin/invite/${encodeURIComponent(token)}`);
+  const data = (await res.json()) as StaffInviteLookupResult;
+  if (!res.ok || !data.ok) {
+    return {
+      ok: false,
+      errorCode: data.errorCode || 'INVITE_INVALID',
+      message: data.message || 'এই আমন্ত্রণ লিংকটি সঠিক নয় বা মেয়াদ শেষ হয়েছে।',
+    };
+  }
+  return data;
+}
+
+export async function acceptStaffInviteApi(token: string): Promise<{ message: string }> {
+  const bearer = await getAuthBearerToken();
+  const res = await fetch('/api/admin/invite/accept', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${bearer}`,
+    },
+    body: JSON.stringify({ token }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'আমন্ত্রণ গ্রহণ করা যায়নি।');
+  }
+  return { message: data.message || 'আপনার স্টাফ অ্যাকাউন্ট সক্রিয় হয়েছে।' };
+}
+
+export async function adminAdjustCustomerBalanceApi(params: {
+  targetUserId: string;
+  type: 'credit' | 'debit';
+  amount: number;
+  reason: string;
+  assignPlan?: { id: string; name: string } | null;
+}): Promise<{ balanceAfter: number; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/customers/${encodeURIComponent(params.targetUserId)}/balance`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      type: params.type,
+      amount: params.amount,
+      reason: params.reason,
+      assignPlan: params.assignPlan ?? null,
+    }),
+  });
+  const data = (await res.json()) as { ok?: boolean; balanceAfter?: number; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ব্যালেন্স আপডেট করা যায়নি।');
+  }
+  return {
+    balanceAfter: Number(data.balanceAfter || 0),
+    message: data.message || 'ব্যালেন্স আপডেট হয়েছে।',
+  };
+}
+
+export async function adminToggleCustomerStatusApi(
+  targetUserId: string,
+  nextActive: boolean,
+  reason: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/customers/${encodeURIComponent(targetUserId)}/status`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ isActive: nextActive, reason }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'গ্রাহকের অবস্থা পরিবর্তন করা যায়নি।');
+  }
+  return { message: data.message || 'গ্রাহকের অবস্থা আপডেট হয়েছে।' };
+}
+
+export async function adminSavePlanApi(
+  planId: string,
+  payload: { name: string; smsCount: number; priceBdt: number; isPopular: boolean; sortOrder?: number }
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/plans/${encodeURIComponent(planId)}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'প্ল্যান সংরক্ষণ করা যায়নি।');
+  }
+  return { message: data.message || 'প্ল্যান আপডেট হয়েছে।' };
+}
+
+export async function adminAddSimStockApi(payload: {
+  simNumber: string;
+  operator: BdOperator;
+  totalSmsBought: number;
+  expiryDate: string;
+  pricePaidBdt?: number | null;
+  boughtDate?: string | null;
+  boughtFromNote?: string | null;
+}): Promise<{ id: string; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/simstock', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; id?: string; message?: string };
+  if (!res.ok || !data.ok || !data.id) {
+    throw new Error(data.message || 'SIM স্টক যোগ করা যায়নি।');
+  }
+  return { id: data.id, message: data.message || 'SIM বান্ডেল সংরক্ষিত হয়েছে।' };
+}
+
+export async function adminUpdateSimStockApi(
+  entryId: string,
+  payload: {
+    totalSmsBought: number;
+    sentSmsCount: number;
+    expiryDate: string;
+    pricePaidBdt?: number | null;
+    boughtDate?: string | null;
+    boughtFromNote?: string | null;
+  }
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/simstock/${encodeURIComponent(entryId)}`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'SIM স্টক আপডেট করা যায়নি।');
+  }
+  return { message: data.message || 'SIM বান্ডেল আপডেট হয়েছে।' };
+}
+
+export async function adminDeleteSimStockApi(entryId: string): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/simstock/${encodeURIComponent(entryId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'SIM স্টক মুছে ফেলা যায়নি।');
+  }
+  return { message: data.message || 'SIM বান্ডেল মুছে ফেলা হয়েছে।' };
+}
+
+export function subscribePendingPhoneBundles(
+  onChange: (items: PendingPhoneBundleRecord[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'pendingPhoneBundles'),
+    where('status', '==', 'pending'),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PendingPhoneBundleRecord, 'id'>),
+        }))
+        .sort((a, b) => {
+          const am = a.reportedAt && typeof a.reportedAt.toMillis === 'function' ? a.reportedAt.toMillis() : 0;
+          const bm = b.reportedAt && typeof b.reportedAt.toMillis === 'function' ? b.reportedAt.toMillis() : 0;
+          return bm - am;
+        });
+      onChange(items);
+    },
+    () => onChange([])
+  );
+}
+
+export async function adminConfirmPendingPhoneBundleApi(
+  bundleId: string,
+  payload: {
+    totalSmsBought: number;
+    expiryDate: string;
+    pricePaidBdt?: number | null;
+    boughtDate?: string | null;
+    boughtFromNote?: string | null;
+  }
+): Promise<{ simStockId: string; message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(
+    `/api/admin/simstock/pending-phone/${encodeURIComponent(bundleId)}/confirm`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = (await res.json()) as { ok?: boolean; simStockId?: string; message?: string };
+  if (!res.ok || !data.ok || !data.simStockId) {
+    throw new Error(data.message || 'বান্ডেল নিশ্চিত করা যায়নি।');
+  }
+  return { simStockId: data.simStockId, message: data.message || 'বান্ডেল নিশ্চিত হয়েছে।' };
+}
+
+export async function adminDismissPendingPhoneBundleApi(
+  bundleId: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(
+    `/api/admin/simstock/pending-phone/${encodeURIComponent(bundleId)}/dismiss`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({}),
+    }
+  );
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'রিপোর্ট বাতিল করা যায়নি।');
+  }
+  return { message: data.message || 'রিপোর্ট বাতিল হয়েছে।' };
+}
+
+export async function adminSaveSimAlertsApi(
+  settings: SimAlertSettings
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/sim-alerts', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(settings),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'সতর্কতা সীমা সংরক্ষণ করা যায়নি।');
+  }
+  return { message: data.message || 'সতর্কতা সীমা সংরক্ষিত হয়েছে।' };
+}
+
+export async function adminSetGatewayPausedApi(
+  deviceUid: string,
+  paused: boolean
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/gateway/${encodeURIComponent(deviceUid)}/pause`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ paused }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ফোন অবস্থা পরিবর্তন করা যায়নি।');
+  }
+  return { message: data.message || 'আপডেট হয়েছে।' };
+}
+
+export async function adminDisconnectGatewayApi(
+  deviceUid: string
+): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/gateway/${encodeURIComponent(deviceUid)}/disconnect`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ফোন সংযোগ বিচ্ছিন্ন করা যায়নি।');
+  }
+  return { message: data.message || 'ফোন সংযোগ বিচ্ছিন্ন হয়েছে।' };
+}
+
+export async function adminDismissGatewayAlertApi(alertId: string): Promise<{ message: string }> {
+  const token = await getAuthBearerToken();
+  const res = await fetch(`/api/admin/gateway/alerts/${encodeURIComponent(alertId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'সতর্কতা মুছে ফেলা যায়নি।');
+  }
+  return { message: data.message || 'সতর্কতা মুছে ফেলা হয়েছে।' };
+}
+
+export async function fetchAdminAuditsApi(): Promise<{
+  audits: SerializedAuditItem[];
+}> {
+  const token = await getAuthBearerToken();
+  const res = await fetch('/api/admin/audits', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    items?: Array<
+      Omit<SerializedAuditItem, 'adminEmailMasked'> & {
+        actorEmailMasked?: string | null;
+        adminEmail?: string | null;
+        adminEmailMasked?: string | null;
+      }
+    >;
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'অডিট লগ লোড করা যায়নি।');
+  }
+  return {
+    audits: (data.items ?? []).map((item) => ({
+      id: item.id,
+      category: item.category,
+      action: item.action,
+      detailBn: item.detailBn,
+      reason: item.reason ?? null,
+      targetId: item.targetId ?? null,
+      targetLabel: item.targetLabel ?? null,
+      beforeValue: item.beforeValue ?? null,
+      afterValue: item.afterValue ?? null,
+      actorRole: item.actorRole === 'staff' ? 'staff' : 'owner',
+      adminUid: item.adminUid,
+      adminName: item.adminName,
+      adminEmailMasked: item.actorEmailMasked ?? item.adminEmailMasked ?? item.adminEmail ?? null,
+      createdAtMs: typeof item.createdAtMs === 'number' ? item.createdAtMs : null,
+    })),
+  };
+}
+
+export async function logAdminExportAuditApi(payload: {
+  exportType: string;
+  recordCount?: number;
+  filterSummary?: string;
+  detailBn?: string;
+}): Promise<void> {
+  const token = await getAuthBearerToken();
+  const detailBn =
+    payload.detailBn ||
+    `ডেটা এক্সপোর্ট (${payload.exportType})${
+      typeof payload.recordCount === 'number' ? ` · ${payload.recordCount} সারি` : ''
+    }${payload.filterSummary ? ` · ${payload.filterSummary}` : ''}`;
+  const res = await fetch('/api/admin/audits/export-log', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      exportType: payload.exportType,
+      detailBn,
+    }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'এক্সপোর্ট অনুমতি নেই।');
+  }
+}
+
 
 

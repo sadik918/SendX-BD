@@ -15,6 +15,7 @@ import {
   saveOwnerAlertRulesApi,
 } from '../../services/firestoreService';
 import type {
+  AdminActorSession,
   OwnerAlertRecord,
   OwnerAlertRuleSettings,
   OwnerAlertTargetTab,
@@ -22,6 +23,7 @@ import type {
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 
 interface AdminAlertsProps {
+  actorSession?: AdminActorSession;
   alerts: OwnerAlertRecord[];
   rules: OwnerAlertRuleSettings;
   onNavigateTab: (tab: OwnerAlertTargetTab) => void;
@@ -39,7 +41,8 @@ const TARGET_TAB_LABELS: Record<OwnerAlertTargetTab, string> = {
   customers: 'গ্রাহক তালিকা দেখুন',
 };
 
-export function AdminAlerts({ alerts, rules, onNavigateTab }: AdminAlertsProps) {
+export function AdminAlerts({ actorSession, alerts, rules, onNavigateTab }: AdminAlertsProps) {
+  const isOwner = actorSession ? actorSession.isOwner : true;
   const [subTab, setSubTab] = useState<'active' | 'resolved' | 'rules'>('active');
   const [evaluating, setEvaluating] = useState(false);
   const [markingAll, setMarkingAll] = useState(false);
@@ -176,18 +179,20 @@ export function AdminAlerts({ alerts, rules, onNavigateTab }: AdminAlertsProps) 
         >
           সমাধান হওয়া ({formatNumber(resolvedAlerts.length)})
         </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('rules')}
-          className={`min-h-[40px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
-            subTab === 'rules'
-              ? 'brand-bg text-white'
-              : 'bg-white border border-[#ECE5DA] text-[#44544F]'
-          }`}
-        >
-          <SlidersHorizontal className="w-4 h-4" />
-          সতর্কতা নিয়ম
-        </button>
+        {isOwner && (
+          <button
+            type="button"
+            onClick={() => setSubTab('rules')}
+            className={`min-h-[40px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+              subTab === 'rules'
+                ? 'brand-bg text-white'
+                : 'bg-white border border-[#ECE5DA] text-[#44544F]'
+            }`}
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+            সতর্কতা নিয়ম
+          </button>
+        )}
       </div>
 
       {subTab === 'active' && (
@@ -293,7 +298,7 @@ export function AdminAlerts({ alerts, rules, onNavigateTab }: AdminAlertsProps) 
         </>
       )}
 
-      {subTab === 'rules' && (
+      {isOwner && subTab === 'rules' && (
         <form
           onSubmit={(e) => void handleSaveRules(e)}
           className="card-surface p-5 sm:p-6 border border-[#ECE5DA] max-w-2xl space-y-5"

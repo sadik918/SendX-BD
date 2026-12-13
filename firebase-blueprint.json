@@ -146,6 +146,10 @@
         "totalSmsBought": { "type": "integer" },
         "sentSmsCount": { "type": "integer" },
         "expiryDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "pricePaidBdt": { "type": "number" },
+        "boughtDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "boughtFromNote": { "type": "string", "maxLength": 160 },
+        "costUpdatedAt": { "type": "string", "format": "date-time" },
         "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -309,6 +313,20 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "messageId", "event", "url", "attempt", "ok", "createdAt"]
+    },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Per-account theme, language, text size, high-contrast, and reduce-motion preferences synced across devices.",
+      "type": "object",
+      "properties": {
+        "theme": { "type": "string", "enum": ["system", "light", "dark"] },
+        "language": { "type": "string", "enum": ["bn", "en"] },
+        "textSize": { "type": "string", "enum": ["sm", "md", "lg", "xl"] },
+        "highContrast": { "type": "boolean" },
+        "reduceMotion": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["theme", "language", "textSize", "highContrast", "reduceMotion", "updatedAt"]
     }
   },
   "firestore": {
@@ -495,6 +513,74 @@
     "/supportInternalNotes/{noteId}": {
       "schema": { "type": "object" },
       "description": "Strictly Super Admin isolated internal support notes — never readable by customers."
+    },
+    "/adminStaff/{staffId}": {
+      "schema": { "type": "object" },
+      "description": "Owner-managed admin staff accounts with granular permission toggles (keyed by Firebase UID once activated)."
+    },
+    "/staffInvites/{tokenHash}": {
+      "schema": { "type": "object" },
+      "description": "Single-use 72-hour hashed staff invitation tokens (backend-managed only)."
+    },
+    "/pendingPhoneBundles/{bundleId}": {
+      "schema": { "type": "object" },
+      "description": "Gateway phone reported SIM bundles awaiting Owner or permitted staff confirmation before entering simStock."
+    },
+    "/userPreferences/{userId}": {
+      "schema": { "$ref": "#/entities/UserPreferences" },
+      "description": "Per-account theme, language, and accessibility preferences readable and writable strictly by the owning signed-in user."
+    },
+    "/settings/security": {
+      "schema": { "type": "object" },
+      "description": "Owner-editable security settings: login lockout thresholds, idle timeouts, rate limits, optional CAPTCHA site key, backup reminder interval, and canonical domain (no plain secrets)."
+    },
+    "/settings/securitySecrets": {
+      "schema": { "type": "object" },
+      "description": "Backend-only secret store for optional CAPTCHA secret key — never readable by clients."
+    },
+    "/settings/maintenance": {
+      "schema": { "type": "object" },
+      "description": "Publicly readable maintenance mode state, planned maintenance banner, and status page publish flag (backend-writable by owner only)."
+    },
+    "/settings/backupMeta": {
+      "schema": { "type": "object" },
+      "description": "Owner backup metadata (last backup timestamp, total backup count, last restore summary)."
+    },
+    "/loginGuards/{guardId}": {
+      "schema": { "type": "object" },
+      "description": "Backend-only per-account and per-IP failed login attempt counters and auto-expiring lockout timestamps."
+    },
+    "/userSecurity/{userId}": {
+      "schema": { "type": "object" },
+      "description": "Backend-only TOTP 2FA secret, pending enrolment secret, and hashed one-time recovery codes — strictly never client-readable."
+    },
+    "/userSessions/{sessionId}": {
+      "schema": { "type": "object" },
+      "description": "Per-device active session records (browser/OS summary, masked IP, last active time, 2FA status, revocation timestamp)."
+    },
+    "/dataDeletionRequests/{requestId}": {
+      "schema": { "type": "object" },
+      "description": "Merchant account deletion & anonymisation requests awaiting owner approval."
+    },
+    "/sandboxKeys/{userId}": {
+      "schema": { "type": "object" },
+      "description": "Dedicated sxb_test_ sandbox API key record per customer (hashed + masked; strictly isolated from live apiKeys)."
+    },
+    "/sandboxMessages/{messageId}": {
+      "schema": { "type": "object" },
+      "description": "Simulated sandbox test SMS records readable strictly by the owning merchant and backend service — never admin-readable."
+    },
+    "/playgroundHistory/{entryId}": {
+      "schema": { "type": "object" },
+      "description": "Last-50 API Playground call history per merchant with masked recipients and zero message body text — owner-only readable."
+    },
+    "/customerSandboxUsage/{userId}": {
+      "schema": { "type": "object" },
+      "description": "Per-customer sandbox call counters, sandbox disable flag, and webhook failure/pause metadata (no message bodies)."
+    },
+    "/settings/developerDocs": {
+      "schema": { "type": "object" },
+      "description": "Publicly readable owner-editable developer documentation intro text and developer FAQs."
     }
   }
 }

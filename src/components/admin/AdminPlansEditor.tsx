@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Lock, Pencil, X } from 'lucide-react';
-import { seedInitialAdminDataIfEmpty, updatePlanRecord } from '../../services/firestoreService';
+import { adminSavePlanApi, seedInitialAdminDataIfEmpty } from '../../services/firestoreService';
 import type { PlanRecord } from '../../types/models';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 
@@ -70,7 +70,7 @@ export function AdminPlansEditor({ plans, loading }: AdminPlansEditorProps) {
 
     setSaving(true);
     try {
-      await updatePlanRecord(plan.id, {
+      const res = await adminSavePlanApi(plan.id, {
         name: draft.name.trim(),
         smsCount: Math.floor(smsNum),
         priceBdt: Math.floor(priceNum),
@@ -79,7 +79,7 @@ export function AdminPlansEditor({ plans, loading }: AdminPlansEditorProps) {
       });
       setEditingPlanId(null);
       setDraft(null);
-      setSavedNotice(`${draft.name.trim()} প্ল্যানের পরিবর্তন সংরক্ষিত হয়েছে।`);
+      setSavedNotice(res.message || `${draft.name.trim()} প্ল্যানের পরিবর্তন সংরক্ষিত হয়েছে।`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'প্ল্যান সংরক্ষণ করা যায়নি।');
     } finally {

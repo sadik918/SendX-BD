@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
-import { AlertCircle, CheckCircle2, Info, Send } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, Info, Send, Trash2 } from 'lucide-react';
 import { sendCustomerPanelSmsApi, sendOwnerSingleUserSms } from '../../services/firestoreService';
 import type { UserProfile, WebsiteRecord } from '../../types/models';
 import type { MessagePriority } from '../../utils/gatewayRules';
 import { analyzeSmsText, canSendSms, formatNumber, validateBdPhone } from '../../utils/smsUtils';
+import { useOffline, useOfflineDraft } from '../OfflineContext';
+import { usePreferences } from '../PreferencesContext';
 
 interface CustomerSendSmsProps {
   user: UserProfile;
@@ -20,6 +22,17 @@ export function CustomerSendSms({
   singleUserOwnerMode = false,
   simRemaining,
 }: CustomerSendSmsProps) {
+  const { isOnline, getBlockedMessage } = useOffline();
+  const { tr } = usePreferences();
+  const {
+    loadDraft,
+    saveDraft,
+    clearDraft,
+    restoredFromDraft,
+    setRestoredFromDraft,
+  } = useOfflineDraft('merchant_send_sms', user.uid, { recipient: '', text: '' });
+  const hydratedRef = useRef(false);
+
   const [recipient, setRecipient] = useState('');
   const [text, setText] = useState('');
   const [websiteName, setWebsiteName] = useState('');
@@ -27,6 +40,21 @@ export function CustomerSendSms({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    const saved = loadDraft();
+    if (saved && (saved.recipient || saved.text)) {
+      setRecipient(saved.recipient);
+      setText(saved.text);
+      setRestoredFromDraft(true);
+    }
+    hydratedRef.current = true;
+  }, [loadDraft, setRestoredFromDraft]);
+
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    saveDraft({ recipient, text });
+  }, [recipient, text, saveDraft]);
 
   const analysis = analyzeSmsText(text);
   const partsNeeded = analysis.parts;
@@ -37,6 +65,11 @@ export function CustomerSendSms({
     e.preventDefault();
     setError(null);
     setSuccess(null);
+
+    if (!isOnline) {
+      setError(getBlockedMessage());
+      return;
+    }
 
     const phoneCheck = validateBdPhone(recipient);
     if (!phoneCheck.valid) {
@@ -63,6 +96,7 @@ export function CustomerSendSms({
         setSuccess(res.message);
         setRecipient('');
         setText('');
+        clearDraft();
       } catch (err) {
         setError(err instanceof Error ? err.message : 'SMS কিউ করতে সমস্যা হয়েছে।');
       } finally {
@@ -93,6 +127,7 @@ export function CustomerSendSms({
       );
       setRecipient('');
       setText('');
+      clearDraft();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'SMS কিউ করতে সমস্যা হয়েছে।');
     } finally {
@@ -138,6 +173,33 @@ export function CustomerSendSms({
         >
           <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
           <span>আপনার অ্যাকাউন্ট নিষ্ক্রিয় করা হয়েছে। এই মুহূর্তে SMS পাঠানো যাবে না।</span>
+        </div>
+      )}
+
+      {(restoredFromDraft || (!isOnline && (recipient.trim() || text.trim()))) && (
+        <div
+          role="status"
+          data-testid="sms-unsent-draft-notice"
+          className="rounded-[16px] bg-[#FFF8EB] border border-[#F3D79B] px-4 py-3 text-xs sm:text-sm text-[#8A5A00] flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>
+            {tr(
+              'অপ্রেরিত খসড়া (ডিভাইসে সংরক্ষিত) — ইন্টারনেট ফিরে এলে নিজে থেকে পাঠানো হবে না।',
+              'Unsent draft (saved on this device) — will not be sent automatically on reconnect.'
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setRecipient('');
+              setText('');
+              clearDraft();
+            }}
+            className="inline-flex items-center gap-1 font-semibold underline underline-offset-2 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            {tr('খসড়া মুছুন', 'Discard draft')}
+          </button>
         </div>
       )}
 
@@ -187,7 +249,7 @@ export function CustomerSendSms({
             >
               <option value="">সরাসরি প্যানেল থেকে</option>
               {websites.map((w) => (
-                <option key={w.id} value={w.name}>
+                <option key={w.id} value={w.name} data-no-translate="true">
                   {w.name} ({w.domain})
                 </option>
               ))}
@@ -285,11 +347,15 @@ export function CustomerSendSms({
           </span>
           <button
             type="submit"
-            disabled={submitting || !user.isActive}
+            disabled={submitting || !user.isActive || !isOnline}
             className="min-h-[46px] px-6 py-2.5 rounded-xl brand-bg text-white font-semibold text-[15px] inline-flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
           >
             <Send className="w-4 h-4" />
-            {submitting ? 'কিউ করা হচ্ছে...' : 'SMS কিউ করুন'}
+            {!isOnline
+              ? tr('অফলাইন — পাঠানো বন্ধ', 'Offline — Sending paused')
+              : submitting
+                ? 'কিউ করা হচ্ছে...'
+                : 'SMS কিউ করুন'}
           </button>
         </div>
       </form>

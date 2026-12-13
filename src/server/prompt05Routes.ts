@@ -36,7 +36,10 @@ import {
   getEditionModeAndOwner,
   type BackendSvcContext,
 } from './licenceAndBrandingRoutes';
+import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { enforceAbusePreSendCheck } from './prompt08Routes';
+import { requireAdminActorOrSend } from './prompt09Routes';
+import { maskEmailForAudit } from '../utils/prompt09Rules';
 
 function randomDocId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(10).toString('hex')}`;
@@ -73,6 +76,10 @@ export async function writeAdminAudit(
     detailBn: string;
     reason?: string | null;
     targetId?: string | null;
+    targetLabel?: string | null;
+    beforeValue?: string | null;
+    afterValue?: string | null;
+    actorRole?: 'owner' | 'staff';
     adminUid: string;
     adminName: string;
     adminEmail: string;
@@ -80,15 +87,21 @@ export async function writeAdminAudit(
 ): Promise<void> {
   try {
     const auditId = randomDocId('aud');
+    const masked = maskEmailForAudit(entry.adminEmail);
     await setDoc(doc(db, 'adminAudits', auditId), {
       category: entry.category,
       action: entry.action.slice(0, 80),
       detailBn: entry.detailBn.slice(0, 400),
-      reason: entry.reason ? entry.reason.slice(0, 240) : null,
+      reason: entry.reason ? entry.reason.slice(0, 300) : null,
       targetId: entry.targetId ? entry.targetId.slice(0, 128) : null,
+      targetLabel: entry.targetLabel ? entry.targetLabel.slice(0, 160) : null,
+      beforeValue: entry.beforeValue ? entry.beforeValue.slice(0, 240) : null,
+      afterValue: entry.afterValue ? entry.afterValue.slice(0, 240) : null,
+      actorRole: entry.actorRole === 'staff' ? 'staff' : 'owner',
+      actorEmailMasked: masked,
       adminUid: entry.adminUid,
       adminName: entry.adminName.slice(0, 100),
-      adminEmail: entry.adminEmail.slice(0, 160),
+      adminEmail: masked,
       createdAt: serverTimestamp(),
     });
   } catch {
@@ -443,6 +456,10 @@ export async function processDueScheduledCampaigns(
 
   try {
     const { db, uid: svcUid } = await getBackendService();
+    const maintSnap = await getDoc(doc(db, 'settings', 'maintenance'));
+    if (maintSnap.exists() && maintSnap.data().enabled === true) {
+      return 0;
+    }
     const nowMs = Date.now();
     const schedSnap = await getDocs(
       query(collection(db, 'campaigns'), where('status', '==', 'scheduled'), limit(30))
@@ -637,11 +654,12 @@ export async function processDueScheduledCampaigns(
 
 export function registerPrompt05Routes(params: {
   app: Express;
+  firebaseConfig: ServerFirebaseConfig;
   getBackendService: () => Promise<BackendSvcContext>;
   verifyCustomerBearerToken: (idToken: string) => Promise<{ uid: string; email: string } | null>;
   verifySuperAdminBearerToken: (idToken: string) => Promise<{ uid: string; email: string } | null>;
 }): void {
-  const { app, getBackendService, verifyCustomerBearerToken, verifySuperAdminBearerToken } = params;
+  const { app, firebaseConfig, getBackendService, verifyCustomerBearerToken, verifySuperAdminBearerToken } = params;
 
   const extractBearer = (req: Request): string => {
     const authHeader = req.header('Authorization') ?? '';
@@ -1302,11 +1320,10 @@ export function registerPrompt05Routes(params: {
   // 4. OWNER PROACTIVE ALERTS & RULES
   // ---------------------------------------------------------------------------
   app.post('/api/admin/alerts/evaluate', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      anyOfPermissions: ['viewDashboard', 'viewGatewayPhones', 'campaignApproval'],
+    });
+    if (!actor) return;
 
     try {
       const { db } = await getBackendService();
@@ -1322,11 +1339,10 @@ export function registerPrompt05Routes(params: {
   });
 
   app.post('/api/admin/alerts/:id/read', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      anyOfPermissions: ['viewDashboard', 'viewGatewayPhones', 'campaignApproval'],
+    });
+    if (!actor) return;
 
     const alertId = String(req.params.id || '').trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(alertId)) {
@@ -1347,11 +1363,10 @@ export function registerPrompt05Routes(params: {
   });
 
   app.post('/api/admin/alerts/mark-all-read', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      anyOfPermissions: ['viewDashboard', 'viewGatewayPhones', 'campaignApproval'],
+    });
+    if (!actor) return;
 
     try {
       const { db } = await getBackendService();
@@ -1372,11 +1387,10 @@ export function registerPrompt05Routes(params: {
   });
 
   app.post('/api/admin/alert-rules', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      ownerOnly: true,
+    });
+    if (!actor) return;
 
     const offlineMinutesThreshold = Math.max(
       1,
@@ -1400,6 +1414,15 @@ export function registerPrompt05Routes(params: {
         updatedAt: serverTimestamp(),
       });
       await evaluateAndSyncOwnerAlerts(db);
+      await writeAdminAudit(db, {
+        category: 'security',
+        action: 'alert_rules_updated',
+        detailBn: `অ্যালার্ট নিয়ম আপডেট করা হয়েছে (অফলাইন: ${offlineMinutesThreshold}মি, ব্যর্থতা: ${failureSpikePerHourThreshold}/ঘণ্টা, লাইসেন্স: ${licenceExpiryWarningDays}দিন)।`,
+        actorRole: 'owner',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
+      });
       res.json({ ok: true, message: 'অ্যালার্ট নিয়ম সংরক্ষিত হয়েছে।' });
     } catch {
       res.status(500).json({
@@ -1414,11 +1437,8 @@ export function registerPrompt05Routes(params: {
   // 5. UNIFIED ADMIN AUDIT LOG ENDPOINT
   // ---------------------------------------------------------------------------
   app.post('/api/admin/audit', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {});
+    if (!actor) return;
 
     const rawCat = String(req.body?.category || 'customer');
     const validCategories: AdminAuditCategory[] = [
@@ -1430,6 +1450,12 @@ export function registerPrompt05Routes(params: {
       'gateway',
       'abuse',
       'support',
+      'staff',
+      'auth',
+      'simstock',
+      'plans',
+      'export',
+      'security',
     ];
     const category = validCategories.includes(rawCat as AdminAuditCategory)
       ? (rawCat as AdminAuditCategory)
@@ -1450,16 +1476,16 @@ export function registerPrompt05Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const adminName = await resolveUserName(db, admin.uid, admin.email);
       await writeAdminAudit(db, {
         category,
         action,
         detailBn,
         reason,
         targetId,
-        adminUid: admin.uid,
-        adminName,
-        adminEmail: admin.email,
+        actorRole: actor.isOwner ? 'owner' : 'staff',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
       });
       res.status(201).json({ ok: true });
     } catch {
@@ -1468,14 +1494,13 @@ export function registerPrompt05Routes(params: {
   });
 
   // ---------------------------------------------------------------------------
-  // 6. PUBLIC CMS (FAQ + TERMS / PRIVACY / REFUND)
+  // 6. PUBLIC CMS (FAQ + TERMS / PRIVACY / REFUND) — OWNER ONLY
   // ---------------------------------------------------------------------------
   app.post('/api/admin/public-site', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      ownerOnly: true,
+    });
+    if (!actor) return;
 
     const rawFaqs = Array.isArray(req.body?.faqs) ? req.body.faqs : [];
     const faqs: FaqItem[] = rawFaqs
@@ -1513,14 +1538,14 @@ export function registerPrompt05Routes(params: {
         updatedAt: serverTimestamp(),
       });
 
-      const adminName = await resolveUserName(db, admin.uid, admin.email);
       await writeAdminAudit(db, {
         category: 'branding',
         action: 'public_cms_updated',
         detailBn: `পাবলিক FAQ (${faqs.length}টি) এবং নীতিমালা পেজ আপডেট করা হয়েছে।`,
-        adminUid: admin.uid,
-        adminName,
-        adminEmail: admin.email,
+        actorRole: 'owner',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
       });
 
       res.json({ ok: true, message: 'পাবলিক FAQ ও নীতিমালা পেজ সংরক্ষিত হয়েছে।' });

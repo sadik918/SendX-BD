@@ -1,0 +1,611 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  Copy,
+  Download,
+  TrendingUp,
+  Wallet,
+} from 'lucide-react';
+import type {
+  AdminActorSession,
+  PlanRecord,
+  PurchaseRecord,
+  SimStockEntry,
+  SmsMessageRecord,
+  UserProfile,
+} from '../../types/models';
+import { logAdminExportAuditApi } from '../../services/firestoreService';
+import {
+  buildMonthlyProfitShareTextBn,
+  buildProfitDateRange,
+  canActorPerformPermission,
+  computeBundleCostAndProfitSummary,
+  exportProfitSummaryToCsv,
+  getDhakaYmd,
+  type ProfitPeriodPreset,
+} from '../../utils/prompt09Rules';
+
+interface AdminProfitProps {
+  actorSession: AdminActorSession;
+  brandName?: string;
+  isSingleUserMode: boolean;
+  purchases: PurchaseRecord[];
+  simStock: SimStockEntry[];
+  messages: SmsMessageRecord[];
+  users: UserProfile[];
+  plans: PlanRecord[];
+  onGoToSimStock: () => void;
+  onShowToast: (msg: string, type?: 'success' | 'error') => void;
+}
+
+function fmtMoney(n: number | null | undefined): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) return '—';
+  return `৳${n.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+}
+
+function fmtInt(n: number): string {
+  return Math.round(n).toLocaleString('en-US');
+}
+
+export const AdminProfit: React.FC<AdminProfitProps> = ({
+  actorSession,
+  brandName = 'SendX BD',
+  isSingleUserMode,
+  purchases,
+  simStock,
+  messages,
+  users,
+  plans,
+  onGoToSimStock,
+  onShowToast,
+}) => {
+  const [period, setPeriod] = useState<ProfitPeriodPreset>('this_month');
+  const [customStart, setCustomStart] = useState<string>(() => {
+    const t = getDhakaYmd();
+    return `${t.slice(0, 7)}-01`;
+  });
+  const [customEnd, setCustomEnd] = useState<string>(() => getDhakaYmd());
+  const [copiedSummary, setCopiedSummary] = useState(false);
+
+  const canExport = canActorPerformPermission(actorSession, 'exportData');
+
+  const dateRange = useMemo(
+    () => buildProfitDateRange(period, customStart, customEnd),
+    [period, customStart, customEnd]
+  );
+
+  const summary = useMemo(() => {
+    return computeBundleCostAndProfitSummary({
+      range: dateRange,
+      isSingleUserMode,
+      purchases,
+      simStock,
+      messages,
+      customers: users,
+      plans,
+    });
+  }, [dateRange, isSingleUserMode, purchases, simStock, messages, users, plans]);
+
+  const periodRangeLabelBn =
+    dateRange.startDateYmd === dateRange.endDateYmd
+      ? dateRange.startDateYmd
+      : `${dateRange.startDateYmd} থেকে ${dateRange.endDateYmd}`;
+
+  const handleExportCsv = async () => {
+    if (!canExport) {
+      onShowToast('এই কাজটির জন্য আপনার অনুমতি নেই।', 'error');
+      return;
+    }
+    try {
+      await logAdminExportAuditApi({
+        exportType: isSingleUserMode ? 'cost_summary_csv' : 'profit_summary_csv',
+        recordCount: summary.planMargins.length + summary.customerMargins.length + 1,
+        filterSummary: periodRangeLabelBn,
+      });
+      const csv = exportProfitSummaryToCsv(summary);
+      const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${isSingleUserMode ? 'sendx-cost' : 'sendx-profit'}-${dateRange.startDateYmd}-${dateRange.endDateYmd}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      onShowToast('CSV ডাউনলোড হয়েছে।', 'success');
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'এক্সপোর্ট করা যায়নি।', 'error');
+    }
+  };
+
+  const handleCopyShareText = async () => {
+    if (!canExport) {
+      onShowToast('এই কাজটির জন্য আপনার অনুমতি নেই।', 'error');
+      return;
+    }
+    try {
+      await logAdminExportAuditApi({
+        exportType: isSingleUserMode ? 'cost_summary_text' : 'profit_summary_text',
+        recordCount: 1,
+        filterSummary: periodRangeLabelBn,
+      });
+      const txt = buildMonthlyProfitShareTextBn(brandName, summary);
+      await navigator.clipboard.writeText(txt);
+      setCopiedSummary(true);
+      setTimeout(() => setCopiedSummary(false), 2000);
+      onShowToast('বাংলা সারাংশ কপি হয়েছে।', 'success');
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'কপি করা যায়নি।', 'error');
+    }
+  };
+
+  const periodButtons: Array<{ id: ProfitPeriodPreset; label: string }> = [
+    { id: 'today', label: 'আজ' },
+    { id: 'this_month', label: 'এই মাস' },
+    { id: 'last_month', label: 'গত মাস' },
+    { id: 'custom', label: 'কাস্টম' },
+  ];
+
+  const totalCollectedBdt = summary.confirmedWebhookRevenueBdt + summary.manualMarkedPaidBdt;
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="font-serif-bn text-2xl font-bold text-[#122622]">
+          {isSingleUserMode ? 'খরচের হিসাব' : 'লাভের হিসাব'}
+        </h1>
+        {canExport && (
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => void handleCopyShareText()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#DDD5C7] bg-white hover:bg-[#FAF6F0] text-xs font-semibold text-[#122622] cursor-pointer"
+            >
+              {copiedSummary ? (
+                <Check className="w-4 h-4 text-[#0E6B5C]" />
+              ) : (
+                <Copy className="w-4 h-4" />
+              )}
+              {copiedSummary ? 'কপি হয়েছে' : 'সারাংশ কপি'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleExportCsv()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-xs font-semibold cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              CSV ডাউনলোড
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Period Selector */}
+      <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-2">
+          {periodButtons.map((btn) => (
+            <button
+              key={btn.id}
+              type="button"
+              onClick={() => setPeriod(btn.id)}
+              className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                period === btn.id
+                  ? 'bg-[#0E6B5C] text-white'
+                  : 'bg-[#FAF6F0] text-[#122622] hover:bg-[#EFE9DF]'
+              }`}
+            >
+              {btn.label}
+            </button>
+          ))}
+        </div>
+
+        {period === 'custom' ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <input
+              type="date"
+              value={customStart}
+              onChange={(e) => setCustomStart(e.target.value)}
+              className="px-3 py-1.5 rounded-lg border border-[#DDD5C7] bg-[#FAF6F0]/40"
+            />
+            <span className="text-[#5A6D68]">থেকে</span>
+            <input
+              type="date"
+              value={customEnd}
+              onChange={(e) => setCustomEnd(e.target.value)}
+              className="px-3 py-1.5 rounded-lg border border-[#DDD5C7] bg-[#FAF6F0]/40"
+            />
+          </div>
+        ) : (
+          <div className="text-xs font-medium text-[#5A6D68]">
+            সময়কাল: <span className="font-semibold text-[#122622]">{periodRangeLabelBn}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Honest Empty State if NO priced SIM bundles exist anywhere */}
+      {!summary.hasPricedBundleData && (
+        <div className="bg-[#FEF5E2] border border-[#E9A426]/50 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-[#9A6700] shrink-0 mt-0.5" />
+            <div className="text-sm text-[#6B4700]">
+              এখনো কোনো SIM বান্ডেলে কেনার দাম যোগ করা হয়নি। তাই গড় খরচ ও আনুমানিক লাভ হিসাব করা
+              যাচ্ছে না — কোনো অনুমান বা ভুয়া সংখ্যা দেখানো হচ্ছে না।
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onGoToSimStock}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-xs font-semibold shrink-0 cursor-pointer"
+          >
+            SIM স্টকে দাম যোগ করুন
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Single-User Mode vs Provider Mode Top Metric Cards */}
+      {isSingleUserMode ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
+            <div className="text-xs font-medium text-[#5A6D68]">বান্ডেল ক্রয় খরচ</div>
+            <div className="mt-1.5 text-2xl font-bold text-[#122622]">
+              {fmtMoney(summary.bundleBoughtInPeriodBdt)}
+            </div>
+            <div className="mt-1 text-xs text-[#5A6D68]">
+              দামসহ বান্ডেল (এই সময়ে): {fmtInt(summary.bundleBoughtInPeriodPricedCount)}টি • মোট দাম বাকি:{' '}
+              {fmtInt(summary.unpricedSimEntriesCount)}টি
+            </div>
+          </div>
+
+          <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
+            <div className="text-xs font-medium text-[#5A6D68]">পাঠানো SMS পার্ট</div>
+            <div className="mt-1.5 text-2xl font-bold text-[#0E6B5C]">
+              {fmtInt(summary.sentPartsInPeriod)}
+            </div>
+            <div className="mt-1 text-xs text-[#5A6D68]">
+              মোট মেসেজ: {fmtInt(summary.sentMessagesInPeriod)}টি
+            </div>
+          </div>
+
+          <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
+            <div className="text-xs font-medium text-[#5A6D68]">
+              পাঠানো SMS খরচ <span className="text-[#9A6700] font-semibold">(আনুমানিক)</span>
+            </div>
+            <div className="mt-1.5 text-2xl font-bold text-[#122622]">
+              {summary.estimatedSentCostBdt !== null
+                ? fmtMoney(summary.estimatedSentCostBdt)
+                : 'দাম দেওয়া হয়নি'}
+            </div>
+            <div className="mt-1 text-xs text-[#5A6D68]">
+              {summary.averageCostPerPartBdt !== null
+                ? `গড় ৳${summary.averageCostPerPartBdt.toFixed(3)} / পার্ট`
+                : 'দাম দিলে হিসাব দেখাবে'}
+            </div>
+          </div>
+
+          <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
+            <div className="text-xs font-medium text-[#5A6D68]">বর্তমান অবশিষ্ট SIM স্টক</div>
+            <div className="mt-1.5 text-2xl font-bold text-[#122622]">
+              {fmtInt(summary.remainingStockParts)} SMS
+            </div>
+            <div className="mt-1 text-xs text-[#5A6D68]">
+              {summary.remainingStockEstimatedValueBdt !== null
+                ? `আনুমানিক মূল্য: ${fmtMoney(summary.remainingStockEstimatedValueBdt)}`
+                : `মোট বান্ডেল এন্ট্রি: ${fmtInt(summary.totalSimEntriesCount)}টি`}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-[#5A6D68]">
+                  PayVerify নিশ্চিত আয়
+                </span>
+                <Wallet className="w-4 h-4 text-[#0E6B5C]" />
+              </div>
+              <div className="mt-1.5 text-2xl font-bold text-[#0E6B5C]">
+                {fmtMoney(summary.confirmedWebhookRevenueBdt)}
+              </div>
+              <div className="mt-1 text-xs text-[#5A6D68]">
+                {fmtInt(summary.confirmedWebhookCount)}টি যাচাইকৃত পেমেন্ট
+              </div>
+            </div>
+
+            <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
+              <div className="text-xs font-medium text-[#5A6D68]">
+                ম্যানুয়াল মার্ক-পেইড (আলাদা)
+              </div>
+              <div className="mt-1.5 text-2xl font-bold text-[#122622]">
+                {fmtMoney(summary.manualMarkedPaidBdt)}
+              </div>
+              <div className="mt-1 text-xs text-[#5A6D68]">
+                {fmtInt(summary.manualMarkedPaidCount)}টি ম্যানুয়াল এন্ট্রি • মোট:{' '}
+                {fmtMoney(totalCollectedBdt)}
+              </div>
+            </div>
+
+            <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
+              <div className="text-xs font-medium text-[#5A6D68]">
+                পাঠানো SMS খরচ <span className="text-[#9A6700] font-semibold">(আনুমানিক)</span>
+              </div>
+              <div className="mt-1.5 text-2xl font-bold text-[#122622]">
+                {summary.estimatedSentCostBdt !== null
+                  ? fmtMoney(summary.estimatedSentCostBdt)
+                  : 'দাম দেওয়া হয়নি'}
+              </div>
+              <div className="mt-1 text-xs text-[#5A6D68]">
+                {fmtInt(summary.sentPartsInPeriod)} পার্ট
+                {summary.averageCostPerPartBdt !== null
+                  ? ` × ৳${summary.averageCostPerPartBdt.toFixed(3)}`
+                  : ''}
+              </div>
+            </div>
+
+            <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-[#5A6D68]">
+                  মোট লাভ <span className="text-[#9A6700] font-semibold">(আনুমানিক)</span>
+                </span>
+                <TrendingUp className="w-4 h-4 text-[#E9A426]" />
+              </div>
+              <div
+                className={`mt-1.5 text-2xl font-bold ${
+                  summary.grossProfitEstimateBdt === null
+                    ? 'text-[#5A6D68]'
+                    : summary.grossProfitEstimateBdt >= 0
+                      ? 'text-[#0E6B5C]'
+                      : 'text-[#B42318]'
+                }`}
+              >
+                {summary.grossProfitEstimateBdt !== null
+                  ? fmtMoney(summary.grossProfitEstimateBdt)
+                  : 'দাম দেওয়া হয়নি'}
+              </div>
+              <div className="mt-1 text-xs text-[#5A6D68]">
+                {summary.grossMarginPct !== null
+                  ? `আনুমানিক মার্জিন: ${summary.grossMarginPct.toFixed(1)}%`
+                  : 'বান্ডেল দাম যোগ করলে দেখাবে'}
+              </div>
+            </div>
+          </div>
+
+          {/* Secondary Honest Breakdown Strip */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4 space-y-1">
+              <div className="text-xs font-semibold text-[#5A6D68]">এই সময়কালে বান্ডেল ক্রয়</div>
+              <div className="text-lg font-bold text-[#122622]">
+                {fmtMoney(summary.bundleBoughtInPeriodBdt)}{' '}
+                <span className="text-xs font-normal text-[#5A6D68]">
+                  ({fmtInt(summary.bundleBoughtInPeriodSms)} SMS)
+                </span>
+              </div>
+              <div className="text-xs text-[#5A6D68]">
+                সব বান্ডেলে দামসহ: {summary.pricedSimEntriesCount}টি • দাম ছাড়া:{' '}
+                {summary.unpricedSimEntriesCount}টি
+              </div>
+            </div>
+
+            <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4 space-y-1">
+              <div className="text-xs font-semibold text-[#5A6D68]">
+                অবশিষ্ট স্টক ও ছাড়/বোনাস
+              </div>
+              <div className="text-lg font-bold text-[#122622]">
+                {fmtInt(summary.remainingStockParts)} পার্ট
+                {summary.remainingStockEstimatedValueBdt !== null && (
+                  <span className="text-xs font-normal text-[#5A6D68] ml-1.5">
+                    (আনুমানিক {fmtMoney(summary.remainingStockEstimatedValueBdt)})
+                  </span>
+                )}
+              </div>
+              <div className="text-xs text-[#5A6D68]">
+                কুপন ছাড়: {fmtMoney(summary.couponDiscountBdt)} • রেফারেল বোনাস:{' '}
+                {fmtInt(summary.referralBonusSmsCount)} SMS
+              </div>
+            </div>
+
+            <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4 space-y-1">
+              <div className="text-xs font-semibold text-[#5A6D68]">গড় খরচের ভিত্তি</div>
+              <div className="text-sm font-semibold text-[#122622]">
+                {summary.averageCostPerPartBdt !== null
+                  ? `৳${summary.averageCostPerPartBdt.toFixed(3)} / SMS পার্ট`
+                  : 'দাম দেওয়া হয়নি'}
+              </div>
+              <div className="text-xs text-[#5A6D68]">{summary.averageCostBasisBn}</div>
+            </div>
+          </div>
+
+          {/* Per-Plan Margin Table */}
+          <div className="bg-white border border-[#E6DFD3] rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[#E6DFD3] flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-serif-bn text-lg font-bold text-[#122622]">
+                প্ল্যান অনুযায়ী আয় ও আনুমানিক মার্জিন
+              </h2>
+              <span className="text-xs text-[#5A6D68]">
+                আনুমানিক খরচ = গড় বান্ডেল রেট × প্ল্যান SMS
+              </span>
+            </div>
+            {summary.planMargins.length === 0 ? (
+              <div className="p-8 text-center text-sm text-[#5A6D68]">
+                এই সময়কালে কোনো পেইড ক্রয় রেকর্ড নেই।
+              </div>
+            ) : (
+              <>
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-sm">
+                    <thead>
+                      <tr className="bg-[#FAF6F0] border-b border-[#E6DFD3] text-xs font-semibold text-[#5A6D68]">
+                        <th className="py-3 px-4">প্ল্যান / ধরন</th>
+                        <th className="py-3 px-4 text-right">বিক্রয়</th>
+                        <th className="py-3 px-4 text-right">মোট SMS</th>
+                        <th className="py-3 px-4 text-right">নিশ্চিত আয়</th>
+                        <th className="py-3 px-4 text-right">ম্যানুয়াল (আলাদা)</th>
+                        <th className="py-3 px-4 text-right">খরচ (আনুমানিক)</th>
+                        <th className="py-3 px-4 text-right">লাভ (আনুমানিক)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#EFE9DF]">
+                      {summary.planMargins.map((row) => (
+                        <tr key={row.planId}>
+                          <td className="py-3 px-4 font-semibold text-[#122622]" data-no-translate="true">
+                            {row.planName}
+                          </td>
+                          <td className="py-3 px-4 text-right">{fmtInt(row.purchaseCount)}</td>
+                          <td className="py-3 px-4 text-right">{fmtInt(row.soldSms)}</td>
+                          <td className="py-3 px-4 text-right font-semibold text-[#0E6B5C]">
+                            {fmtMoney(row.confirmedRevenueBdt)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-[#7A5100]">
+                            {row.manualRevenueBdt > 0 ? fmtMoney(row.manualRevenueBdt) : '—'}
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            {row.estimatedCostBdt !== null ? fmtMoney(row.estimatedCostBdt) : '—'}
+                          </td>
+                          <td className="py-3 px-4 text-right font-semibold">
+                            {row.estimatedProfitBdt !== null
+                              ? `${fmtMoney(row.estimatedProfitBdt)}${
+                                  row.marginPct !== null ? ` (${row.marginPct.toFixed(1)}%)` : ''
+                                }`
+                              : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="md:hidden divide-y divide-[#EFE9DF]">
+                  {summary.planMargins.map((row) => (
+                    <div key={row.planId} className="p-4 space-y-1.5 text-sm">
+                      <div className="flex items-center justify-between font-bold text-[#122622]">
+                        <span data-no-translate="true">{row.planName}</span>
+                        <span className="text-[#0E6B5C]">{fmtMoney(row.confirmedRevenueBdt)}</span>
+                      </div>
+                      <div className="text-xs text-[#5A6D68] flex flex-wrap justify-between gap-2">
+                        <span>
+                          বিক্রয়: {fmtInt(row.purchaseCount)} • SMS: {fmtInt(row.soldSms)}
+                        </span>
+                        <span>
+                          আনুমানিক লাভ:{' '}
+                          {row.estimatedProfitBdt !== null ? fmtMoney(row.estimatedProfitBdt) : '—'}
+                        </span>
+                      </div>
+                      {row.manualRevenueBdt > 0 && (
+                        <div className="text-xs text-[#7A5100]">
+                          ম্যানুয়াল পেইড (আলাদা): {fmtMoney(row.manualRevenueBdt)}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Per-Customer Margin Table */}
+          <div className="bg-white border border-[#E6DFD3] rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[#E6DFD3] flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-serif-bn text-lg font-bold text-[#122622]">
+                গ্রাহক অনুযায়ী আয়, ব্যবহার ও আনুমানিক লাভ
+              </h2>
+              <span className="text-xs text-[#5A6D68]">
+                ম্যানুয়াল / ফ্রি ক্রেডিট আলাদাভাবে চিহ্নিত
+              </span>
+            </div>
+            {summary.customerMargins.length === 0 ? (
+              <div className="p-8 text-center text-sm text-[#5A6D68]">
+                এই সময়কালে কোনো গ্রাহকের পেমেন্ট বা পাঠানো SMS রেকর্ড নেই।
+              </div>
+            ) : (
+              <>
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-sm">
+                    <thead>
+                      <tr className="bg-[#FAF6F0] border-b border-[#E6DFD3] text-xs font-semibold text-[#5A6D68]">
+                        <th className="py-3 px-4">গ্রাহক</th>
+                        <th className="py-3 px-4 text-right">নিশ্চিত আয়</th>
+                        <th className="py-3 px-4 text-right">পাঠানো পার্ট</th>
+                        <th className="py-3 px-4 text-right">খরচ (আনুমানিক)</th>
+                        <th className="py-3 px-4 text-right">লাভ (আনুমানিক)</th>
+                        <th className="py-3 px-4">মন্তব্য</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#EFE9DF]">
+                      {summary.customerMargins.map((row) => (
+                        <tr key={row.userId}>
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-[#122622]" data-no-translate="true">
+                              {row.userName}
+                            </div>
+                            <div className="text-xs font-mono text-[#5A6D68]">
+                              {row.userEmailMasked}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right font-semibold text-[#0E6B5C]">
+                            {fmtMoney(row.confirmedRevenueBdt)}
+                          </td>
+                          <td className="py-3 px-4 text-right">{fmtInt(row.sentPartsInPeriod)}</td>
+                          <td className="py-3 px-4 text-right">
+                            {row.estimatedSentCostBdt !== null
+                              ? fmtMoney(row.estimatedSentCostBdt)
+                              : '—'}
+                          </td>
+                          <td
+                            className={`py-3 px-4 text-right font-semibold ${
+                              row.estimatedProfitBdt !== null && row.estimatedProfitBdt < 0
+                                ? 'text-[#B42318]'
+                                : 'text-[#122622]'
+                            }`}
+                          >
+                            {row.estimatedProfitBdt !== null
+                              ? fmtMoney(row.estimatedProfitBdt)
+                              : '—'}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-[#5A6D68]">
+                            {row.freeOrBonusCreditsNote || '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="md:hidden divide-y divide-[#EFE9DF]">
+                  {summary.customerMargins.map((row) => (
+                    <div key={row.userId} className="p-4 space-y-1.5 text-sm">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="font-bold text-[#122622]" data-no-translate="true">
+                            {row.userName}
+                          </div>
+                          <div className="text-xs font-mono text-[#5A6D68]">
+                            {row.userEmailMasked}
+                          </div>
+                        </div>
+                        <div className="font-bold text-[#0E6B5C]">
+                          {fmtMoney(row.confirmedRevenueBdt)}
+                        </div>
+                      </div>
+                      <div className="text-xs text-[#5A6D68] flex flex-wrap justify-between gap-2">
+                        <span>পাঠানো পার্ট: {fmtInt(row.sentPartsInPeriod)}</span>
+                        <span>
+                          আনুমানিক লাভ:{' '}
+                          {row.estimatedProfitBdt !== null ? fmtMoney(row.estimatedProfitBdt) : '—'}
+                        </span>
+                      </div>
+                      {row.freeOrBonusCreditsNote && (
+                        <div className="text-xs text-[#9A6700] bg-[#FEF5E2] rounded-lg px-2.5 py-1">
+                          {row.freeOrBonusCreditsNote}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+};

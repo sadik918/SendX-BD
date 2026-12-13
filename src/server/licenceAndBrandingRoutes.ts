@@ -39,7 +39,9 @@ import {
   type RemoteCommandType,
 } from '../utils/prompt04Rules';
 import { analyzeSmsText } from '../utils/smsUtils';
+import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { writeAdminAudit } from './prompt05Routes';
+import { requireAdminActorOrSend } from './prompt09Routes';
 
 export interface BackendSvcContext {
   db: Firestore;
@@ -509,6 +511,7 @@ async function acknowledgeDeviceCommand(
 
 export function registerLicenceAndBrandingRoutes(params: {
   app: Express;
+  firebaseConfig: ServerFirebaseConfig;
   getBackendService: () => Promise<BackendSvcContext>;
   verifySuperAdminBearerToken: (idToken: string) => Promise<{ uid: string; email: string } | null>;
   authenticateOptionalGatewayDevice: (req: Request) => Promise<
@@ -517,15 +520,14 @@ export function registerLicenceAndBrandingRoutes(params: {
     | { status: 'ok'; device: GatewayAuthInfo }
   >;
 }): void {
-  const { app, getBackendService, verifySuperAdminBearerToken, authenticateOptionalGatewayDevice } =
+  const { app, firebaseConfig, getBackendService, authenticateOptionalGatewayDevice } =
     params;
 
-  const extractBearer = (req: Request): string => {
-    const authHeader = req.header('Authorization') ?? '';
-    return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  };
+  const requireOwner = (req: Request, res: Response) =>
+    requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, { ownerOnly: true });
 
-  async function resolveAdminName(db: Firestore, admin: { uid: string; email: string }): Promise<string> {
+  async function resolveAdminName(db: Firestore, admin: { uid: string; email: string; name?: string }): Promise<string> {
+    if (admin.name && admin.name.trim()) return admin.name.trim();
     try {
       const snap = await getDoc(doc(db, 'users', admin.uid));
       if (snap.exists() && typeof snap.data().name === 'string' && snap.data().name.trim()) {
@@ -538,15 +540,12 @@ export function registerLicenceAndBrandingRoutes(params: {
   }
 
   // ---------------------------------------------------------------------------
-  // 1. SUPER ADMIN — LICENCE MANAGEMENT
+  // 1. SUPER ADMIN (OWNER ONLY) — LICENCE MANAGEMENT
   // ---------------------------------------------------------------------------
 
   app.post('/api/admin/licences', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireOwner(req, res);
+    if (!admin) return;
 
     const buyerName = typeof req.body?.buyerName === 'string' ? req.body.buyerName.trim().slice(0, 100) : '';
     const buyerContact =
@@ -677,11 +676,8 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/licences/:id/extend', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireOwner(req, res);
+    if (!admin) return;
 
     const licenceId = String(req.params.id || '').trim();
     const isLifetime = Boolean(req.body?.isLifetime);
@@ -758,11 +754,8 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/licences/:id/revoke', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireOwner(req, res);
+    if (!admin) return;
 
     const licenceId = String(req.params.id || '').trim();
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : '';
@@ -837,11 +830,8 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/licences/:id/reactivate', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireOwner(req, res);
+    if (!admin) return;
 
     const licenceId = String(req.params.id || '').trim();
     const reason =
@@ -916,11 +906,8 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/licences/:id/reset-binding', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireOwner(req, res);
+    if (!admin) return;
 
     const licenceId = String(req.params.id || '').trim();
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : '';
@@ -1003,11 +990,8 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/licences/:id/note', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireOwner(req, res);
+    if (!admin) return;
 
     const licenceId = String(req.params.id || '').trim();
     const note =
@@ -1373,11 +1357,10 @@ export function registerLicenceAndBrandingRoutes(params: {
   // ---------------------------------------------------------------------------
 
   app.post('/api/admin/gateway/:deviceUid/commands', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'remotePhoneCommands',
+    });
+    if (!admin) return;
 
     const deviceUid = String(req.params.deviceUid || '').trim();
     const command = req.body?.command as RemoteCommandType;
@@ -1466,6 +1449,7 @@ export function registerLicenceAndBrandingRoutes(params: {
         action: `remote_command_${command}`,
         detailBn: `${String(dev.deviceName || 'গেটওয়ে ফোন')}-এ "${command}" রিমোট কমান্ড পাঠানো হয়েছে${maskedTestNumber ? ` (${maskedTestNumber})` : ''}।`,
         targetId: deviceUid,
+        actorRole: admin.isOwner ? 'owner' : 'staff',
         adminUid: admin.uid,
         adminName,
         adminEmail: admin.email,
@@ -1489,11 +1473,10 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/gateway/:deviceUid/commands/:commandId/resend', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'remotePhoneCommands',
+    });
+    if (!admin) return;
 
     const deviceUid = String(req.params.deviceUid || '').trim();
     const oldCommandId = String(req.params.commandId || '').trim();
@@ -1599,11 +1582,8 @@ export function registerLicenceAndBrandingRoutes(params: {
   // ---------------------------------------------------------------------------
 
   app.post('/api/admin/branding', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireOwner(req, res);
+    if (!admin) return;
 
     const brandNameRaw =
       typeof req.body?.brandName === 'string' ? req.body.brandName.trim().slice(0, 60) : '';
@@ -1745,11 +1725,8 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/branding/reset', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireOwner(req, res);
+    if (!admin) return;
 
     try {
       const { db } = await getBackendService();
@@ -1802,11 +1779,8 @@ export function registerLicenceAndBrandingRoutes(params: {
   // ---------------------------------------------------------------------------
 
   app.post('/api/admin/edition', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireOwner(req, res);
+    if (!admin) return;
 
     const nextMode: EditionMode =
       req.body?.mode === 'single_user' ? 'single_user' : 'provider';
@@ -1867,11 +1841,8 @@ export function registerLicenceAndBrandingRoutes(params: {
   // ---------------------------------------------------------------------------
 
   app.post('/api/owner/single-user-send', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const admin = await requireOwner(req, res);
+    if (!admin) return;
 
     const toRaw = typeof req.body?.to === 'string' ? req.body.to.trim() : '';
     const messageRaw = typeof req.body?.message === 'string' ? req.body.message.trim() : '';

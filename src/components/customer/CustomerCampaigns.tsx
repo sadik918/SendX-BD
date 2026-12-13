@@ -34,8 +34,11 @@ import {
   prepareCampaignRecipients,
   validateScheduleFutureMs,
 } from '../../utils/prompt05Rules';
+import { auth } from '../../lib/firebase';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import { useOffline, useOfflineDraft } from '../OfflineContext';
+import { usePreferences } from '../PreferencesContext';
 
 interface CustomerCampaignsProps {
   userBalance: number;
@@ -69,6 +72,19 @@ export function CustomerCampaigns({
   initialTemplate,
   onClearInitialTemplate,
 }: CustomerCampaignsProps) {
+  const { isOnline, getBlockedMessage } = useOffline();
+  const { tr } = usePreferences();
+  const {
+    loadDraft,
+    saveDraft,
+    clearDraft,
+    restoredFromDraft,
+    setRestoredFromDraft,
+  } = useOfflineDraft('merchant_campaign', auth.currentUser?.uid, {
+    name: '',
+    messageBody: '',
+    pastedNumbersText: '',
+  });
   const [view, setView] = useState<'list' | 'builder'>('list');
   const [editingCampaign, setEditingCampaign] = useState<CampaignRecord | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -94,6 +110,11 @@ export function CustomerCampaigns({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
+    if (view !== 'builder' || editingCampaign) return;
+    saveDraft({ name, messageBody, pastedNumbersText });
+  }, [view, editingCampaign, name, messageBody, pastedNumbersText, saveDraft]);
+
+  useEffect(() => {
     if (initialTemplate) {
       setEditingCampaign(null);
       setName(`${initialTemplate.title} ক্যাম্পেইন`);
@@ -113,12 +134,21 @@ export function CustomerCampaigns({
 
   const openNewBuilder = () => {
     setEditingCampaign(null);
-    setName('');
+    const saved = loadDraft();
+    if (saved && (saved.name || saved.messageBody || saved.pastedNumbersText)) {
+      setName(saved.name);
+      setMessageBody(saved.messageBody);
+      setPastedNumbersText(saved.pastedNumbersText);
+      setRestoredFromDraft(true);
+    } else {
+      setName('');
+      setMessageBody('');
+      setPastedNumbersText('');
+      setRestoredFromDraft(false);
+    }
     setTemplateId('');
-    setMessageBody('');
     setSelectedGroupIds([]);
     setSelectedContactIds([]);
-    setPastedNumbersText('');
     setMode('now');
     const def = getDefaultDhakaScheduleInputs();
     setScheduleDate(def.dateStr);
@@ -224,6 +254,11 @@ export function CustomerCampaigns({
     e.preventDefault();
     setFeedback(null);
 
+    if (!isOnline) {
+      setFeedback({ type: 'err', text: getBlockedMessage() });
+      return;
+    }
+
     if (!name.trim()) {
       setFeedback({ type: 'err', text: 'ক্যাম্পেইনের একটি নাম দিন।' });
       return;
@@ -268,6 +303,7 @@ export function CustomerCampaigns({
           scheduleTime: mode === 'scheduled' ? scheduleTime : undefined,
         });
         setFeedback({ type: 'ok', text: res.message });
+        clearDraft();
       }
       setView('list');
       setEditingCampaign(null);
@@ -283,6 +319,11 @@ export function CustomerCampaigns({
 
   const handleConfirmCancelScheduled = async () => {
     if (!cancelTarget) return;
+    if (!isOnline) {
+      setFeedback({ type: 'err', text: getBlockedMessage() });
+      setCancelTarget(null);
+      return;
+    }
     setCancelling(true);
     try {
       const res = await cancelScheduledCampaignApi(cancelTarget.id);
@@ -299,6 +340,10 @@ export function CustomerCampaigns({
   };
 
   const handleConfirmReduced = async (campaignId: string) => {
+    if (!isOnline) {
+      setFeedback({ type: 'err', text: getBlockedMessage() });
+      return;
+    }
     setConfirmingId(campaignId);
     setFeedback(null);
     try {
@@ -315,6 +360,10 @@ export function CustomerCampaigns({
   };
 
   const handleDeclineReduced = async (campaignId: string) => {
+    if (!isOnline) {
+      setFeedback({ type: 'err', text: getBlockedMessage() });
+      return;
+    }
     setConfirmingId(campaignId);
     setFeedback(null);
     try {
@@ -346,6 +395,33 @@ export function CustomerCampaigns({
             {editingCampaign ? 'শিডিউল ক্যাম্পেইন সম্পাদনা' : 'নতুন ক্যাম্পেইন তৈরি'}
           </h1>
         </div>
+
+        {!editingCampaign &&
+          (restoredFromDraft || (!isOnline && (name.trim() || messageBody.trim()))) && (
+            <div
+              role="status"
+              className="rounded-[16px] bg-[#FFF8EB] border border-[#F3D79B] px-4 py-3 text-xs sm:text-sm text-[#8A5A00] flex flex-wrap items-center justify-between gap-2"
+            >
+              <span>
+                {tr(
+                  'অপ্রেরিত ক্যাম্পেইন খসড়া (ডিভাইসে সংরক্ষিত) — ইন্টারনেট ফিরলেও নিজে থেকে শুরু হবে না।',
+                  'Unsent campaign draft (saved on device) — will not launch automatically on reconnect.'
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setName('');
+                  setMessageBody('');
+                  setPastedNumbersText('');
+                  clearDraft();
+                }}
+                className="font-semibold underline underline-offset-2 cursor-pointer"
+              >
+                {tr('খসড়া মুছুন', 'Discard draft')}
+              </button>
+            </div>
+          )}
 
         {feedback && (
           <div
@@ -389,7 +465,7 @@ export function CustomerCampaigns({
                   >
                     <option value="">হাতে বার্তা লিখুন / কোনো টেমপ্লেট নয়</option>
                     {templates.map((t) => (
-                      <option key={t.id} value={t.id}>
+                      <option key={t.id} value={t.id} data-no-translate="true">
                         {t.title}
                       </option>
                     ))}
@@ -463,7 +539,7 @@ export function CustomerCampaigns({
                               : 'bg-[#FAF6F0] text-[#44544F] border-[#DFD8CC]'
                           }`}
                         >
-                          {g.name} ({formatNumber(count)})
+                          <span data-no-translate="true">{g.name}</span> ({formatNumber(count)})
                         </button>
                       );
                     })}
@@ -505,7 +581,9 @@ export function CustomerCampaigns({
                                 )
                               }
                             />
-                            <span className="truncate font-semibold text-[#122622]">{c.name}</span>
+                            <span className="truncate font-semibold text-[#122622]" data-no-translate="true">
+                              {c.name}
+                            </span>
                           </span>
                           <span className="font-mono text-[11px] text-[#5A6A65] shrink-0">
                             {c.optedOut ? 'অব্যাহতি' : c.phone}
@@ -664,6 +742,7 @@ export function CustomerCampaigns({
               <button
                 type="submit"
                 disabled={
+                  !isOnline ||
                   submitting ||
                   !prepSummary.valid ||
                   !balancePlan.allowed ||
@@ -671,7 +750,9 @@ export function CustomerCampaigns({
                 }
                 className="w-full min-h-[48px] px-4 py-3 rounded-xl brand-bg text-white text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
               >
-                {submitting ? (
+                {!isOnline ? (
+                  tr('অফলাইন — ক্যাম্পেইন পাঠানো বন্ধ', 'Offline — Campaign paused')
+                ) : submitting ? (
                   'প্রক্রিয়াকরণ হচ্ছে...'
                 ) : editingCampaign ? (
                   'শিডিউল আপডেট করুন'
@@ -751,7 +832,9 @@ export function CustomerCampaigns({
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-lg font-bold text-[#122622]">{c.name}</h3>
+                      <h3 className="text-lg font-bold text-[#122622]" data-no-translate="true">
+                        {c.name}
+                      </h3>
                       <span className={`px-2.5 py-0.5 rounded-lg text-xs font-bold ${statusTone}`}>
                         {getCampaignStatusLabelBn(c.status)}
                       </span>
@@ -785,7 +868,10 @@ export function CustomerCampaigns({
                   )}
                 </div>
 
-                <p className="text-sm text-[#2A3A35] bg-[#FAF6F0]/60 p-3 rounded-xl border border-[#F0EAE1] break-words">
+                <p
+                  data-no-translate="true"
+                  className="text-sm text-[#2A3A35] bg-[#FAF6F0]/60 p-3 rounded-xl border border-[#F0EAE1] break-words"
+                >
                   {c.messageBody}
                 </p>
 

@@ -24,20 +24,35 @@ import {
   saveAdminAbuseSettingsApi,
   type AdminGlobalOptOutItem,
 } from '../../services/firestoreService';
-import type { CampaignRecord, GlobalAbuseSettings } from '../../types/models';
+import type {
+  AdminActorSession,
+  CampaignRecord,
+  GlobalAbuseSettings,
+} from '../../types/models';
 import { DEFAULT_GLOBAL_ABUSE_SETTINGS } from '../../utils/prompt08Rules';
 import { getCampaignStatusLabelBn } from '../../utils/prompt05Rules';
+import {
+  canActorPerformPermission,
+  createOwnerActorSession,
+} from '../../utils/prompt09Rules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 
 interface AdminAbuseControlProps {
+  actorSession?: AdminActorSession;
   campaigns: CampaignRecord[];
 }
 
-export function AdminAbuseControl({ campaigns }: AdminAbuseControlProps) {
+export function AdminAbuseControl({
+  actorSession = createOwnerActorSession(),
+  campaigns,
+}: AdminAbuseControlProps) {
+  const canApprove = canActorPerformPermission(actorSession, 'campaignApproval');
+  const canManageAbuse = canActorPerformPermission(actorSession, 'manageBlockedWordsOptOut');
+
   const [subTab, setSubTab] = useState<'approvals' | 'settings' | 'blocked_words' | 'opt_outs'>(
-    'approvals'
+    canApprove ? 'approvals' : 'settings'
   );
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(canManageAbuse);
   const [saving, setSaving] = useState(false);
   const [locked, setLocked] = useState(true);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -62,6 +77,10 @@ export function AdminAbuseControl({ campaigns }: AdminAbuseControlProps) {
   const [reducedCountInput, setReducedCountInput] = useState('');
 
   const loadAll = async () => {
+    if (!canManageAbuse) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const [cfg, list] = await Promise.all([
@@ -96,7 +115,7 @@ export function AdminAbuseControl({ campaigns }: AdminAbuseControlProps) {
 
   useEffect(() => {
     void loadAll();
-  }, []);
+  }, [canManageAbuse]);
 
   const approvalQueue = campaigns.filter(
     (c) => c.status === 'pending_approval' || c.status === 'reduced_pending_confirm'
@@ -286,68 +305,74 @@ export function AdminAbuseControl({ campaigns }: AdminAbuseControlProps) {
 
       {/* Sub-tab bar */}
       <div className="flex flex-wrap gap-2">
-        <button
-          type="button"
-          onClick={() => setSubTab('approvals')}
-          className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer inline-flex items-center gap-2 ${
-            subTab === 'approvals'
-              ? 'bg-[#0E6B5C] text-white'
-              : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
-          }`}
-        >
-          <span>অনুমোদন কিউ</span>
-          {approvalQueue.length > 0 && (
-            <span
-              className={`px-2 py-0.5 rounded-full text-xs font-bold tabular-nums ${
-                subTab === 'approvals'
-                  ? 'bg-[#E9A426] text-[#122622]'
-                  : 'bg-[#FFF3DC] text-[#8A5A00]'
+        {canApprove && (
+          <button
+            type="button"
+            onClick={() => setSubTab('approvals')}
+            className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer inline-flex items-center gap-2 ${
+              subTab === 'approvals'
+                ? 'bg-[#0E6B5C] text-white'
+                : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
+            }`}
+          >
+            <span>অনুমোদন কিউ</span>
+            {approvalQueue.length > 0 && (
+              <span
+                className={`px-2 py-0.5 rounded-full text-xs font-bold tabular-nums ${
+                  subTab === 'approvals'
+                    ? 'bg-[#E9A426] text-[#122622]'
+                    : 'bg-[#FFF3DC] text-[#8A5A00]'
+                }`}
+              >
+                {formatNumber(approvalQueue.length)}
+              </span>
+            )}
+          </button>
+        )}
+
+        {canManageAbuse && (
+          <>
+            <button
+              type="button"
+              onClick={() => setSubTab('settings')}
+              className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
+                subTab === 'settings'
+                  ? 'bg-[#0E6B5C] text-white'
+                  : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
               }`}
             >
-              {formatNumber(approvalQueue.length)}
-            </span>
-          )}
-        </button>
+              সুরক্ষা নিয়ম ও সীমা
+            </button>
 
-        <button
-          type="button"
-          onClick={() => setSubTab('settings')}
-          className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
-            subTab === 'settings'
-              ? 'bg-[#0E6B5C] text-white'
-              : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
-          }`}
-        >
-          সুরক্ষা নিয়ম ও সীমা
-        </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('blocked_words')}
+              className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer inline-flex items-center gap-2 ${
+                subTab === 'blocked_words'
+                  ? 'bg-[#0E6B5C] text-white'
+                  : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
+              }`}
+            >
+              <span>ব্লক তালিকা</span>
+              <span className="text-xs opacity-80 tabular-nums">
+                ({formatNumber(settings.blockedWords.length)})
+              </span>
+            </button>
 
-        <button
-          type="button"
-          onClick={() => setSubTab('blocked_words')}
-          className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer inline-flex items-center gap-2 ${
-            subTab === 'blocked_words'
-              ? 'bg-[#0E6B5C] text-white'
-              : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
-          }`}
-        >
-          <span>ব্লক তালিকা</span>
-          <span className="text-xs opacity-80 tabular-nums">
-            ({formatNumber(settings.blockedWords.length)})
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setSubTab('opt_outs')}
-          className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer inline-flex items-center gap-2 ${
-            subTab === 'opt_outs'
-              ? 'bg-[#0E6B5C] text-white'
-              : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
-          }`}
-        >
-          <span>গ্লোবাল Opt-Out</span>
-          <span className="text-xs opacity-80 tabular-nums">({formatNumber(optOuts.length)})</span>
-        </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('opt_outs')}
+              className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer inline-flex items-center gap-2 ${
+                subTab === 'opt_outs'
+                  ? 'bg-[#0E6B5C] text-white'
+                  : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
+              }`}
+            >
+              <span>গ্লোবাল Opt-Out</span>
+              <span className="text-xs opacity-80 tabular-nums">({formatNumber(optOuts.length)})</span>
+            </button>
+          </>
+        )}
       </div>
 
       {feedback && (

@@ -20,6 +20,7 @@ import {
   type AdminPaymentSettingsDto,
 } from '../../services/firestoreService';
 import type {
+  AdminActorSession,
   PaymentAuditRecord,
   PurchaseRecord,
   WebhookRejectionRecord,
@@ -31,10 +32,16 @@ import {
   getPurchaseStatusLabelBn,
   type PurchaseStatusV3,
 } from '../../utils/paymentClientUtils';
+import {
+  canActorPerformPermission,
+  createOwnerActorSession,
+} from '../../utils/prompt09Rules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import { useOffline } from '../OfflineContext';
 
 interface AdminPaymentsProps {
+  actorSession?: AdminActorSession;
   purchases: PurchaseRecord[];
   audits: PaymentAuditRecord[];
   rejections: WebhookRejectionRecord[];
@@ -50,9 +57,18 @@ function formatIsoDate(iso: string | null): string {
   return formatDateTime(d);
 }
 
-export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsProps) {
-  const [subTab, setSubTab] = useState<PaymentSubTab>('settings');
-  const [loading, setLoading] = useState(true);
+export function AdminPayments({
+  actorSession = createOwnerActorSession(),
+  purchases,
+  audits,
+  rejections,
+}: AdminPaymentsProps) {
+  const { isOnline, getBlockedMessage } = useOffline();
+  const isOwner = actorSession.isOwner;
+  const canMarkManualPaid = canActorPerformPermission(actorSession, 'manualMarkPaid');
+
+  const [subTab, setSubTab] = useState<PaymentSubTab>(isOwner ? 'settings' : 'purchases');
+  const [loading, setLoading] = useState(isOwner);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [config, setConfig] = useState<AdminPaymentSettingsDto>({
@@ -113,8 +129,13 @@ export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsPr
   };
 
   useEffect(() => {
+    if (!isOwner) {
+      setLoading(false);
+      if (subTab === 'settings') setSubTab('purchases');
+      return;
+    }
     void loadSettings();
-  }, []);
+  }, [isOwner]);
 
   const handleCopyWebhookUrl = async () => {
     if (!webhookUrl) return;
@@ -137,6 +158,10 @@ export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsPr
 
   const handleSavePv = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isOnline) {
+      setPvNotice({ ok: false, text: getBlockedMessage() });
+      return;
+    }
     setSavingPv(true);
     setPvNotice(null);
     setTestResult(null);
@@ -164,6 +189,10 @@ export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsPr
   };
 
   const handleTestConnection = async () => {
+    if (!isOnline) {
+      setTestResult({ ok: false, text: getBlockedMessage() });
+      return;
+    }
     setTestingConn(true);
     setTestResult(null);
     try {
@@ -188,6 +217,10 @@ export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsPr
 
   const handleSaveRate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isOnline) {
+      setRateNotice({ ok: false, text: getBlockedMessage() });
+      return;
+    }
     setSavingRate(true);
     setRateNotice(null);
     try {
@@ -216,6 +249,10 @@ export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsPr
     e.preventDefault();
     if (!manualTarget) return;
     setManualError(null);
+    if (!isOnline) {
+      setManualError(getBlockedMessage());
+      return;
+    }
     if (manualReason.trim().length < 3) {
       setManualError('কারণ লেখা বাধ্যতামূলক (কমপক্ষে ৩ অক্ষর)।');
       return;
@@ -243,17 +280,24 @@ export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsPr
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">পেমেন্ট সেটিংস</h1>
+        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
+          {isOwner ? 'পেমেন্ট সেটিংস' : 'পেমেন্ট অর্ডার'}
+        </h1>
         <div
           role="tablist"
           aria-label="পেমেন্ট সেকশন"
           className="inline-flex rounded-xl bg-white border border-[#E5DED3] p-1 gap-1"
         >
-          {[
-            { id: 'settings' as const, label: 'PayVerify ও রেট' },
-            { id: 'purchases' as const, label: `অর্ডার (${formatNumber(purchases.length)})` },
-            { id: 'audits' as const, label: `অডিট (${formatNumber(audits.length + rejections.length)})` },
-          ].map((tab) => (
+          {(
+            [
+              ...(isOwner ? [{ id: 'settings' as const, label: 'PayVerify ও রেট' }] : []),
+              { id: 'purchases' as const, label: `অর্ডার (${formatNumber(purchases.length)})` },
+              {
+                id: 'audits' as const,
+                label: `অডিট (${formatNumber(audits.length + rejections.length)})`,
+              },
+            ] as Array<{ id: PaymentSubTab; label: string }>
+          ).map((tab) => (
             <button
               key={tab.id}
               type="button"
@@ -272,7 +316,7 @@ export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsPr
         </div>
       </div>
 
-      {subTab === 'settings' && (
+      {isOwner && subTab === 'settings' && (
         <div className="space-y-6 max-w-3xl">
           {/* Honest PayVerify Single Source of Truth Line */}
           <div className="card-surface p-4 border border-[#ECE5DA] flex items-start gap-3">
@@ -763,15 +807,24 @@ export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsPr
                             </div>
                           </td>
                           <td className="px-4 py-3">
-                            <div className="font-semibold text-[#122622]">{p.userName}</div>
-                            <div className="text-xs text-[#5A6A65]">{p.userEmail}</div>
+                            <div className="font-semibold text-[#122622]" data-no-translate="true">
+                              {p.userName}
+                            </div>
+                            <div className="text-xs text-[#5A6A65]" data-no-translate="true">
+                              {p.userEmail}
+                            </div>
                           </td>
                           <td className="px-4 py-3">
-                            <div className="font-medium text-[#122622]">
+                            <div
+                              className="font-medium text-[#122622]"
+                              data-no-translate={p.type === 'plan' && p.planName ? 'true' : undefined}
+                            >
                               {p.type === 'plan' ? p.planName || 'প্ল্যান' : 'কাস্টম টপ-আপ'}
                             </div>
                             {p.websiteName && (
-                              <div className="text-xs text-[#0E6B5C]">রিচার্জ লিংক: {p.websiteName}</div>
+                              <div className="text-xs text-[#0E6B5C]">
+                                রিচার্জ লিংক: <span data-no-translate="true">{p.websiteName}</span>
+                              </div>
                             )}
                             {p.transactionId && (
                               <div className="font-mono text-[11px] text-[#5A6A65]">
@@ -780,7 +833,7 @@ export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsPr
                             )}
                             {p.manualMarkReason && (
                               <div className="text-xs text-[#8A5A00] mt-0.5">
-                                ম্যানুয়াল: {p.manualMarkReason}
+                                ম্যানুয়াল: <span data-no-translate="true">{p.manualMarkReason}</span>
                               </div>
                             )}
                           </td>
@@ -805,18 +858,22 @@ export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsPr
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap">
                             {p.status !== 'paid' ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setManualTarget(p);
-                                  setManualReason('');
-                                  setManualError(null);
-                                  setManualSuccess(null);
-                                }}
-                                className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#0E6B5C]/30 text-xs font-semibold text-[#0E6B5C] hover:bg-[#EEF6F4] cursor-pointer"
-                              >
-                                পরিশোধিত চিহ্নিত করুন
-                              </button>
+                              canMarkManualPaid ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setManualTarget(p);
+                                    setManualReason('');
+                                    setManualError(null);
+                                    setManualSuccess(null);
+                                  }}
+                                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#0E6B5C]/30 text-xs font-semibold text-[#0E6B5C] hover:bg-[#EEF6F4] cursor-pointer"
+                                >
+                                  পরিশোধিত চিহ্নিত করুন
+                                </button>
+                              ) : (
+                                <span className="text-xs text-[#6B7A75]">শুধু দেখার অনুমতি</span>
+                              )
                             ) : (
                               <span className="text-xs text-[#6B7A75]">সম্পন্ন</span>
                             )}
@@ -866,14 +923,20 @@ export function AdminPayments({ purchases, audits, rejections }: AdminPaymentsPr
                           </td>
                           <td className="px-4 py-3">
                             <div className="font-mono text-xs font-bold text-[#122622]">{a.reference}</div>
-                            <div className="text-xs text-[#5A6A65]">{a.userName}</div>
+                            <div className="text-xs text-[#5A6A65]" data-no-translate="true">
+                              {a.userName}
+                            </div>
                           </td>
                           <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap">
                             <div className="font-bold text-[#0E6B5C]">+{formatNumber(a.smsCount)} SMS</div>
                             <div className="text-xs text-[#5A6A65]">৳{formatBdtAmount(a.amountBdt)}</div>
                           </td>
-                          <td className="px-4 py-3 text-sm text-[#1A2421]">{a.reason}</td>
-                          <td className="px-4 py-3 text-xs text-[#5A6A65]">{a.adminName}</td>
+                          <td className="px-4 py-3 text-sm text-[#1A2421]" data-no-translate="true">
+                            {a.reason}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-[#5A6A65]" data-no-translate="true">
+                            {a.adminName}
+                          </td>
                         </tr>
                       ))}
                     </tbody>

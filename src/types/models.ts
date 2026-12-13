@@ -127,6 +127,10 @@ export interface SimStockEntry {
   totalSmsBought: number;
   sentSmsCount: number;
   expiryDate: string;
+  pricePaidBdt?: number | null;
+  boughtDate?: string | null;
+  boughtFromNote?: string | null;
+  costUpdatedAt?: Timestamp | null;
   createdBy: string;
   createdAt: Timestamp | null;
 }
@@ -521,7 +525,13 @@ export type AdminAuditCategory =
   | 'branding'
   | 'gateway'
   | 'abuse'
-  | 'support';
+  | 'support'
+  | 'staff'
+  | 'auth'
+  | 'simstock'
+  | 'plans'
+  | 'export'
+  | 'security';
 
 export interface AdminAuditRecord {
   id: string;
@@ -530,6 +540,11 @@ export interface AdminAuditRecord {
   detailBn: string;
   reason: string | null;
   targetId: string | null;
+  targetLabel?: string | null;
+  beforeValue?: string | null;
+  afterValue?: string | null;
+  actorRole?: 'owner' | 'staff';
+  actorEmailMasked?: string | null;
   adminUid: string;
   adminName: string;
   adminEmail: string;
@@ -647,6 +662,367 @@ export interface SupportInternalNoteRecord {
   adminUid: string;
   adminName: string;
   createdAt: Timestamp | null;
+}
+
+// =============================================================================
+// Prompt 09: Admin Staff Roles, Complete Immutable Audit & Bundle Cost/Profit
+// =============================================================================
+
+export type StaffRolePreset = 'support' | 'operations' | 'accounts' | 'custom';
+
+export type StaffPermissionKey =
+  | 'viewDashboard'
+  | 'viewCustomers'
+  | 'toggleCustomerStatus'
+  | 'adjustCustomerBalance'
+  | 'viewPayments'
+  | 'manualMarkPaid'
+  | 'managePlans'
+  | 'manageCoupons'
+  | 'manageReferrals'
+  | 'viewGatewayPhones'
+  | 'remotePhoneCommands'
+  | 'pairDisconnectPhone'
+  | 'viewReports'
+  | 'campaignApproval'
+  | 'manageBlockedWordsOptOut'
+  | 'replySupportTickets'
+  | 'viewProfitCost'
+  | 'exportData'
+  | 'viewAudits';
+
+export type StaffPermissionsMap = Record<StaffPermissionKey, boolean>;
+
+export type AdminStaffStatus = 'invited' | 'active' | 'disabled';
+
+export interface AdminStaffRecord {
+  id: string;
+  uid: string | null;
+  name: string;
+  email: string;
+  rolePreset: StaffRolePreset;
+  permissions: StaffPermissionsMap;
+  status: AdminStaffStatus;
+  sessionInvalidBeforeMs?: number | null;
+  lastLoginAt: Timestamp | null;
+  invitedAt: Timestamp | null;
+  activatedAt: Timestamp | null;
+  inviteExpiresAtMs?: number | null;
+  createdBy: string;
+  createdByName: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface PendingPhoneBundleRecord {
+  id: string;
+  deviceUid: string;
+  deviceId: string;
+  deviceName: string;
+  simNumber: string;
+  operator: BdOperator;
+  totalSmsBought: number;
+  pricePaidBdt: number | null;
+  boughtDate: string;
+  expiryDate: string;
+  note: string | null;
+  status: 'pending' | 'confirmed' | 'dismissed';
+  confirmedSimStockId?: string | null;
+  reportedAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface AdminActorSession {
+  isOwner: boolean;
+  isStaff: boolean;
+  staffId: string | null;
+  staffName: string | null;
+  staffRole: StaffRolePreset | null;
+  permissions: StaffPermissionsMap;
+}
+
+// =============================================================================
+// Prompt 10: User Theme, Language & Accessibility Preferences
+// =============================================================================
+
+export type ThemePreference = 'system' | 'light' | 'dark';
+export type LanguagePreference = 'bn' | 'en';
+export type TextSizePreference = 'sm' | 'md' | 'lg' | 'xl';
+
+export interface UserPreferences {
+  theme: ThemePreference;
+  language: LanguagePreference;
+  textSize: TextSizePreference;
+  highContrast: boolean;
+  reduceMotion: boolean;
+  updatedAt?: Timestamp | null;
+}
+
+// =============================================================================
+// Prompt 11: Account Security, Hardening, Backup/Restore, Status & Launch
+// =============================================================================
+
+export type BackupReminderInterval = 'weekly' | 'monthly' | 'off';
+
+export interface RateLimitConfig {
+  authPerMinPerIp: number;
+  rechargePerMinPerIp: number;
+  sendApiPerMinPerKey: number;
+  sandboxApiPerMinPerKey?: number;
+  sendApiPerMinPerIp: number;
+  gatewayPerMinPerDevice: number;
+  licencePerMinPerIp: number;
+  supportTicketPerHourPerUser: number;
+}
+
+export interface SecuritySettings {
+  maxFailedAttempts: number;
+  lockoutMinutes: number;
+  merchantIdleTimeoutHours: number;
+  adminIdleTimeoutHours: number;
+  rateLimits: RateLimitConfig;
+  captchaEnabled: boolean;
+  captchaSiteKey: string;
+  captchaSecretConfigured: boolean;
+  captchaSecretMasked: string;
+  backupReminderInterval: BackupReminderInterval;
+  canonicalUrl: string;
+  canonicalUrlLocked: boolean;
+  checklistHiddenWhenComplete: boolean;
+  updatedAt: Timestamp | null;
+}
+
+export interface MaintenanceSettings {
+  enabled: boolean;
+  messageBn: string;
+  messageEn: string;
+  estimatedEndIso: string | null;
+  plannedBannerActive: boolean;
+  plannedBannerBn: string;
+  plannedBannerEn: string;
+  statusPagePublished: boolean;
+  updatedAt: Timestamp | null;
+}
+
+export interface UserSessionRecord {
+  id: string;
+  uid: string;
+  portal: 'merchant' | 'admin';
+  deviceLabel: string;
+  maskedIp: string;
+  totpVerified: boolean;
+  createdAtMs: number;
+  lastActiveAtMs: number;
+  revokedAtMs: number | null;
+  isCurrent?: boolean;
+}
+
+export interface LockedAccountEntry {
+  id: string;
+  kind: 'email' | 'ip';
+  maskedTarget: string;
+  failedCount: number;
+  lockedUntilMs: number;
+  lastFailedAtMs: number;
+}
+
+export interface DataDeletionRequestRecord {
+  id: string;
+  userId: string;
+  userName: string;
+  maskedEmail: string;
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+  requestedAtIso: string;
+  processedAtIso: string | null;
+  processedByName: string | null;
+}
+
+export interface LaunchChecklistItem {
+  id: string;
+  labelBn: string;
+  labelEn: string;
+  done: boolean;
+  targetTab: string;
+}
+
+export interface LaunchChecklistResult {
+  items: LaunchChecklistItem[];
+  completedCount: number;
+  totalCount: number;
+  allComplete: boolean;
+}
+
+export interface PublicStatusPayload {
+  ok: boolean;
+  statusPagePublished: boolean;
+  websiteApiStatus: 'operational' | 'degraded';
+  onlineGatewayCount: number;
+  queueWaitingBand: '0' | '1–50' | '50+';
+  lastSmsSentAtIso: string | null;
+  maintenance: {
+    enabled: boolean;
+    messageBn: string;
+    messageEn: string;
+    estimatedEndIso: string | null;
+  };
+  plannedMaintenance: {
+    active: boolean;
+    bannerBn: string;
+    bannerEn: string;
+  };
+  checkedAtIso: string;
+  checkedAtMs: number;
+}
+
+export interface AdminHealthPayload {
+  ok: boolean;
+  uptimeSeconds: number;
+  dbCheck: {
+    readOk: boolean;
+    writeOk: boolean;
+    latencyMs: number | null;
+    checkedAtIso: string;
+  };
+  phones: Array<{
+    deviceId: string;
+    deviceName: string;
+    online: boolean;
+    lastSeenIso: string | null;
+    paused: boolean;
+  }>;
+  queueDepth: number;
+  oldestWaitingAgeSec: number | null;
+  failedRateTodayPct: number | null;
+  failedTodayCount: number;
+  totalTodayCount: number;
+  webhookFailuresToday: number;
+  backupAgeDays: number | null;
+  lastBackupAtIso: string | null;
+  backupOverdue: boolean;
+  storageUsageEstimate: string;
+  documentCounts: Record<string, number>;
+  maintenance: MaintenanceSettings;
+}
+
+// =============================================================================
+// Prompt 12: Developer Sandbox, API Playground, Docs & Webhook Logs
+// =============================================================================
+
+export type ApiKeyMode = 'sandbox' | 'live';
+export type WebhookFinalState = 'delivered' | 'retrying' | 'failed';
+export type WebhookFailureCategory = 'timeout' | 'http_4xx' | 'http_5xx' | 'tls_or_network';
+
+export interface SandboxKeyRecord {
+  userId: string;
+  maskedKey: string;
+  keyHash: string;
+  status: 'active' | 'revoked';
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface SandboxMessageRecord {
+  id: string;
+  userId: string;
+  websiteId: string | null;
+  websiteName: string | null;
+  recipient: string;
+  text: string;
+  encoding: 'gsm' | 'unicode';
+  charCount: number;
+  parts: number;
+  smsType: 'otp' | 'alert' | 'campaign';
+  priority: 'high' | 'normal';
+  status: 'pending' | 'sent' | 'delivered' | 'failed';
+  testScenario: 'always_delivered' | 'always_failed' | 'normal_simulated';
+  failureReason: string | null;
+  webhookDispatched: boolean;
+  createdAtMs: number;
+  sentAtMs: number | null;
+  deliveredAtMs: number | null;
+  failedAtMs: number | null;
+  createdAt: Timestamp | null;
+}
+
+export interface ExtendedCustomerWebhookConfig extends CustomerWebhookConfig {
+  sandboxUrl?: string | null;
+  sandboxMaskedSecret?: string | null;
+  sandboxSecretSavedAt?: Timestamp | null;
+  webhooksPaused?: boolean;
+  webhooksPausedReasonBn?: string | null;
+  consecutiveFailures?: number;
+  totalFailures?: number;
+}
+
+export interface ExtendedCustomerWebhookLog extends CustomerWebhookLog {
+  eventId?: string;
+  mode?: 'live' | 'sandbox';
+  durationMs?: number | null;
+  nextRetryAtMs?: number | null;
+  finalState?: WebhookFinalState;
+  isResend?: boolean;
+  failureCategory?: WebhookFailureCategory | null;
+  failureHintBn?: string | null;
+  failureHintEn?: string | null;
+  maskedSignature?: string | null;
+  requestPreview?: string | null;
+  responsePreview?: string | null;
+}
+
+export interface PlaygroundHistoryRecord {
+  id: string;
+  userId: string;
+  endpoint: string;
+  method: 'GET' | 'POST';
+  mode: ApiKeyMode;
+  httpStatus: number;
+  durationMs: number;
+  maskedRecipient: string | null;
+  summaryBn: string;
+  summaryEn: string;
+  createdAtMs: number;
+  createdAt: Timestamp | null;
+}
+
+export interface DeveloperFaqItem {
+  id: string;
+  questionBn: string;
+  questionEn: string;
+  answerBn: string;
+  answerEn: string;
+}
+
+export interface DeveloperDocsCmsConfig {
+  introBn: string;
+  introEn: string;
+  faqs: DeveloperFaqItem[];
+  updatedAt: Timestamp | null;
+}
+
+export interface CustomerSandboxAdminSummary {
+  userId: string;
+  sandboxCallsTotal: number;
+  sandboxDisabledByAdmin: boolean;
+  lastSandboxCallAtIso: string | null;
+  webhookFailuresTotal: number;
+  webhooksPaused: boolean;
+  webhooksPausedReasonBn: string | null;
+}
+
+export interface GoingLiveChecklistItem {
+  id: 'sandbox_test' | 'webhook_ok' | 'live_balance' | 'first_live_sms';
+  labelBn: string;
+  labelEn: string;
+  done: boolean;
+  targetTab: string;
+}
+
+export interface GoingLiveChecklistResult {
+  items: GoingLiveChecklistItem[];
+  completedCount: number;
+  totalCount: number;
+  allComplete: boolean;
 }
 
 

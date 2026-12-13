@@ -1,17 +1,33 @@
 import React, { useEffect, useState } from 'react';
-import { Clock, Eye, PlusCircle, Power, ShieldAlert, Sliders, Users } from 'lucide-react';
 import {
-  adminAdjustCustomerBalance,
+  Clock,
+  Eye,
+  FlaskConical,
+  PlusCircle,
+  Power,
+  ShieldAlert,
+  Sliders,
+  Users,
+  Webhook,
+} from 'lucide-react';
+import {
+  adminAdjustCustomerBalanceApi,
+  adminToggleCustomerStatusApi,
   fetchAdminAbuseCustomersUsageApi,
   fetchAdminAbuseSettingsApi,
   fetchCustomerDetailsForAdmin,
-  recordAdminAuditApi,
   saveAdminCustomerAbuseLimitsApi,
-  toggleCustomerActiveStatus,
   type AdminCustomerAbuseUsageResponse,
 } from '../../services/firestoreService';
+import {
+  adminToggleCustomerSandboxApi,
+  adminToggleCustomerWebhookApi,
+  fetchAdminSandboxWebhooksSummaryApi,
+} from '../../services/prompt12Service';
 import type {
+  AdminActorSession,
   ApiKeyRecord,
+  CustomerSandboxAdminSummary,
   GlobalAbuseSettings,
   LedgerEntry,
   PlanRecord,
@@ -20,11 +36,17 @@ import type {
   WebsiteRecord,
 } from '../../types/models';
 import { DEFAULT_GLOBAL_ABUSE_SETTINGS } from '../../utils/prompt08Rules';
+import {
+  canActorPerformPermission,
+  createOwnerActorSession,
+} from '../../utils/prompt09Rules';
 import { formatDateOnly, formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import { useOffline } from '../OfflineContext';
 
 interface AdminCustomersProps {
   adminUid: string;
+  actorSession?: AdminActorSession;
   customers: UserProfile[];
   plans: PlanRecord[];
   inspectUserId?: string | null;
@@ -32,12 +54,17 @@ interface AdminCustomersProps {
 }
 
 export function AdminCustomers({
-  adminUid,
+  actorSession = createOwnerActorSession(),
   customers,
   plans,
   inspectUserId = null,
   onClearInspectUser,
 }: AdminCustomersProps) {
+  const { isOnline, getBlockedMessage } = useOffline();
+  const canAdjustBalance = canActorPerformPermission(actorSession, 'adjustCustomerBalance');
+  const canToggleStatus = canActorPerformPermission(actorSession, 'toggleCustomerStatus');
+  const canManageAbuse = canActorPerformPermission(actorSession, 'manageBlockedWordsOptOut');
+
   const [selectedCustomer, setSelectedCustomer] = useState<UserProfile | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [details, setDetails] = useState<{
@@ -56,7 +83,12 @@ export function AdminCustomers({
   const [adjustSaving, setAdjustSaving] = useState(false);
   const [adjustError, setAdjustError] = useState<string | null>(null);
 
+  // Deactivation mandatory reason modal
+  const [deactivateTarget, setDeactivateTarget] = useState<UserProfile | null>(null);
+  const [deactivateReason, setDeactivateReason] = useState('');
+  const [deactivateError, setDeactivateError] = useState<string | null>(null);
   const [togglingUid, setTogglingUid] = useState<string | null>(null);
+  const [actionBanner, setActionBanner] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Prompt 08: Per-customer abuse usage & limits override
   const [abuseData, setAbuseData] = useState<AdminCustomerAbuseUsageResponse>({
@@ -79,22 +111,45 @@ export function AdminCustomers({
   const [limitSaving, setLimitSaving] = useState(false);
   const [limitError, setLimitError] = useState<string | null>(null);
 
+  // Prompt 12: Per-customer sandbox & webhook health summary + owner controls
+  const [sandboxWebhookMap, setSandboxWebhookMap] = useState<
+    Record<string, CustomerSandboxAdminSummary>
+  >({});
+  const [devControlTarget, setDevControlTarget] = useState<{
+    customer: UserProfile;
+    kind: 'sandbox' | 'webhook';
+    nextDisabled: boolean;
+  } | null>(null);
+  const [devControlReason, setDevControlReason] = useState('');
+  const [devControlSaving, setDevControlSaving] = useState(false);
+  const [devControlError, setDevControlError] = useState<string | null>(null);
+
   const reloadAbuseData = async () => {
-    try {
-      const [uRes, gRes] = await Promise.all([
-        fetchAdminAbuseCustomersUsageApi(),
-        fetchAdminAbuseSettingsApi(),
-      ]);
-      setAbuseData(uRes);
-      setGlobalAbuse(gRes);
-    } catch {
-      // Non-fatal
+    if (canManageAbuse) {
+      try {
+        const [uRes, gRes] = await Promise.all([
+          fetchAdminAbuseCustomersUsageApi(),
+          fetchAdminAbuseSettingsApi(),
+        ]);
+        setAbuseData(uRes);
+        setGlobalAbuse(gRes);
+      } catch {
+        // Non-fatal
+      }
+    }
+    if (actorSession.isOwner || canManageAbuse) {
+      try {
+        const map = await fetchAdminSandboxWebhooksSummaryApi();
+        setSandboxWebhookMap(map);
+      } catch {
+        // Non-fatal
+      }
     }
   };
 
   useEffect(() => {
     void reloadAbuseData();
-  }, []);
+  }, [canManageAbuse, actorSession.isOwner]);
 
   const openCustomerDetails = async (customer: UserProfile) => {
     setSelectedCustomer(customer);
@@ -118,6 +173,7 @@ export function AdminCustomers({
   }, [inspectUserId, customers]);
 
   const openLimitModal = (customer: UserProfile) => {
+    if (!canManageAbuse) return;
     const ov = abuseData.overridesByUser[customer.uid];
     setLimitTarget(customer);
     setLimitMaxCampaignDaily(ov?.maxCampaignPartsPerDay ?? 0);
@@ -136,13 +192,21 @@ export function AdminCustomers({
     e.preventDefault();
     if (!limitTarget) return;
     setLimitError(null);
+    if (!isOnline) {
+      setLimitError(getBlockedMessage());
+      return;
+    }
     if (limitUnlimited && !confirmUnlimitedChecked) {
       setLimitError('সীমাহীন সীমা চালু করতে নিচের নিশ্চিতকরণ চেকবক্সে টিক দিন।');
       return;
     }
+    if (limitSuspended && limitSuspendReason.trim().length < 4) {
+      setLimitError('প্রেরণ স্থগিত করার কারণ লেখা বাধ্যতামূলক (কমপক্ষে ৪ অক্ষর)।');
+      return;
+    }
     setLimitSaving(true);
     try {
-      await saveAdminCustomerAbuseLimitsApi(limitTarget.uid, {
+      const res = await saveAdminCustomerAbuseLimitsApi(limitTarget.uid, {
         maxCampaignPartsPerDay: Math.max(0, Math.floor(limitMaxCampaignDaily || 0)),
         maxRecipientsPerCampaign: Math.max(0, Math.floor(limitMaxRecipients || 0)),
         maxIdenticalCampaignPerHour: Math.max(0, Math.floor(limitMaxIdenticalHourly || 0)),
@@ -151,9 +215,11 @@ export function AdminCustomers({
         isTrustedCustomer: limitTrusted,
         sendingSuspended: limitSuspended,
         sendingSuspendedReasonBn: limitSuspended ? limitSuspendReason.trim() || null : null,
+        reason: limitSuspended ? limitSuspendReason.trim() : undefined,
       });
       await reloadAbuseData();
       setLimitTarget(null);
+      setActionBanner({ ok: true, text: res.message });
     } catch (err) {
       setLimitError(err instanceof Error ? err.message : 'সীমা সংরক্ষণ করা যায়নি।');
     } finally {
@@ -162,6 +228,7 @@ export function AdminCustomers({
   };
 
   const openAdjustModal = (customer: UserProfile) => {
+    if (!canAdjustBalance) return;
     setAdjustTarget(customer);
     setAdjustType('credit');
     setAdjustAmount('');
@@ -174,14 +241,18 @@ export function AdminCustomers({
     e.preventDefault();
     if (!adjustTarget) return;
     setAdjustError(null);
+    if (!isOnline) {
+      setAdjustError(getBlockedMessage());
+      return;
+    }
 
     const amountNum = Number(adjustAmount);
     if (!Number.isFinite(amountNum) || amountNum <= 0) {
       setAdjustError('সঠিক SMS সংখ্যা লিখুন।');
       return;
     }
-    if (!adjustReason.trim()) {
-      setAdjustError('লেনদেনের কারণ লেখা বাধ্যতামূলক।');
+    if (adjustReason.trim().length < 4) {
+      setAdjustError('লেনদেনের কারণ লেখা বাধ্যতামূলক (কমপক্ষে ৪ অক্ষর)।');
       return;
     }
 
@@ -189,22 +260,15 @@ export function AdminCustomers({
 
     setAdjustSaving(true);
     try {
-      await adminAdjustCustomerBalance({
-        adminUid,
+      const res = await adminAdjustCustomerBalanceApi({
         targetUserId: adjustTarget.uid,
         type: adjustType,
         amount: Math.floor(amountNum),
         reason: adjustReason.trim(),
         assignPlan: pickedPlan ? { id: pickedPlan.id, name: pickedPlan.name } : null,
       });
-      void recordAdminAuditApi({
-        category: 'money',
-        action: 'wallet_adjustment',
-        detailBn: `${adjustTarget.name}-এর ওয়ালেটে ${adjustType === 'credit' ? '+' : '-'}${Math.floor(amountNum)} SMS সমন্বয়`,
-        reason: adjustReason.trim(),
-        targetId: adjustTarget.uid,
-      });
       setAdjustTarget(null);
+      setActionBanner({ ok: true, text: res.message });
     } catch (err) {
       setAdjustError(err instanceof Error ? err.message : 'ব্যালেন্স আপডেট করা যায়নি।');
     } finally {
@@ -212,19 +276,112 @@ export function AdminCustomers({
     }
   };
 
-  const handleToggleActive = async (customer: UserProfile) => {
+  const handleToggleActiveClick = async (customer: UserProfile) => {
+    if (!canToggleStatus) return;
+    setActionBanner(null);
+    if (!isOnline) {
+      setActionBanner({ ok: false, text: getBlockedMessage() });
+      return;
+    }
+    if (customer.isActive) {
+      // Mandatory written reason when deactivating
+      setDeactivateTarget(customer);
+      setDeactivateReason('');
+      setDeactivateError(null);
+      return;
+    }
     setTogglingUid(customer.uid);
     try {
-      const nextActive = !customer.isActive;
-      await toggleCustomerActiveStatus(customer.uid, nextActive);
-      void recordAdminAuditApi({
-        category: 'customer',
-        action: 'customer_status_toggle',
-        detailBn: `${customer.name}-এর অ্যাকাউন্ট ${nextActive ? 'সক্রিয়' : 'নিষ্ক্রিয়'} করা হয়েছে`,
-        targetId: customer.uid,
+      const res = await adminToggleCustomerStatusApi(customer.uid, true, 'অ্যাডমিন কর্তৃক পুনরায় সক্রিয়');
+      setActionBanner({ ok: true, text: res.message });
+    } catch (err) {
+      setActionBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : 'অবস্থা পরিবর্তন করা যায়নি।',
       });
     } finally {
       setTogglingUid(null);
+    }
+  };
+
+  const handleConfirmDeactivate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deactivateTarget) return;
+    setDeactivateError(null);
+    if (!isOnline) {
+      setDeactivateError(getBlockedMessage());
+      return;
+    }
+    if (deactivateReason.trim().length < 4) {
+      setDeactivateError('গ্রাহক নিষ্ক্রিয় করার কারণ লেখা বাধ্যতামূলক (কমপক্ষে ৪ অক্ষর)।');
+      return;
+    }
+    setTogglingUid(deactivateTarget.uid);
+    try {
+      const res = await adminToggleCustomerStatusApi(
+        deactivateTarget.uid,
+        false,
+        deactivateReason.trim()
+      );
+      setDeactivateTarget(null);
+      setDeactivateReason('');
+      setActionBanner({ ok: true, text: res.message });
+    } catch (err) {
+      setDeactivateError(err instanceof Error ? err.message : 'নিষ্ক্রিয় করা যায়নি।');
+    } finally {
+      setTogglingUid(null);
+    }
+  };
+
+  const openDevControlModal = (
+    customer: UserProfile,
+    kind: 'sandbox' | 'webhook',
+    nextDisabled: boolean
+  ) => {
+    if (!actorSession.isOwner) return;
+    setDevControlTarget({ customer, kind, nextDisabled });
+    setDevControlReason('');
+    setDevControlError(null);
+  };
+
+  const handleConfirmDevControl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!devControlTarget) return;
+    setDevControlError(null);
+    if (!isOnline) {
+      setDevControlError(getBlockedMessage());
+      return;
+    }
+    if (devControlReason.trim().length < 4) {
+      setDevControlError('কারণ লেখা বাধ্যতামূলক (কমপক্ষে ৪ অক্ষর)।');
+      return;
+    }
+    setDevControlSaving(true);
+    try {
+      const msg =
+        devControlTarget.kind === 'sandbox'
+          ? (
+              await adminToggleCustomerSandboxApi(
+                devControlTarget.customer.uid,
+                devControlTarget.nextDisabled,
+                devControlReason.trim()
+              )
+            ).message
+          : (
+              await adminToggleCustomerWebhookApi(
+                devControlTarget.customer.uid,
+                devControlTarget.nextDisabled,
+                devControlReason.trim()
+              )
+            ).message;
+      await reloadAbuseData();
+      setDevControlTarget(null);
+      setDevControlReason('');
+      setActionBanner({ ok: true, text: msg });
+    } catch (err) {
+      setDevControlError(err instanceof Error ? err.message : 'আপডেট করা যায়নি।');
+    } finally {
+      setDevControlSaving(false);
     }
   };
 
@@ -236,6 +393,19 @@ export function AdminCustomers({
           মোট গ্রাহক: {formatNumber(customers.length)}
         </span>
       </div>
+
+      {actionBanner && (
+        <div
+          role={actionBanner.ok ? 'status' : 'alert'}
+          className={`rounded-xl px-4 py-3 text-sm border ${
+            actionBanner.ok
+              ? 'bg-[#EEF6F4] border-[#BBDAD3] text-[#0E6B5C]'
+              : 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
+          }`}
+        >
+          {actionBanner.text}
+        </div>
+      )}
 
       {customers.length === 0 ? (
         <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-2">
@@ -266,11 +436,14 @@ export function AdminCustomers({
                     campaignPartsToday: 0,
                     otpPartsToday: 0,
                   };
+                  const devSum = sandboxWebhookMap[cust.uid];
                   return (
                     <tr key={cust.uid} className="hover:bg-[#FAF6F0]/50">
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-semibold text-[#122622]">{cust.name}</span>
+                          <span className="font-semibold text-[#122622]" data-no-translate="true">
+                            {cust.name}
+                          </span>
                           {ov?.isTrustedCustomer && (
                             <span className="px-1.5 py-0.5 rounded bg-[#EEF6F4] text-[#0E6B5C] text-[10px] font-bold">
                               বিশ্বস্ত
@@ -286,14 +459,36 @@ export function AdminCustomers({
                               প্রেরণ স্থগিত
                             </span>
                           )}
+                          {devSum?.sandboxDisabledByAdmin && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#FDF2F2] text-[#9B1C1C] text-[10px] font-bold">
+                              স্যান্ডবক্স বন্ধ
+                            </span>
+                          )}
+                          {devSum?.webhooksPaused && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#FFF3DC] text-[#8A5A00] text-[10px] font-bold">
+                              Webhook স্থগিত
+                            </span>
+                          )}
                         </div>
-                        <div className="text-xs text-[#5A6A65]">{cust.email}</div>
+                        <div className="text-xs text-[#5A6A65]" data-no-translate="true">
+                          {cust.email}
+                        </div>
                         <div className="text-[11px] text-[#6B7A75] tabular-nums mt-0.5">
                           আজ: ক্যাম্পেইন {formatNumber(usage.campaignPartsToday)} · OTP{' '}
                           {formatNumber(usage.otpPartsToday)}
+                          {devSum ? (
+                            <>
+                              {' '}
+                              · স্যান্ডবক্স {formatNumber(devSum.sandboxCallsTotal)} · Webhook ব্যর্থ{' '}
+                              {formatNumber(devSum.webhookFailuresTotal)}
+                            </>
+                          ) : null}
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-[#2A3A35] whitespace-nowrap">
+                      <td
+                        className="px-4 py-3 text-[#2A3A35] whitespace-nowrap"
+                        data-no-translate={cust.planName ? 'true' : undefined}
+                      >
                         {cust.planName ?? 'কোনো প্ল্যান নেই'}
                       </td>
                       <td className="px-4 py-3 text-right font-bold text-[#0E6B5C] tabular-nums whitespace-nowrap">
@@ -315,7 +510,7 @@ export function AdminCustomers({
                         </span>
                       </td>
                       <td className="px-4 py-3">
-                        <div className="flex items-center justify-end gap-1.5">
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
                           <button
                             type="button"
                             onClick={() => void openCustomerDetails(cust)}
@@ -325,38 +520,72 @@ export function AdminCustomers({
                             <Eye className="w-3.5 h-3.5" />
                             বিস্তারিত
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => openLimitModal(cust)}
-                            aria-label={`${cust.name} সীমা ও অবস্থা`}
-                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#122622] inline-flex items-center gap-1 hover:bg-[#FAF6F0] whitespace-nowrap cursor-pointer"
-                          >
-                            <Sliders className="w-3.5 h-3.5" />
-                            সীমা
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openAdjustModal(cust)}
-                            aria-label={`${cust.name} ব্যালেন্স সমন্বয়`}
-                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#EEF6F4] text-xs font-semibold text-[#0E6B5C] inline-flex items-center gap-1 hover:bg-[#DDF0EB] whitespace-nowrap cursor-pointer"
-                          >
-                            <PlusCircle className="w-3.5 h-3.5" />
-                            ব্যালেন্স
-                          </button>
-                          <button
-                            type="button"
-                            disabled={togglingUid === cust.uid}
-                            onClick={() => void handleToggleActive(cust)}
-                            aria-label={cust.isActive ? `${cust.name} নিষ্ক্রিয় করুন` : `${cust.name} সক্রিয় করুন`}
-                            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                              cust.isActive
-                                ? 'text-[#9B1C1C] hover:bg-[#FDF2F2]'
-                                : 'text-[#0E6B5C] hover:bg-[#EEF6F4]'
-                            }`}
-                          >
-                            <Power className="w-3.5 h-3.5" />
-                            {cust.isActive ? 'নিষ্ক্রিয়' : 'সক্রিয়'}
-                          </button>
+                          {canManageAbuse && (
+                            <button
+                              type="button"
+                              onClick={() => openLimitModal(cust)}
+                              aria-label={`${cust.name} সীমা ও অবস্থা`}
+                              className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#122622] inline-flex items-center gap-1 hover:bg-[#FAF6F0] whitespace-nowrap cursor-pointer"
+                            >
+                              <Sliders className="w-3.5 h-3.5" />
+                              সীমা
+                            </button>
+                          )}
+                          {canAdjustBalance && (
+                            <button
+                              type="button"
+                              onClick={() => openAdjustModal(cust)}
+                              aria-label={`${cust.name} ব্যালেন্স সমন্বয়`}
+                              className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#EEF6F4] text-xs font-semibold text-[#0E6B5C] inline-flex items-center gap-1 hover:bg-[#DDF0EB] whitespace-nowrap cursor-pointer"
+                            >
+                              <PlusCircle className="w-3.5 h-3.5" />
+                              ব্যালেন্স
+                            </button>
+                          )}
+                          {actorSession.isOwner && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openDevControlModal(
+                                    cust,
+                                    'sandbox',
+                                    !devSum?.sandboxDisabledByAdmin
+                                  )
+                                }
+                                className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#8A5A00] inline-flex items-center gap-1 hover:bg-[#FFF8EB] whitespace-nowrap cursor-pointer"
+                              >
+                                <FlaskConical className="w-3.5 h-3.5" />
+                                {devSum?.sandboxDisabledByAdmin ? 'স্যান্ডবক্স চালু' : 'স্যান্ডবক্স বন্ধ'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openDevControlModal(cust, 'webhook', !devSum?.webhooksPaused)
+                                }
+                                className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#3B4B46] inline-flex items-center gap-1 hover:bg-[#FAF6F0] whitespace-nowrap cursor-pointer"
+                              >
+                                <Webhook className="w-3.5 h-3.5" />
+                                {devSum?.webhooksPaused ? 'Webhook চালু' : 'Webhook স্থগিত'}
+                              </button>
+                            </>
+                          )}
+                          {canToggleStatus && (
+                            <button
+                              type="button"
+                              disabled={togglingUid === cust.uid}
+                              onClick={() => void handleToggleActiveClick(cust)}
+                              aria-label={cust.isActive ? `${cust.name} নিষ্ক্রিয় করুন` : `${cust.name} সক্রিয় করুন`}
+                              className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                                cust.isActive
+                                  ? 'text-[#9B1C1C] hover:bg-[#FDF2F2]'
+                                  : 'text-[#0E6B5C] hover:bg-[#EEF6F4]'
+                              }`}
+                            >
+                              <Power className="w-3.5 h-3.5" />
+                              {cust.isActive ? 'নিষ্ক্রিয়' : 'সক্রিয়'}
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -429,7 +658,9 @@ export function AdminCustomers({
                               <td className="px-3 py-2 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
                                 {formatDateTime(l.createdAt)}
                               </td>
-                              <td className="px-3 py-2 text-[#1A2421]">{l.reason}</td>
+                              <td className="px-3 py-2 text-[#1A2421]" data-no-translate="true">
+                                {l.reason}
+                              </td>
                               <td
                                 className={`px-3 py-2 text-right font-bold tabular-nums whitespace-nowrap ${
                                   l.type === 'credit' ? 'text-[#0E6B5C]' : 'text-[#9B1C1C]'
@@ -468,7 +699,10 @@ export function AdminCustomers({
                               <td className="px-3 py-2 font-mono text-xs tabular-nums whitespace-nowrap">
                                 {m.recipient}
                               </td>
-                              <td className="px-3 py-2 text-[#2A3A35] break-words max-w-[200px]">
+                              <td
+                                data-no-translate="true"
+                                className="px-3 py-2 text-[#2A3A35] break-words max-w-[200px]"
+                              >
                                 {m.text}
                               </td>
                               <td className="px-3 py-2 text-right tabular-nums">{m.parts}</td>
@@ -768,6 +1002,126 @@ export function AdminCustomers({
                 className="min-h-[42px] px-5 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
               >
                 {limitSaving ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Mandatory Reason Modal for Deactivating Customer */}
+      <Modal
+        open={Boolean(deactivateTarget)}
+        title="গ্রাহক অ্যাকাউন্ট নিষ্ক্রিয় করুন"
+        onClose={() => !togglingUid && setDeactivateTarget(null)}
+      >
+        {deactivateTarget && (
+          <form onSubmit={handleConfirmDeactivate} className="space-y-4">
+            <div className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] p-3.5 text-sm text-[#9B1C1C]">
+              <strong>{deactivateTarget.name}</strong> ({deactivateTarget.email}) নিষ্ক্রিয় করলে তিনি লগইন বা API ব্যবহার করতে পারবেন না। নিষ্ক্রিয় করার কারণ অডিট লগে সংরক্ষিত হবে।
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="deactivate-reason" className="block text-sm font-medium text-[#2A3A35]">
+                নিষ্ক্রিয় করার কারণ (বাধ্যতামূলক)
+              </label>
+              <textarea
+                id="deactivate-reason"
+                rows={3}
+                required
+                maxLength={240}
+                value={deactivateReason}
+                onChange={(e) => setDeactivateReason(e.target.value)}
+                placeholder="যেমন: নীতিমালা লঙ্ঘন বা গ্রাহকের অনুরোধে অ্যাকাউন্ট বন্ধ করা হলো..."
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] text-sm focus:outline-none focus:border-[#0E6B5C]"
+              />
+            </div>
+            {deactivateError && (
+              <div role="alert" className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3 py-2 text-xs text-[#9B1C1C]">
+                {deactivateError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={Boolean(togglingUid)}
+                onClick={() => setDeactivateTarget(null)}
+                className="min-h-[42px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              >
+                বাতিল
+              </button>
+              <button
+                type="submit"
+                disabled={Boolean(togglingUid)}
+                className="min-h-[42px] px-5 rounded-xl bg-[#9B1C1C] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {togglingUid ? 'প্রক্রিয়াধীন...' : 'নিষ্ক্রিয় নিশ্চিত করুন'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Owner-only Sandbox / Webhook Control Modal */}
+      <Modal
+        open={Boolean(devControlTarget)}
+        title={
+          devControlTarget
+            ? devControlTarget.kind === 'sandbox'
+              ? devControlTarget.nextDisabled
+                ? 'স্যান্ডবক্স অ্যাক্সেস বন্ধ করুন'
+                : 'স্যান্ডবক্স অ্যাক্সেস চালু করুন'
+              : devControlTarget.nextDisabled
+                ? 'Webhook ডেলিভারি স্থগিত করুন'
+                : 'Webhook ডেলিভারি পুনরায় চালু করুন'
+            : ''
+        }
+        onClose={() => !devControlSaving && setDevControlTarget(null)}
+      >
+        {devControlTarget && (
+          <form onSubmit={handleConfirmDevControl} className="space-y-4">
+            <div className="rounded-xl bg-[#FAF6F0] border border-[#E8E2D9] p-3 text-xs sm:text-sm text-[#122622]">
+              <strong>{devControlTarget.customer.name}</strong> ({devControlTarget.customer.email})
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="dev-control-reason" className="block text-sm font-medium text-[#2A3A35]">
+                কারণ (বাধ্যতামূলক — অডিট লগে সংরক্ষিত হবে)
+              </label>
+              <textarea
+                id="dev-control-reason"
+                rows={3}
+                required
+                maxLength={240}
+                value={devControlReason}
+                onChange={(e) => setDevControlReason(e.target.value)}
+                placeholder="কারণ লিখুন..."
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] text-sm focus:outline-none focus:border-[#0E6B5C]"
+              />
+            </div>
+
+            {devControlError && (
+              <div
+                role="alert"
+                className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3 py-2 text-xs text-[#9B1C1C]"
+              >
+                {devControlError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={devControlSaving}
+                onClick={() => setDevControlTarget(null)}
+                className="min-h-[42px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              >
+                বাতিল
+              </button>
+              <button
+                type="submit"
+                disabled={devControlSaving}
+                className="min-h-[42px] px-5 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {devControlSaving ? 'প্রক্রিয়াধীন...' : 'নিশ্চিত করুন'}
               </button>
             </div>
           </form>

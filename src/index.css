@@ -15,20 +15,86 @@
   --brand-primary: #0E6B5C;
   --brand-hover: #0B564A;
   --brand-soft: #EEF6F4;
+  --bg-page: #FAF6F0;
+  --bg-card: #FFFFFF;
+  --bg-elevated: #FAF6F0;
+  --text-primary: #1A2421;
+  --text-secondary: #5A6A65;
+  --border-subtle: #ECE5DA;
+  --danger-color: #B42318;
+  --success-color: #0E6B5C;
+  --warning-color: #B4690E;
+  --focus-ring: #0E6B5C;
+}
+
+/* =============================================================================
+   Accessibility: Per-User Text Scaling (scales cleanly without clipping)
+   ============================================================================= */
+html[data-text-size="sm"] {
+  font-size: 14px;
+}
+html[data-text-size="md"] {
+  font-size: 16px;
+}
+html[data-text-size="lg"] {
+  font-size: 18px;
+}
+html[data-text-size="xl"] {
+  font-size: 20px;
 }
 
 @layer base {
   html {
     font-family: "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;
     scroll-behavior: smooth;
-    background-color: #FAF6F0;
-    color: #1A2421;
+    background-color: var(--bg-page);
+    color: var(--text-primary);
+    overflow-x: clip;
+  }
+
+  body {
+    background-color: var(--bg-page);
+    color: var(--text-primary);
+    overflow-x: clip;
   }
 
   h1, h2, .font-heading {
     font-family: "Noto Serif Bengali", Georgia, serif;
     text-wrap: balance;
   }
+
+  /* Clear visible keyboard focus ring across all interactive elements */
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2.5px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+}
+
+/* Skip-to-content accessibility link (visible on keyboard Tab focus) */
+.skip-to-content {
+  position: fixed;
+  top: -120px;
+  left: 16px;
+  z-index: 9999;
+  padding: 10px 18px;
+  border-radius: 12px;
+  background-color: var(--brand-primary);
+  color: #FFFFFF;
+  font-weight: 700;
+  font-size: 0.875rem;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+  text-decoration: none;
+  transition: top 150ms ease;
+}
+.skip-to-content:focus {
+  top: 14px;
+  outline: 3px solid #E9A426;
+  outline-offset: 2px;
 }
 
 .tabular-nums {
@@ -36,7 +102,7 @@
 }
 
 .card-surface {
-  background-color: #FFFFFF;
+  background-color: var(--bg-card);
   border-radius: 16px;
   box-shadow: 0 2px 12px rgba(14, 107, 92, 0.06);
 }
@@ -58,12 +124,292 @@
   border-color: var(--brand-primary);
 }
 
+/* =============================================================================
+   Prompt 10 Exact Dark Theme Palette
+   bg #0F1F1C | card #1A2E2A | primary #2FA38C | marigold #E9A426
+   text #F2EFE9 | secondary #B9C4BF | borders #2C423C
+   danger #E5735C | success #4CC38A | warning #E9A426
+   ============================================================================= */
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --brand-primary: #2FA38C;
+  --brand-hover: #258773;
+  --brand-soft: #1E3832;
+  --bg-page: #0F1F1C;
+  --bg-card: #1A2E2A;
+  --bg-elevated: #223A35;
+  --text-primary: #F2EFE9;
+  --text-secondary: #B9C4BF;
+  --border-subtle: #2C423C;
+  --danger-color: #E5735C;
+  --success-color: #4CC38A;
+  --warning-color: #E9A426;
+  --focus-ring: #E9A426;
+}
+
+html[data-theme="dark"] body {
+  background-color: #0F1F1C !important;
+  color: #F2EFE9 !important;
+}
+
+html[data-theme="dark"] .card-surface {
+  background-color: #1A2E2A;
+  border-color: #2C423C;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.32);
+}
+
+/* Surfaces */
+html[data-theme="dark"] .bg-white,
+html[data-theme="dark"] .bg-white\/95,
+html[data-theme="dark"] .bg-white\/90 {
+  background-color: #1A2E2A !important;
+}
+
+html[data-theme="dark"] .bg-\[\#FAF6F0\],
+html[data-theme="dark"] .bg-\[\#FAF6F0\]\/95,
+html[data-theme="dark"] .bg-\[\#FAF6F0\]\/90 {
+  background-color: #0F1F1C !important;
+}
+
+html[data-theme="dark"] .bg-\[\#FAF8F4\],
+html[data-theme="dark"] .bg-\[\#F7F3EC\],
+html[data-theme="dark"] .bg-\[\#F9F6F0\],
+html[data-theme="dark"] .bg-\[\#F5F0E6\],
+html[data-theme="dark"] .bg-\[\#F3EDE3\] {
+  background-color: #152824 !important;
+}
+
+html[data-theme="dark"] .bg-\[\#EEF6F4\],
+html[data-theme="dark"] .bg-\[\#ECF7F4\],
+html[data-theme="dark"] .bg-\[\#E6F4F1\],
+html[data-theme="dark"] .bg-\[\#F0F8F6\] {
+  background-color: #1D3731 !important;
+}
+
+html[data-theme="dark"] .bg-\[\#FFF8EB\],
+html[data-theme="dark"] .bg-\[\#FEF9EC\],
+html[data-theme="dark"] .bg-\[\#FFF6E5\],
+html[data-theme="dark"] .bg-\[\#FEF3C7\] {
+  background-color: #312714 !important;
+}
+
+html[data-theme="dark"] .bg-\[\#FDF2F2\],
+html[data-theme="dark"] .bg-\[\#FEF2F2\],
+html[data-theme="dark"] .bg-\[\#FCEAEA\] {
+  background-color: #361F1C !important;
+}
+
+html[data-theme="dark"] .hover\:bg-\[\#FAF6F0\]:hover,
+html[data-theme="dark"] .hover\:bg-\[\#FAF8F4\]:hover,
+html[data-theme="dark"] .hover\:bg-\[\#F7F3EC\]:hover {
+  background-color: #223A35 !important;
+}
+
+html[data-theme="dark"] .hover\:bg-\[\#EEF6F4\]:hover,
+html[data-theme="dark"] .hover\:bg-\[\#ECF7F4\]:hover {
+  background-color: #25453E !important;
+}
+
+html[data-theme="dark"] .hover\:bg-\[\#FDF2F2\]:hover {
+  background-color: #452622 !important;
+}
+
+/* Primary teal action surfaces become readable #2FA38C in dark mode */
+html[data-theme="dark"] .bg-\[\#0E6B5C\] {
+  background-color: var(--brand-primary) !important;
+}
+html[data-theme="dark"] .hover\:bg-\[\#0B564A\]:hover,
+html[data-theme="dark"] .bg-\[\#0B564A\] {
+  background-color: var(--brand-hover) !important;
+}
+
+/* Text hierarchy */
+html[data-theme="dark"] .text-\[\#122622\],
+html[data-theme="dark"] .text-\[\#1A2421\],
+html[data-theme="dark"] .text-\[\#1F2E2A\],
+html[data-theme="dark"] .text-\[\#22332F\],
+html[data-theme="dark"] .text-\[\#2E423E\] {
+  color: #F2EFE9 !important;
+}
+
+html[data-theme="dark"] .text-\[\#3B4F4A\],
+html[data-theme="dark"] .text-\[\#4A5C57\],
+html[data-theme="dark"] .text-\[\#5A6A65\],
+html[data-theme="dark"] .text-\[\#6A7974\],
+html[data-theme="dark"] .text-\[\#7A8984\] {
+  color: #B9C4BF !important;
+}
+
+html[data-theme="dark"] .text-\[\#0E6B5C\],
+html[data-theme="dark"] .text-\[\#0B564A\] {
+  color: #4CC38A !important;
+}
+
+html[data-theme="dark"] .text-\[\#9B1C1C\],
+html[data-theme="dark"] .text-\[\#B42318\],
+html[data-theme="dark"] .text-\[\#C0392B\],
+html[data-theme="dark"] .text-red-700,
+html[data-theme="dark"] .text-red-600 {
+  color: #E5735C !important;
+}
+
+html[data-theme="dark"] .text-\[\#92400E\],
+html[data-theme="dark"] .text-\[\#A66E0A\],
+html[data-theme="dark"] .text-\[\#B4690E\],
+html[data-theme="dark"] .text-\[\#8A5A06\] {
+  color: #E9A426 !important;
+}
+
+/* Borders */
+html[data-theme="dark"] .border-\[\#ECE5DA\],
+html[data-theme="dark"] .border-\[\#E8E2D9\],
+html[data-theme="dark"] .border-\[\#D8D1C5\],
+html[data-theme="dark"] .border-\[\#F0EAE0\],
+html[data-theme="dark"] .border-\[\#E2DBD0\],
+html[data-theme="dark"] .border-\[\#DDD5C8\] {
+  border-color: #2C423C !important;
+}
+
+html[data-theme="dark"] .border-\[\#CCE4DF\],
+html[data-theme="dark"] .border-\[\#BFE0D9\],
+html[data-theme="dark"] .border-\[\#0E6B5C\]\/20,
+html[data-theme="dark"] .border-\[\#0E6B5C\]\/25,
+html[data-theme="dark"] .border-\[\#0E6B5C\]\/30 {
+  border-color: #2F5C52 !important;
+}
+
+html[data-theme="dark"] .border-\[\#F5D999\],
+html[data-theme="dark"] .border-\[\#E9A426\]\/30,
+html[data-theme="dark"] .border-\[\#E9A426\]\/40 {
+  border-color: #6B501B !important;
+}
+
+html[data-theme="dark"] .border-\[\#F5C2C2\],
+html[data-theme="dark"] .border-\[\#F2B8B5\],
+html[data-theme="dark"] .border-red-200 {
+  border-color: #6C342B !important;
+}
+
+html[data-theme="dark"] .divide-\[\#F0EAE0\] > :not([hidden]) ~ :not([hidden]),
+html[data-theme="dark"] .divide-\[\#ECE5DA\] > :not([hidden]) ~ :not([hidden]) {
+  border-color: #2C423C !important;
+}
+
+/* Form controls in dark mode */
+html[data-theme="dark"] input:not([type="checkbox"]):not([type="radio"]):not([type="color"]),
+html[data-theme="dark"] select,
+html[data-theme="dark"] textarea {
+  background-color: #132521 !important;
+  color: #F2EFE9 !important;
+  border-color: #2C423C !important;
+}
+
+html[data-theme="dark"] input::placeholder,
+html[data-theme="dark"] textarea::placeholder {
+  color: #8CA099 !important;
+}
+
+html[data-theme="dark"] select option {
+  background-color: #1A2E2A;
+  color: #F2EFE9;
+}
+
+/* Keep chart tracks visible in dark mode */
+html[data-theme="dark"] .bg-\[\#E6EFEA\],
+html[data-theme="dark"] .bg-\[\#EFE9DF\] {
+  background-color: #263E38 !important;
+}
+
+/* =============================================================================
+   Accessibility: High Contrast Mode (both Light & Dark themes)
+   ============================================================================= */
+html[data-contrast="high"] .card-surface,
+html[data-contrast="high"] button,
+html[data-contrast="high"] input,
+html[data-contrast="high"] select,
+html[data-contrast="high"] textarea {
+  border-width: 1.5px;
+}
+
+html[data-theme="light"][data-contrast="high"] {
+  --text-primary: #000000;
+  --text-secondary: #1E2E2A;
+  --border-subtle: #4A5A55;
+  --brand-primary: #084E42;
+}
+
+html[data-theme="light"][data-contrast="high"] .text-\[\#5A6A65\],
+html[data-theme="light"][data-contrast="high"] .text-\[\#6A7974\] {
+  color: #1E2E2A !important;
+}
+
+html[data-theme="light"][data-contrast="high"] .border-\[\#ECE5DA\],
+html[data-theme="light"][data-contrast="high"] .border-\[\#E8E2D9\],
+html[data-theme="light"][data-contrast="high"] .border-\[\#D8D1C5\] {
+  border-color: #4A5A55 !important;
+}
+
+html[data-theme="dark"][data-contrast="high"] {
+  --bg-page: #071210;
+  --bg-card: #122320;
+  --text-primary: #FFFFFF;
+  --text-secondary: #E2ECE8;
+  --border-subtle: #66887F;
+}
+
+html[data-theme="dark"][data-contrast="high"] body {
+  background-color: #071210 !important;
+  color: #FFFFFF !important;
+}
+
+html[data-theme="dark"][data-contrast="high"] .text-\[\#5A6A65\],
+html[data-theme="dark"][data-contrast="high"] .text-\[\#6A7974\] {
+  color: #E2ECE8 !important;
+}
+
+html[data-theme="dark"][data-contrast="high"] .border-\[\#ECE5DA\],
+html[data-theme="dark"][data-contrast="high"] .border-\[\#E8E2D9\],
+html[data-theme="dark"][data-contrast="high"] .border-\[\#D8D1C5\] {
+  border-color: #66887F !important;
+}
+
+/* =============================================================================
+   Accessibility: Reduce Motion (honors user toggle & prefers-reduced-motion)
+   ============================================================================= */
+html[data-reduce-motion="true"] *,
+html[data-reduce-motion="true"] *::before,
+html[data-reduce-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduce-motion="false"]) *,
+  html:not([data-reduce-motion="false"]) *::before,
+  html:not([data-reduce-motion="false"]) *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Mobile bottom navigation label safety at large text sizes / zoom */
+.mobile-nav-label {
+  line-height: 1.2;
+  white-space: normal;
+  text-align: center;
+  word-break: break-word;
+}
+
 @media print {
   .no-print {
     display: none !important;
   }
   body {
     background-color: #FFFFFF !important;
+    color: #000000 !important;
   }
 }
-

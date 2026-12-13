@@ -2,7 +2,7 @@
 // Pure Portal Routing, Deep-Link & Access Control Rules (Prompt 07)
 // =============================================================================
 
-export type PortalContext = 'public' | 'merchant' | 'admin' | 'recharge';
+export type PortalContext = 'public' | 'merchant' | 'admin' | 'recharge' | 'status' | 'docs';
 
 export const MERCHANT_TABS = [
   'dashboard',
@@ -12,6 +12,9 @@ export const MERCHANT_TABS = [
   'templates',
   'plans',
   'apikey',
+  'playground',
+  'sandbox',
+  'webhooks',
   'websites',
   'history',
   'ledger',
@@ -26,6 +29,7 @@ export const ADMIN_TABS = [
   'alerts',
   'gateway',
   'payments',
+  'profit',
   'reports',
   'customers',
   'abuse',
@@ -35,6 +39,10 @@ export const ADMIN_TABS = [
   'queue',
   'licences',
   'branding',
+  'staff',
+  'security',
+  'backup',
+  'health',
   'audits',
   'guide',
 ] as const;
@@ -48,6 +56,7 @@ export interface ResolvedPortalRoute {
   merchantTab: MerchantTabId;
   merchantApiSubTab: 'key' | 'webhook' | 'docs' | null;
   adminTab: AdminTabId;
+  adminInviteToken: string | null;
   legalDoc: LegalDocRoute | null;
   rechargeToken: string | null;
   authMode: 'login' | 'register' | 'reset';
@@ -83,6 +92,9 @@ export function parseMerchantTabFromPath(pathname: string): {
   }
   if (p === '/login/webhook') {
     return { tab: 'apikey', apiSubTab: 'webhook' };
+  }
+  if (p === '/login/webhooks') {
+    return { tab: 'webhooks', apiSubTab: null };
   }
   if (p.startsWith('/login/')) {
     const seg = p.slice('/login/'.length).split('/')[0];
@@ -146,10 +158,54 @@ export function resolvePortalFromLocation(
       merchantTab: 'dashboard',
       merchantApiSubTab: null,
       adminTab: 'dashboard',
+      adminInviteToken: null,
       legalDoc: null,
       rechargeToken: decodeURIComponent(rechargeMatch[1]),
       authMode: 'login',
       paymentReturnRef,
+    };
+  }
+
+  if (lower === '/status') {
+    return {
+      portal: 'status',
+      merchantTab: 'dashboard',
+      merchantApiSubTab: null,
+      adminTab: 'dashboard',
+      adminInviteToken: null,
+      legalDoc: null,
+      rechargeToken: null,
+      authMode: 'login',
+      paymentReturnRef: null,
+    };
+  }
+
+  if (lower === '/docs' || lower.startsWith('/docs/')) {
+    return {
+      portal: 'docs',
+      merchantTab: 'dashboard',
+      merchantApiSubTab: null,
+      adminTab: 'dashboard',
+      adminInviteToken: null,
+      legalDoc: null,
+      rechargeToken: null,
+      authMode: 'login',
+      paymentReturnRef: null,
+    };
+  }
+
+  const adminInviteMatch = /^\/admin\/invite\/([^/?#]+)$/i.exec(norm);
+  if (adminInviteMatch) {
+    return {
+      portal: 'admin',
+      merchantTab: 'dashboard',
+      merchantApiSubTab: null,
+      adminTab: 'dashboard',
+      adminInviteToken: decodeURIComponent(adminInviteMatch[1]),
+      legalDoc: null,
+      rechargeToken: null,
+      authMode: 'login',
+      paymentReturnRef: null,
     };
   }
 
@@ -159,6 +215,7 @@ export function resolvePortalFromLocation(
       merchantTab: 'dashboard',
       merchantApiSubTab: null,
       adminTab: parseAdminTabFromPath(lower),
+      adminInviteToken: null,
       legalDoc: null,
       rechargeToken: null,
       authMode: authMode === 'reset' ? 'reset' : 'login',
@@ -173,6 +230,7 @@ export function resolvePortalFromLocation(
       merchantTab: paymentReturnRef ? 'plans' : parsed.tab,
       merchantApiSubTab: parsed.apiSubTab,
       adminTab: 'dashboard',
+      adminInviteToken: null,
       legalDoc: null,
       rechargeToken: null,
       authMode,
@@ -187,6 +245,7 @@ export function resolvePortalFromLocation(
       merchantTab: 'plans',
       merchantApiSubTab: null,
       adminTab: 'dashboard',
+      adminInviteToken: null,
       legalDoc: null,
       rechargeToken: null,
       authMode: 'login',
@@ -208,6 +267,7 @@ export function resolvePortalFromLocation(
     merchantTab: 'dashboard',
     merchantApiSubTab: null,
     adminTab: 'dashboard',
+    adminInviteToken: null,
     legalDoc,
     rechargeToken: null,
     authMode: 'login',

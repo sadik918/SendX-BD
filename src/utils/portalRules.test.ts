@@ -56,6 +56,19 @@ test('portal route resolver cleanly separates public, /login merchant, /admin, a
   assert.equal(adminSupport.portal, 'admin');
   assert.equal(adminSupport.adminTab, 'support');
 
+  const adminStaff = resolvePortalFromLocation('/admin/staff');
+  assert.equal(adminStaff.portal, 'admin');
+  assert.equal(adminStaff.adminTab, 'staff');
+  assert.equal(adminStaff.adminInviteToken, null);
+
+  const adminProfit = resolvePortalFromLocation('/admin/profit');
+  assert.equal(adminProfit.portal, 'admin');
+  assert.equal(adminProfit.adminTab, 'profit');
+
+  const adminInvite = resolvePortalFromLocation('/admin/invite/Tok_Staff_99');
+  assert.equal(adminInvite.portal, 'admin');
+  assert.equal(adminInvite.adminInviteToken, 'Tok_Staff_99');
+
   const merchSupport = resolvePortalFromLocation('/login/support');
   assert.equal(merchSupport.portal, 'merchant');
   assert.equal(merchSupport.merchantTab, 'support');

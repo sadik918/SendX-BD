@@ -13,36 +13,53 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
-import type { PlanRecord, PublicSettings, PublicSiteContent, UserProfile } from '../types/models';
+import type {
+  MaintenanceSettings,
+  PlanRecord,
+  PublicSettings,
+  PublicSiteContent,
+  UserProfile,
+} from '../types/models';
 import { formatNumber } from '../utils/smsUtils';
 import { useBrand } from './BrandContext';
 import { BrandWordmark } from './BrandWordmark';
 import { Modal } from './Modal';
+import { QuickThemeLangControls } from './PreferenceControls';
+import { usePreferences } from './PreferencesContext';
 
 export type LegalDocType = 'terms' | 'privacy' | 'refund';
 
 interface LandingPageProps {
   plans: PlanRecord[];
   plansLoading: boolean;
+  plansError?: 'permission-denied' | 'unavailable' | null;
   publicSettings: PublicSettings;
   publicSiteContent: PublicSiteContent;
+  maintenance?: MaintenanceSettings | null;
   currentUser: UserProfile | null;
   initialLegalDoc?: LegalDocType | null;
   onOpenAuth: (mode: 'login' | 'register') => void;
   onEnterPanel: () => void;
+  onNavigateStatus?: () => void;
+  onNavigateDocs?: () => void;
 }
 
 export function LandingPage({
   plans,
   plansLoading,
+  plansError = null,
   publicSettings,
   publicSiteContent,
+  maintenance = null,
   currentUser,
   initialLegalDoc = null,
   onOpenAuth,
   onEnterPanel,
+  onNavigateStatus,
+  onNavigateDocs,
 }: LandingPageProps) {
   const { branding, edition } = useBrand();
+  const { language, tr } = usePreferences();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [openFaqId, setOpenFaqId] = useState<string | null>(
     publicSiteContent.faqs[0]?.id ?? null
@@ -121,6 +138,9 @@ export function LandingPage({
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF6F0] text-[#1A2421]">
+      <a href="#main-content" className="skip-to-content">
+        {tr('মূল অংশে যান', 'Skip to content')}
+      </a>
       {/* Header — Strict 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 bg-[#FAF6F0]/95 backdrop-blur-md border-b border-[#E8E2D9]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
@@ -140,6 +160,19 @@ export function LandingPage({
             <a href="#faq" className="hover:text-[var(--brand-primary)] transition-colors whitespace-nowrap shrink-0">
               জিজ্ঞাসা
             </a>
+            <a
+              href="/docs"
+              onClick={(e) => {
+                if (onNavigateDocs) {
+                  e.preventDefault();
+                  onNavigateDocs();
+                }
+              }}
+              data-testid="nav-link-docs"
+              className="hover:text-[var(--brand-primary)] transition-colors whitespace-nowrap shrink-0"
+            >
+              {tr('API ডক্স', 'API Docs')}
+            </a>
             {!currentUser && !isSingleUser && (
               <button
                 type="button"
@@ -152,6 +185,7 @@ export function LandingPage({
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <QuickThemeLangControls compact />
             {currentUser ? (
               <button
                 type="button"
@@ -216,6 +250,19 @@ export function LandingPage({
             >
               জিজ্ঞাসা
             </a>
+            <a
+              href="/docs"
+              onClick={(e) => {
+                if (onNavigateDocs) {
+                  e.preventDefault();
+                  setMobileMenuOpen(false);
+                  onNavigateDocs();
+                }
+              }}
+              className="block min-h-[44px] px-3 py-2.5 rounded-xl text-[15px] font-medium text-[#1A2421] hover:bg-[#FAF6F0]"
+            >
+              {tr('API ডক্স', 'API Docs')}
+            </a>
             {!currentUser && (
               <button
                 type="button"
@@ -232,9 +279,32 @@ export function LandingPage({
         )}
       </header>
 
-      <main id="top" className="flex-1">
+      <main id="main-content" className="flex-1">
+        {maintenance?.enabled && (
+          <div
+            role="status"
+            data-testid="landing-maintenance-banner"
+            className="bg-[#FFF8EB] border-b border-[#E9A426] px-4 py-3 text-center text-xs sm:text-sm font-medium text-[#7A4F00]"
+          >
+            <strong>{tr('রক্ষণাবেক্ষণ চলছে:', 'Maintenance in progress:')}</strong>{' '}
+            {language === 'en' ? maintenance.messageEn : maintenance.messageBn}
+          </div>
+        )}
+        {!maintenance?.enabled &&
+          maintenance?.plannedBannerActive &&
+          (maintenance.plannedBannerBn || maintenance.plannedBannerEn) && (
+            <div
+              role="status"
+              data-testid="landing-planned-maintenance-banner"
+              className="bg-[#EEF6F4] border-b border-[#CBE5DF] px-4 py-2.5 text-center text-xs sm:text-sm font-medium text-[#0A5247]"
+            >
+              {language === 'en'
+                ? maintenance.plannedBannerEn || maintenance.plannedBannerBn
+                : maintenance.plannedBannerBn || maintenance.plannedBannerEn}
+            </div>
+          )}
         {/* Hero Section */}
-        <section className="max-w-6xl mx-auto px-4 sm:px-6 pt-10 pb-16 sm:pt-16 sm:pb-24">
+        <section id="top" className="max-w-6xl mx-auto px-4 sm:px-6 pt-10 pb-16 sm:pt-16 sm:pb-24">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
             <div className="lg:col-span-7 space-y-6">
               <h1 className="text-[32px] sm:text-[44px] lg:text-[50px] font-bold leading-[1.22] text-[#122622]">
@@ -375,6 +445,30 @@ export function LandingPage({
                     </div>
                   ))}
                 </div>
+              ) : plansError === 'permission-denied' ? (
+                <div className="card-surface p-8 text-center space-y-2 border border-amber-300/70">
+                  <p className="text-base font-semibold text-[#122622]">
+                    {tr(
+                      'ডাটাবেজ অনুমতির কারণে প্ল্যান লোড করা যায়নি',
+                      'Plans could not load due to database permissions'
+                    )}
+                  </p>
+                  <p className="text-sm text-[#4E5E59]">
+                    {tr(
+                      'অ্যাডমিন অনুগ্রহ করে Firebase Console থেকে firestore.rules প্রকাশ করুন।',
+                      'Admin: please publish firestore.rules in your Firebase Console.'
+                    )}
+                  </p>
+                </div>
+              ) : plansError === 'unavailable' ? (
+                <div className="card-surface p-8 text-center">
+                  <p className="text-base text-[#4E5E59]">
+                    {tr(
+                      'এই মুহূর্তে প্ল্যানের তথ্য আনা যায়নি। কিছুক্ষণ পর আবার চেষ্টা করুন।',
+                      'Could not load plans right now. Please try again shortly.'
+                    )}
+                  </p>
+                </div>
               ) : plans.length === 0 ? (
                 <div className="card-surface p-8 text-center">
                   <p className="text-base text-[#4E5E59]">
@@ -396,7 +490,7 @@ export function LandingPage({
                       >
                         <div className="space-y-5">
                           <div className="flex items-center justify-between gap-2">
-                            <h3 className="text-xl font-bold text-[#122622]">{plan.name}</h3>
+                            <h3 data-no-translate="true" className="text-xl font-bold text-[#122622]">{plan.name}</h3>
                             {plan.isPopular && (
                               <span className="text-xs font-bold text-[#A66E0A] tracking-wide">
                                 জনপ্রিয়
@@ -470,7 +564,7 @@ export function LandingPage({
                         data-testid={`faq-toggle-${faq.id}`}
                         className="w-full min-h-[54px] px-5 py-4 text-left flex items-center justify-between gap-4 font-bold text-base text-[#122622] cursor-pointer hover:bg-[#FAF6F0]"
                       >
-                        <span>{faq.question}</span>
+                        <span data-no-translate="true">{faq.question}</span>
                         <ChevronDown
                           className={`w-5 h-5 brand-text shrink-0 transition-transform ${
                             isOpen ? 'rotate-180' : ''
@@ -480,6 +574,7 @@ export function LandingPage({
                       {isOpen && (
                         <div
                           data-testid={`faq-answer-${faq.id}`}
+                          data-no-translate="true"
                           className="px-5 pb-4 pt-1 text-sm text-[#3B4B46] leading-relaxed border-t border-[#ECE5DA]/70 bg-white"
                         >
                           {faq.answer}
@@ -530,6 +625,32 @@ export function LandingPage({
               >
                 রিফান্ড নীতি
               </button>
+              <a
+                href="/status"
+                onClick={(e) => {
+                  if (onNavigateStatus) {
+                    e.preventDefault();
+                    onNavigateStatus();
+                  }
+                }}
+                data-testid="footer-link-status"
+                className="hover:underline cursor-pointer"
+              >
+                {tr('সিস্টেম স্ট্যাটাস', 'System Status')}
+              </a>
+              <a
+                href="/docs"
+                onClick={(e) => {
+                  if (onNavigateDocs) {
+                    e.preventDefault();
+                    onNavigateDocs();
+                  }
+                }}
+                data-testid="footer-link-docs"
+                className="hover:underline cursor-pointer"
+              >
+                {tr('API ডক্স', 'API Docs')}
+              </a>
             </div>
           </div>
 
@@ -537,15 +658,15 @@ export function LandingPage({
             <div className="font-semibold text-[#122622]">যোগাযোগ</div>
             <div className="flex items-center gap-2 tabular-nums">
               <Phone className="w-4 h-4 brand-text shrink-0" />
-              <span>{contactPhone || '—'}</span>
+              <span data-no-translate="true">{contactPhone || '—'}</span>
             </div>
             <div className="flex items-center gap-2">
               <Mail className="w-4 h-4 brand-text shrink-0" />
-              <span>{contactEmail || '—'}</span>
+              <span data-no-translate="true">{contactEmail || '—'}</span>
             </div>
             <div className="flex items-center gap-2">
               <MapPin className="w-4 h-4 brand-text shrink-0" />
-              <span>{publicSettings.contactAddress || '—'}</span>
+              <span data-no-translate="true">{publicSettings.contactAddress || '—'}</span>
             </div>
           </div>
         </div>
@@ -591,6 +712,7 @@ export function LandingPage({
 
             <div
               data-testid="legal-modal-content"
+              data-no-translate="true"
               className="whitespace-pre-line text-sm text-[#2A3A35] leading-relaxed max-h-[60vh] overflow-y-auto pr-1"
             >
               {activeLegalDoc === 'terms'

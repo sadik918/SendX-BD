@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, CheckCircle2, Eye, EyeOff, Info, KeyRound } from 'lucide-react';
 import {
   loginGoogleOnly,
@@ -6,8 +6,15 @@ import {
   registerAccount,
   sendPortalPasswordResetEmail,
 } from '../services/firestoreService';
+import {
+  botCheckApi,
+  loginPrecheckApi,
+  recordLoginFailureApi,
+} from '../services/prompt11Service';
 import { useBrand } from './BrandContext';
 import { BrandWordmark } from './BrandWordmark';
+import { OfflineBanner } from './OfflineContext';
+import { QuickThemeLangControls } from './PreferenceControls';
 
 interface MerchantAuthPageProps {
   initialMode: 'login' | 'register' | 'reset';
@@ -70,6 +77,8 @@ export function MerchantAuthPage({
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [honeypot, setHoneypot] = useState('');
+  const formLoadedAtRef = useRef<number>(Date.now());
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(externalError);
@@ -93,6 +102,7 @@ export function MerchantAuthPage({
     setMode(safeNext);
     setError(null);
     setResetSentNotice(null);
+    formLoadedAtRef.current = Date.now();
     onClearExternalError?.();
     onSyncModeUrl(safeNext);
   };
@@ -106,14 +116,39 @@ export function MerchantAuthPage({
 
     try {
       if (effectiveMode === 'reset') {
+        await botCheckApi({
+          website: honeypot,
+          formLoadedAtMs: formLoadedAtRef.current,
+        });
         await sendPortalPasswordResetEmail(email, 'merchant');
         setResetSentNotice(
           'এই ইমেইলে অ্যাকাউন্ট থাকলে পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে। রিসেটের পর /login পেজে ফিরে আসুন।'
         );
       } else if (effectiveMode === 'register') {
+        await botCheckApi({
+          website: honeypot,
+          formLoadedAtMs: formLoadedAtRef.current,
+        });
         await registerAccount(name, email, password);
       } else {
-        await loginOnlyCredentials(email, password);
+        await loginPrecheckApi({
+          email: email.trim(),
+          website: honeypot,
+          formLoadedAtMs: formLoadedAtRef.current,
+        });
+        try {
+          await loginOnlyCredentials(email, password);
+        } catch (loginErr) {
+          const rec = await recordLoginFailureApi({
+            email: email.trim(),
+            portal: 'merchant',
+          });
+          if (rec.locked && rec.message) {
+            setError(rec.message);
+            return;
+          }
+          throw loginErr;
+        }
       }
     } catch (err) {
       setError(mapPortalAuthError(err));
@@ -141,18 +176,20 @@ export function MerchantAuthPage({
       className="min-h-screen bg-[#FAF6F0] flex flex-col justify-between px-4 py-6 sm:py-10"
       data-testid="merchant-auth-page"
     >
-      <div className="max-w-md w-full mx-auto">
+      <div className="max-w-md w-full mx-auto flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={onNavigateHome}
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-[#4A5A55] hover:text-[#1A2421] min-h-[40px] px-2 -ml-2 rounded-lg transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-[#4A5A55] hover:text-[#1A2421] min-h-[44px] px-2 -ml-2 rounded-lg transition-colors cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4" />
           হোম পেজে ফিরুন
         </button>
+        <QuickThemeLangControls compact />
       </div>
 
-      <main className="max-w-md w-full mx-auto my-auto py-4">
+      <main className="max-w-md w-full mx-auto my-auto py-4 space-y-4">
+        <OfflineBanner />
         <div className="card-surface p-6 sm:p-8 space-y-6">
           <div className="text-center space-y-3">
             <div className="flex justify-center">
@@ -217,6 +254,16 @@ export function MerchantAuthPage({
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+            <input
+              type="text"
+              name="website"
+              tabIndex={-1}
+              autoComplete="off"
+              aria-hidden="true"
+              value={honeypot}
+              onChange={(e) => setHoneypot(e.target.value)}
+              className="sr-only"
+            />
             {effectiveMode === 'register' && (
               <div className="space-y-1.5">
                 <label htmlFor="merchant-name" className="block text-sm font-medium text-[#2A3A35]">

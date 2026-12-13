@@ -1,0 +1,879 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  Copy,
+  KeyRound,
+  LogOut,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Sliders,
+  UserCheck,
+  UserMinus,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import type { StaffPermissionKey, StaffPermissionsMap, StaffRolePreset } from '../../types/models';
+import {
+  fetchAdminStaffListApi,
+  forceLogoutAdminStaffApi,
+  inviteAdminStaffApi,
+  resendAdminStaffInviteApi,
+  toggleAdminStaffStatusApi,
+  updateAdminStaffPermissionsApi,
+  type SerializedAdminStaffItem,
+} from '../../services/firestoreService';
+import {
+  getPresetPermissions,
+  STAFF_PERMISSION_META,
+  STAFF_ROLE_LABELS_BN,
+  summarizePermissionsBn,
+  type StaffPermissionMeta,
+} from '../../utils/prompt09Rules';
+
+interface AdminStaffProps {
+  onShowToast: (msg: string, type?: 'success' | 'error') => void;
+}
+
+const PRESETS: StaffRolePreset[] = ['support', 'operations', 'accounts', 'custom'];
+
+const PERMISSION_GROUP_ORDER: readonly StaffPermissionMeta['groupBn'][] = [
+  'ড্যাশবোর্ড ও রিপোর্ট',
+  'কাস্টমার ও সাপোর্ট',
+  'টাকা, প্ল্যান ও লাভ',
+  'গেটওয়ে ও নিরাপত্তা',
+];
+
+function formatDateBn(ms: number | null): string {
+  if (!ms) return '—';
+  return new Date(ms).toLocaleString('bn-BD', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function getStatusBadge(status: SerializedAdminStaffItem['status']) {
+  if (status === 'active') {
+    return (
+      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#E6F4F1] text-[#0E6B5C]">
+        সক্রিয়
+      </span>
+    );
+  }
+  if (status === 'invited') {
+    return (
+      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#FEF5E2] text-[#9A6700]">
+        আমন্ত্রণ বাকি
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#FDECEA] text-[#B42318]">
+      বন্ধ
+    </span>
+  );
+}
+
+export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
+  const [staffList, setStaffList] = useState<SerializedAdminStaffItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Invite modal state
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteName, setInviteName] = useState('');
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [invitePreset, setInvitePreset] = useState<StaffRolePreset>('support');
+  const [invitePerms, setInvitePerms] = useState<StaffPermissionsMap>(() =>
+    getPresetPermissions('support')
+  );
+  const [submittingInvite, setSubmittingInvite] = useState(false);
+
+  // Created/Resent invite link popup
+  const [generatedLink, setGeneratedLink] = useState<{
+    name: string;
+    email: string;
+    url: string;
+    expiresAtMs: number;
+  } | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  // Edit permissions modal
+  const [editingStaff, setEditingStaff] = useState<SerializedAdminStaffItem | null>(null);
+  const [editPreset, setEditPreset] = useState<StaffRolePreset>('custom');
+  const [editPerms, setEditPerms] = useState<StaffPermissionsMap>(() =>
+    getPresetPermissions('custom')
+  );
+  const [savingPerms, setSavingPerms] = useState(false);
+
+  // Deactivate / Reactivate confirmation modal
+  const [statusModalStaff, setStatusModalStaff] = useState<SerializedAdminStaffItem | null>(null);
+  const [statusReason, setStatusReason] = useState('');
+
+  const loadStaff = async () => {
+    setLoading(true);
+    try {
+      const items = await fetchAdminStaffListApi();
+      setStaffList(items);
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'স্টাফ তালিকা লোড করা যায়নি।', 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadStaff();
+  }, []);
+
+  const groupedMeta = useMemo(() => {
+    return PERMISSION_GROUP_ORDER.map((groupBn) => ({
+      groupBn,
+      items: STAFF_PERMISSION_META.filter((m) => m.groupBn === groupBn),
+    }));
+  }, []);
+
+  const handleSelectInvitePreset = (preset: StaffRolePreset) => {
+    setInvitePreset(preset);
+    if (preset !== 'custom') {
+      setInvitePerms(getPresetPermissions(preset));
+    }
+  };
+
+  const handleToggleInvitePerm = (key: StaffPermissionKey) => {
+    setInvitePreset('custom');
+    setInvitePerms((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const handleSubmitInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = inviteName.trim();
+    const cleanEmail = inviteEmail.trim().toLowerCase();
+    if (cleanName.length < 2) {
+      onShowToast('স্টাফের নাম লিখুন।', 'error');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      onShowToast('সঠিক ইমেইল ঠিকানা লিখুন।', 'error');
+      return;
+    }
+
+    setSubmittingInvite(true);
+    try {
+      const res = await inviteAdminStaffApi({
+        name: cleanName,
+        email: cleanEmail,
+        rolePreset: invitePreset,
+        permissions: invitePerms,
+      });
+      setInviteOpen(false);
+      setInviteName('');
+      setInviteEmail('');
+      setInvitePreset('support');
+      setInvitePerms(getPresetPermissions('support'));
+      setGeneratedLink({
+        name: cleanName,
+        email: cleanEmail,
+        url: res.inviteUrl,
+        expiresAtMs: res.expiresAtMs,
+      });
+      setCopiedLink(false);
+      onShowToast(res.message, 'success');
+      await loadStaff();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'আমন্ত্রণ তৈরি করা যায়নি।', 'error');
+    } finally {
+      setSubmittingInvite(false);
+    }
+  };
+
+  const openEditPermissions = (member: SerializedAdminStaffItem) => {
+    setEditingStaff(member);
+    setEditPreset(member.rolePreset);
+    setEditPerms({ ...member.permissions });
+  };
+
+  const handleSavePermissions = async () => {
+    if (!editingStaff) return;
+    setSavingPerms(true);
+    try {
+      const res = await updateAdminStaffPermissionsApi(editingStaff.id, {
+        rolePreset: editPreset,
+        permissions: editPerms,
+      });
+      onShowToast(res.message, 'success');
+      setEditingStaff(null);
+      await loadStaff();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'অনুমতি আপডেট করা যায়নি।', 'error');
+    } finally {
+      setSavingPerms(false);
+    }
+  };
+
+  const handleConfirmToggleStatus = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!statusModalStaff) return;
+    const nextActive = statusModalStaff.status !== 'active';
+    setBusyId(statusModalStaff.id);
+    try {
+      const res = await toggleAdminStaffStatusApi(
+        statusModalStaff.id,
+        nextActive,
+        statusReason.trim() || undefined
+      );
+      onShowToast(res.message, 'success');
+      setStatusModalStaff(null);
+      setStatusReason('');
+      await loadStaff();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'অবস্থা পরিবর্তন করা যায়নি।', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleResendInvite = async (member: SerializedAdminStaffItem) => {
+    setBusyId(member.id);
+    try {
+      const res = await resendAdminStaffInviteApi(member.id);
+      setGeneratedLink({
+        name: member.name,
+        email: member.email,
+        url: res.inviteUrl,
+        expiresAtMs: res.expiresAtMs,
+      });
+      setCopiedLink(false);
+      onShowToast(res.message, 'success');
+      await loadStaff();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'আমন্ত্রণ পুনরায় তৈরি করা যায়নি।', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleForceLogout = async (member: SerializedAdminStaffItem) => {
+    setBusyId(member.id);
+    try {
+      const res = await forceLogoutAdminStaffApi(member.id);
+      onShowToast(res.message, 'success');
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'সেশন বাতিল করা যায়নি।', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCopyLink = async () => {
+    if (!generatedLink) return;
+    try {
+      await navigator.clipboard.writeText(generatedLink.url);
+      setCopiedLink(true);
+      onShowToast('আমন্ত্রণ লিংক কপি হয়েছে।', 'success');
+    } catch {
+      onShowToast('কপি করা যায়নি, লিংকটি ম্যানুয়ালি সিলেক্ট করুন।', 'error');
+    }
+  };
+
+  const activeCount = staffList.filter((s) => s.status === 'active').length;
+  const invitedCount = staffList.filter((s) => s.status === 'invited').length;
+  const disabledCount = staffList.filter((s) => s.status === 'disabled').length;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="font-serif-bn text-2xl font-bold text-[#122622]">স্টাফ</h1>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void loadStaff()}
+            disabled={loading}
+            className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl border border-[#DDD5C7] bg-white hover:bg-[#FAF6F0] text-sm font-semibold text-[#122622] transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            রিফ্রেশ
+          </button>
+          <button
+            type="button"
+            onClick={() => setInviteOpen(true)}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-sm font-semibold transition-colors cursor-pointer"
+          >
+            <UserPlus className="w-4 h-4" />
+            নতুন স্টাফ আমন্ত্রণ
+          </button>
+        </div>
+      </div>
+
+      {/* Summary Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4">
+          <div className="text-xs font-medium text-[#5A6D68]">মোট স্টাফ</div>
+          <div className="mt-1 text-2xl font-bold text-[#122622]">{staffList.length}</div>
+        </div>
+        <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4">
+          <div className="text-xs font-medium text-[#5A6D68]">সক্রিয়</div>
+          <div className="mt-1 text-2xl font-bold text-[#0E6B5C]">{activeCount}</div>
+        </div>
+        <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4">
+          <div className="text-xs font-medium text-[#5A6D68]">আমন্ত্রণ বাকি</div>
+          <div className="mt-1 text-2xl font-bold text-[#9A6700]">{invitedCount}</div>
+        </div>
+        <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4">
+          <div className="text-xs font-medium text-[#5A6D68]">বন্ধ</div>
+          <div className="mt-1 text-2xl font-bold text-[#B42318]">{disabledCount}</div>
+        </div>
+      </div>
+
+      {/* Owner-only protection notice */}
+      <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4 flex items-start gap-3">
+        <div className="w-9 h-9 rounded-xl bg-[#E6F4F1] text-[#0E6B5C] flex items-center justify-center shrink-0">
+          <ShieldCheck className="w-5 h-5" />
+        </div>
+        <div className="text-sm text-[#4A5D58] leading-relaxed">
+          স্টাফ ম্যানেজমেন্ট, লাইসেন্স, ব্র্যান্ডিং ও পাবলিক কন্টেন্ট, PayVerify সিক্রেট, এডিশন মোড এবং
+          সতর্কতা নিয়ম কেবল মালিকের জন্য সংরক্ষিত — কোনো স্টাফকে এসব অনুমতি দেওয়া যাবে না। স্টাফরা
+          কেবল <span className="font-mono font-semibold text-[#122622]">/admin</span> থেকে লগইন করতে
+          পারবেন।
+        </div>
+      </div>
+
+      {/* Staff List */}
+      <div className="bg-white border border-[#E6DFD3] rounded-2xl overflow-hidden">
+        {loading ? (
+          <div className="p-10 text-center text-sm text-[#5A6D68]">স্টাফ তালিকা লোড হচ্ছে...</div>
+        ) : staffList.length === 0 ? (
+          <div className="p-10 text-center space-y-3">
+            <div className="w-12 h-12 rounded-2xl bg-[#FAF6F0] text-[#0E6B5C] flex items-center justify-center mx-auto">
+              <UserPlus className="w-6 h-6" />
+            </div>
+            <div className="text-base font-bold text-[#122622]">এখনো কোনো স্টাফ যোগ করা হয়নি</div>
+            <div className="text-sm text-[#5A6D68]">
+              সাপোর্ট, অপারেশন বা হিসাব পরিচালনার জন্য সীমিত অনুমতির স্টাফ আমন্ত্রণ করুন।
+            </div>
+            <button
+              type="button"
+              onClick={() => setInviteOpen(true)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-sm font-semibold transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              প্রথম স্টাফ আমন্ত্রণ করুন
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Desktop table */}
+            <div className="hidden lg:block overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E6DFD3] bg-[#FAF6F0] text-xs font-semibold text-[#5A6D68]">
+                    <th className="py-3 px-4">নাম ও ইমেইল</th>
+                    <th className="py-3 px-4">ভূমিকা ও অনুমতি</th>
+                    <th className="py-3 px-4">অবস্থা</th>
+                    <th className="py-3 px-4">শেষ লগইন / তৈরি</th>
+                    <th className="py-3 px-4 text-right">কাজ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EFE9DF] text-sm">
+                  {staffList.map((member) => {
+                    const isBusy = busyId === member.id;
+                    return (
+                      <tr key={member.id} className="hover:bg-[#FAF6F0]/60">
+                        <td className="py-3.5 px-4">
+                          <div className="font-semibold text-[#122622]">{member.name}</div>
+                          <div className="text-xs text-[#5A6D68] font-mono">{member.email}</div>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="font-semibold text-[#0E6B5C] text-xs">
+                            {STAFF_ROLE_LABELS_BN[member.rolePreset]}
+                          </div>
+                          <div className="text-xs text-[#5A6D68] mt-0.5 max-w-xs">
+                            {summarizePermissionsBn(member.permissions)}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4">{getStatusBadge(member.status)}</td>
+                        <td className="py-3.5 px-4 text-xs text-[#5A6D68]">
+                          <div>লগইন: {formatDateBn(member.lastLoginAtMs)}</div>
+                          <div className="mt-0.5">তৈরি: {formatDateBn(member.createdAtMs)}</div>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => openEditPermissions(member)}
+                              disabled={isBusy}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DDD5C7] bg-white hover:bg-[#FAF6F0] text-xs font-semibold text-[#122622] cursor-pointer"
+                            >
+                              <Sliders className="w-3.5 h-3.5" />
+                              অনুমতি
+                            </button>
+                            {member.status === 'invited' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleResendInvite(member)}
+                                disabled={isBusy}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E9A426] bg-[#FEF5E2] hover:bg-[#FCE9BF] text-xs font-semibold text-[#7A5100] cursor-pointer"
+                              >
+                                <KeyRound className="w-3.5 h-3.5" />
+                                লিংক আবার দিন
+                              </button>
+                            )}
+                            {member.status === 'active' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleForceLogout(member)}
+                                disabled={isBusy}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DDD5C7] bg-white hover:bg-[#FAF6F0] text-xs font-semibold text-[#4A5D58] cursor-pointer"
+                              >
+                                <LogOut className="w-3.5 h-3.5" />
+                                লগআউট
+                              </button>
+                            )}
+                            {member.status !== 'invited' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setStatusModalStaff(member);
+                                  setStatusReason('');
+                                }}
+                                disabled={isBusy}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                                  member.status === 'active'
+                                    ? 'bg-[#FDECEA] text-[#B42318] hover:bg-[#FAD6D2]'
+                                    : 'bg-[#E6F4F1] text-[#0E6B5C] hover:bg-[#D2ECE6]'
+                                }`}
+                              >
+                                {member.status === 'active' ? (
+                                  <>
+                                    <UserMinus className="w-3.5 h-3.5" />
+                                    বন্ধ করুন
+                                  </>
+                                ) : (
+                                  <>
+                                    <UserCheck className="w-3.5 h-3.5" />
+                                    চালু করুন
+                                  </>
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile cards */}
+            <div className="lg:hidden divide-y divide-[#EFE9DF]">
+              {staffList.map((member) => {
+                const isBusy = busyId === member.id;
+                return (
+                  <div key={member.id} className="p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-bold text-[#122622] truncate">{member.name}</div>
+                        <div className="text-xs text-[#5A6D68] font-mono truncate">
+                          {member.email}
+                        </div>
+                      </div>
+                      {getStatusBadge(member.status)}
+                    </div>
+                    <div className="bg-[#FAF6F0] rounded-xl p-2.5 text-xs space-y-1">
+                      <div className="font-semibold text-[#0E6B5C]">
+                        {STAFF_ROLE_LABELS_BN[member.rolePreset]}
+                      </div>
+                      <div className="text-[#4A5D58]">
+                        {summarizePermissionsBn(member.permissions)}
+                      </div>
+                    </div>
+                    <div className="text-xs text-[#5A6D68] flex flex-wrap gap-x-4 gap-y-1">
+                      <span>শেষ লগইন: {formatDateBn(member.lastLoginAtMs)}</span>
+                      <span>তৈরি: {formatDateBn(member.createdAtMs)}</span>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openEditPermissions(member)}
+                        disabled={isBusy}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#DDD5C7] bg-white text-xs font-semibold text-[#122622] cursor-pointer"
+                      >
+                        <Sliders className="w-3.5 h-3.5" />
+                        অনুমতি
+                      </button>
+                      {member.status === 'invited' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleResendInvite(member)}
+                          disabled={isBusy}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#E9A426] bg-[#FEF5E2] text-xs font-semibold text-[#7A5100] cursor-pointer"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" />
+                          লিংক আবার দিন
+                        </button>
+                      )}
+                      {member.status === 'active' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleForceLogout(member)}
+                          disabled={isBusy}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#DDD5C7] bg-white text-xs font-semibold text-[#4A5D58] cursor-pointer"
+                        >
+                          <LogOut className="w-3.5 h-3.5" />
+                          সব ডিভাইস লগআউট
+                        </button>
+                      )}
+                      {member.status !== 'invited' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStatusModalStaff(member);
+                            setStatusReason('');
+                          }}
+                          disabled={isBusy}
+                          className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                            member.status === 'active'
+                              ? 'bg-[#FDECEA] text-[#B42318]'
+                              : 'bg-[#E6F4F1] text-[#0E6B5C]'
+                          }`}
+                        >
+                          {member.status === 'active' ? 'বন্ধ করুন' : 'চালু করুন'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Invite Staff Popup Modal */}
+      {inviteOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E6DFD3] rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
+            <div className="px-5 py-4 border-b border-[#E6DFD3] flex items-center justify-between">
+              <h2 className="font-serif-bn text-lg font-bold text-[#122622]">
+                নতুন স্টাফ আমন্ত্রণ
+              </h2>
+              <button
+                type="button"
+                onClick={() => setInviteOpen(false)}
+                className="p-1.5 rounded-lg text-[#5A6D68] hover:bg-[#FAF6F0] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSubmitInvite} className="overflow-y-auto p-5 space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-[#122622] mb-1.5">
+                    স্টাফের নাম
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={inviteName}
+                    onChange={(e) => setInviteName(e.target.value)}
+                    placeholder="যেমন: তানভীর আহমেদ"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C7] bg-[#FAF6F0]/40 text-sm focus:outline-none focus:border-[#0E6B5C]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#122622] mb-1.5">
+                    ইমেইল ঠিকানা
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder="staff@example.com"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C7] bg-[#FAF6F0]/40 text-sm focus:outline-none focus:border-[#0E6B5C]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="text-xs font-semibold text-[#122622] mb-2">ভূমিকার ধরন</div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => handleSelectInvitePreset(preset)}
+                      className={`px-3 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+                        invitePreset === preset
+                          ? 'bg-[#0E6B5C] text-white border-[#0E6B5C]'
+                          : 'bg-white text-[#122622] border-[#DDD5C7] hover:bg-[#FAF6F0]'
+                      }`}
+                    >
+                      {STAFF_ROLE_LABELS_BN[preset]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <div className="text-xs font-semibold text-[#122622]">
+                  অনুমতির তালিকা (প্রয়োজনে আলাদাভাবে চালু বা বন্ধ করুন)
+                </div>
+                {groupedMeta.map((group) => (
+                  <div
+                    key={group.groupBn}
+                    className="border border-[#E6DFD3] rounded-xl p-3.5 bg-[#FAF6F0]/50 space-y-2"
+                  >
+                    <div className="text-xs font-bold text-[#0E6B5C]">{group.groupBn}</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {group.items.map((perm) => (
+                        <label
+                          key={perm.key}
+                          className="flex items-center justify-between gap-2 bg-white border border-[#EAE2D6] rounded-lg px-3 py-2 text-xs text-[#122622] cursor-pointer"
+                        >
+                          <span>{perm.labelBn}</span>
+                          <input
+                            type="checkbox"
+                            checked={invitePerms[perm.key]}
+                            onChange={() => handleToggleInvitePerm(perm.key)}
+                            className="w-4 h-4 accent-[#0E6B5C]"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E6DFD3]">
+                <button
+                  type="button"
+                  onClick={() => setInviteOpen(false)}
+                  className="px-4 py-2.5 rounded-xl border border-[#DDD5C7] text-sm font-semibold text-[#4A5D58] hover:bg-[#FAF6F0] cursor-pointer"
+                >
+                  বাতিল
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingInvite}
+                  className="px-5 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {submittingInvite ? 'তৈরি হচ্ছে...' : 'আমন্ত্রণ লিংক তৈরি করুন'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Generated Single-Use Invite Link Modal */}
+      {generatedLink && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E6DFD3] rounded-2xl w-full max-w-lg p-5 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h2 className="font-serif-bn text-lg font-bold text-[#122622]">
+                একবার ব্যবহারযোগ্য আমন্ত্রণ লিংক
+              </h2>
+              <button
+                type="button"
+                onClick={() => setGeneratedLink(null)}
+                className="p-1.5 rounded-lg text-[#5A6D68] hover:bg-[#FAF6F0] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="text-sm text-[#4A5D58]">
+              <span className="font-semibold text-[#122622]">{generatedLink.name}</span> (
+              <span className="font-mono text-xs">{generatedLink.email}</span>)-কে এই লিংকটি পাঠান।
+              লিংকটি একবার ব্যবহার করা যাবে এবং মেয়াদ{' '}
+              <span className="font-semibold text-[#122622]">
+                {formatDateBn(generatedLink.expiresAtMs)}
+              </span>{' '}
+              পর্যন্ত।
+            </div>
+            <div className="bg-[#FAF6F0] border border-[#E6DFD3] rounded-xl p-3 font-mono text-xs break-all text-[#122622] select-all">
+              {generatedLink.url}
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopyLink()}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-sm font-semibold cursor-pointer"
+              >
+                {copiedLink ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                {copiedLink ? 'কপি হয়েছে' : 'লিংক কপি করুন'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setGeneratedLink(null)}
+                className="px-4 py-2.5 rounded-xl border border-[#DDD5C7] text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] cursor-pointer"
+              >
+                বন্ধ করুন
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Permissions Popup Modal */}
+      {editingStaff && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E6DFD3] rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
+            <div className="px-5 py-4 border-b border-[#E6DFD3] flex items-center justify-between">
+              <div>
+                <h2 className="font-serif-bn text-lg font-bold text-[#122622]">
+                  অনুমতি সম্পাদনা — {editingStaff.name}
+                </h2>
+                <div className="text-xs text-[#5A6D68] font-mono">{editingStaff.email}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingStaff(null)}
+                className="p-1.5 rounded-lg text-[#5A6D68] hover:bg-[#FAF6F0] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="overflow-y-auto p-5 space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => {
+                      setEditPreset(preset);
+                      if (preset !== 'custom') {
+                        setEditPerms(getPresetPermissions(preset));
+                      }
+                    }}
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer ${
+                      editPreset === preset
+                        ? 'bg-[#0E6B5C] text-white border-[#0E6B5C]'
+                        : 'bg-white text-[#122622] border-[#DDD5C7] hover:bg-[#FAF6F0]'
+                    }`}
+                  >
+                    {STAFF_ROLE_LABELS_BN[preset]}
+                  </button>
+                ))}
+              </div>
+
+              {groupedMeta.map((group) => (
+                <div
+                  key={group.groupBn}
+                  className="border border-[#E6DFD3] rounded-xl p-3.5 bg-[#FAF6F0]/50 space-y-2"
+                >
+                  <div className="text-xs font-bold text-[#0E6B5C]">{group.groupBn}</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {group.items.map((perm) => (
+                      <label
+                        key={perm.key}
+                        className="flex items-center justify-between gap-2 bg-white border border-[#EAE2D6] rounded-lg px-3 py-2 text-xs text-[#122622] cursor-pointer"
+                      >
+                        <span>{perm.labelBn}</span>
+                        <input
+                          type="checkbox"
+                          checked={editPerms[perm.key]}
+                          onChange={() => {
+                            setEditPreset('custom');
+                            setEditPerms((prev) => ({ ...prev, [perm.key]: !prev[perm.key] }));
+                          }}
+                          className="w-4 h-4 accent-[#0E6B5C]"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              ))}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E6DFD3]">
+                <button
+                  type="button"
+                  onClick={() => setEditingStaff(null)}
+                  className="px-4 py-2.5 rounded-xl border border-[#DDD5C7] text-sm font-semibold text-[#4A5D58] hover:bg-[#FAF6F0] cursor-pointer"
+                >
+                  বাতিল
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSavePermissions()}
+                  disabled={savingPerms}
+                  className="px-5 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {savingPerms ? 'সংরক্ষণ হচ্ছে...' : 'অনুমতি সংরক্ষণ করুন'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Deactivate / Reactivate Staff Modal */}
+      {statusModalStaff && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmToggleStatus}
+            className="bg-white border border-[#E6DFD3] rounded-2xl w-full max-w-md p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="font-serif-bn text-lg font-bold text-[#122622]">
+                {statusModalStaff.status === 'active'
+                  ? 'স্টাফ অ্যাকাউন্ট বন্ধ করবেন?'
+                  : 'স্টাফ অ্যাকাউন্ট চালু করবেন?'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setStatusModalStaff(null)}
+                className="p-1.5 rounded-lg text-[#5A6D68] hover:bg-[#FAF6F0] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="text-sm text-[#4A5D58]">
+              <span className="font-semibold text-[#122622]">{statusModalStaff.name}</span> (
+              <span className="font-mono text-xs">{statusModalStaff.email}</span>)
+              {statusModalStaff.status === 'active'
+                ? ' — বন্ধ করলে তার চলমান সেশন সাথে সাথেই বাতিল হয়ে যাবে।'
+                : ' — পুনরায় চালু করলে তিনি নির্ধারিত অনুমতিসহ /admin-এ লগইন করতে পারবেন।'}
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#122622] mb-1.5">
+                কারণ (ঐচ্ছিক নোট, অডিটে থাকবে)
+              </label>
+              <input
+                type="text"
+                value={statusReason}
+                onChange={(e) => setStatusReason(e.target.value)}
+                placeholder="যেমন: দায়িত্ব পরিবর্তন"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C7] text-sm focus:outline-none focus:border-[#0E6B5C]"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setStatusModalStaff(null)}
+                className="px-4 py-2 rounded-xl border border-[#DDD5C7] text-sm font-semibold text-[#4A5D58] cursor-pointer"
+              >
+                বাতিল
+              </button>
+              <button
+                type="submit"
+                disabled={busyId === statusModalStaff.id}
+                className={`px-4 py-2 rounded-xl text-white text-sm font-semibold cursor-pointer disabled:opacity-50 ${
+                  statusModalStaff.status === 'active'
+                    ? 'bg-[#B42318] hover:bg-[#931C12]'
+                    : 'bg-[#0E6B5C] hover:bg-[#0A5448]'
+                }`}
+              >
+                {statusModalStaff.status === 'active' ? 'বন্ধ করুন' : 'চালু করুন'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

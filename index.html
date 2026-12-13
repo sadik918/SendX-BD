@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="bn">
+<html lang="bn" data-theme="light" data-text-size="md" data-contrast="normal" data-reduce-motion="false">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -9,6 +9,52 @@
     <meta property="og:description" content="বাংলাদেশের ব্যবসা ও ওয়েবসাইটের জন্য Bulk SMS ও OTP API গেটওয়ে প্ল্যাটফর্ম।" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0E6B5C" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="SendX BD" />
+    <link rel="manifest" id="app-manifest-link" href="/manifest-public.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <script>
+      (function () {
+        try {
+          var root = document.documentElement;
+          var savedTheme = localStorage.getItem('sendx_pref_theme') || 'system';
+          var sysDark =
+            window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var effectiveTheme =
+            savedTheme === 'dark' || (savedTheme !== 'light' && sysDark) ? 'dark' : 'light';
+          root.setAttribute('data-theme', effectiveTheme);
+          if (effectiveTheme === 'dark') {
+            root.classList.add('dark');
+            root.style.backgroundColor = '#0F1F1C';
+            root.style.color = '#F2EFE9';
+          }
+          var savedLang = localStorage.getItem('sendx_pref_lang');
+          if (savedLang === 'en' || savedLang === 'bn') {
+            root.setAttribute('lang', savedLang);
+          }
+          var savedSize = localStorage.getItem('sendx_pref_text_size');
+          if (savedSize === 'sm' || savedSize === 'md' || savedSize === 'lg' || savedSize === 'xl') {
+            root.setAttribute('data-text-size', savedSize);
+          }
+          if (localStorage.getItem('sendx_pref_high_contrast') === 'true') {
+            root.setAttribute('data-contrast', 'high');
+          }
+          var sysReduce =
+            window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          if (localStorage.getItem('sendx_pref_reduce_motion') === 'true' || sysReduce) {
+            root.setAttribute('data-reduce-motion', 'true');
+          }
+          var themeMeta = document.querySelector('meta[name="theme-color"]');
+          if (themeMeta) {
+            themeMeta.setAttribute('content', effectiveTheme === 'dark' ? '#0F1F1C' : '#0E6B5C');
+          }
+        } catch (e) {}
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -21,4 +67,3 @@
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

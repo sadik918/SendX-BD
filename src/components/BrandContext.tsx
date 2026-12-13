@@ -1,6 +1,7 @@
 import React, { createContext, useContext } from 'react';
 import type { BrandingSettings, EditionSettings } from '../types/models';
 import { DEFAULT_ACCENT_PRESET, DEFAULT_BRAND_NAME } from '../utils/prompt04Rules';
+import { resolveBrandCssTokens } from '../utils/prompt10Rules';
 
 export const DEFAULT_BRANDING_SETTINGS: BrandingSettings = {
   brandName: DEFAULT_BRAND_NAME,
@@ -40,10 +41,20 @@ export function useBrand(): BrandContextValue {
   return useContext(BrandContext);
 }
 
-export function applyBrandCssVariables(branding: Pick<BrandingSettings, 'accentColor' | 'accentHover' | 'accentSoft'>): void {
+export function applyBrandCssVariables(
+  branding: Pick<BrandingSettings, 'accentColor' | 'accentHover' | 'accentSoft'>,
+  effectiveTheme: 'light' | 'dark' = 'light'
+): void {
   if (typeof document === 'undefined') return;
+  const tokens = resolveBrandCssTokens({
+    accentColor: branding.accentColor,
+    accentHover: branding.accentHover,
+    accentSoft: branding.accentSoft,
+    effectiveTheme,
+  });
   const root = document.documentElement;
-  root.style.setProperty('--brand-primary', branding.accentColor || DEFAULT_ACCENT_PRESET.primary);
-  root.style.setProperty('--brand-hover', branding.accentHover || DEFAULT_ACCENT_PRESET.hover);
-  root.style.setProperty('--brand-soft', branding.accentSoft || DEFAULT_ACCENT_PRESET.soft);
+  root.style.setProperty('--brand-primary', tokens.primary);
+  root.style.setProperty('--brand-hover', tokens.hover);
+  root.style.setProperty('--brand-soft', tokens.soft);
+  root.style.setProperty('--brand-on-primary', tokens.buttonText);
 }

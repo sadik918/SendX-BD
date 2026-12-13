@@ -1,0 +1,178 @@
+import React from 'react';
+import { AlertTriangle, CheckCircle2, Clock, FlaskConical, Play, XCircle } from 'lucide-react';
+import type { CustomerSandboxUsageState } from '../../services/prompt12Service';
+import type { SandboxMessageRecord } from '../../types/models';
+import { SANDBOX_TEST_NUMBERS } from '../../utils/prompt12Rules';
+import { formatDateTime, formatNumber } from '../../utils/smsUtils';
+import { usePreferences } from '../PreferencesContext';
+
+interface CustomerSandboxLogProps {
+  messages: SandboxMessageRecord[];
+  usageState: CustomerSandboxUsageState | null;
+  onOpenPlayground: () => void;
+}
+
+export function CustomerSandboxLog({
+  messages,
+  usageState,
+  onOpenPlayground,
+}: CustomerSandboxLogProps) {
+  const { language, tr } = usePreferences();
+
+  return (
+    <div className="space-y-6" data-testid="customer-sandbox-log-page">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-0.5">
+          <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
+            {tr('স্যান্ডবক্স লগ', 'Sandbox Logs')}
+          </h1>
+          <p className="text-xs sm:text-sm text-[#5A6A65]">
+            {tr(
+              'এই লগ সম্পূর্ণ বিচ্ছিন্ন — কোনো আসল SMS যায়নি এবং কোনো ব্যালেন্স কাটেনি।',
+              'Isolated sandbox simulation logs — zero real SMS sent, zero live balance charged.'
+            )}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onOpenPlayground}
+          className="min-h-[44px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
+        >
+          <Play className="w-4 h-4" />
+          {tr('API টেস্ট করুন', 'Test in Playground')}
+        </button>
+      </div>
+
+      {usageState?.sandboxDisabledByAdmin && (
+        <div
+          role="alert"
+          className="rounded-[16px] bg-[#FDF2F2] border border-[#F5C6C6] p-4 flex items-start gap-3 text-sm text-[#9B1C1C]"
+        >
+          <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+          <div>
+            <div className="font-bold">
+              {tr('স্যান্ডবক্স টেস্ট সুবিধা সাময়িকভাবে বন্ধ আছে', 'Sandbox Access Temporarily Disabled')}
+            </div>
+            {usageState.sandboxDisabledReasonBn && (
+              <p className="text-xs mt-1">{usageState.sandboxDisabledReasonBn}</p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Documented Sandbox Test Numbers Quick Card */}
+      <section className="card-surface p-5 border border-[#ECE5DA] space-y-3">
+        <div className="flex items-center gap-2 text-sm font-bold text-[#122622]">
+          <FlaskConical className="w-4 h-4 brand-text" />
+          <span>{tr('ডকুমেন্টেড স্যান্ডবক্স টেস্ট নম্বরসমূহ', 'Documented Sandbox Test Numbers')}</span>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {SANDBOX_TEST_NUMBERS.map((t) => (
+            <div key={t.number} className="rounded-xl bg-[#FAF6F0] border border-[#E5DED3] p-3.5 space-y-1">
+              <div className="font-mono text-sm font-bold text-[#122622] tabular-nums">{t.number}</div>
+              <div className="text-xs font-bold brand-text">
+                {language === 'en' ? t.labelEn : t.labelBn}
+              </div>
+              <p className="text-xs text-[#4E5E59]">
+                {language === 'en' ? t.outcomeEn : t.outcomeBn}
+              </p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Sandbox Messages List */}
+      <section className="card-surface border border-[#ECE5DA] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-[#ECE5DA] flex items-center justify-between gap-2 bg-[#FAF6F0]">
+          <span className="text-sm font-bold text-[#122622]">
+            {tr('স্যান্ডবক্স টেস্ট SMS ইতিহাস', 'Sandbox Test SMS History')}
+          </span>
+          <span className="text-xs font-semibold text-[#5A6A65] tabular-nums">
+            {formatNumber(messages.length)} {tr('টি', 'entries')}
+          </span>
+        </div>
+
+        {messages.length === 0 ? (
+          <div className="p-8 text-center text-sm text-[#5A6A65]">
+            {tr(
+              'এখনও কোনো স্যান্ডবক্স টেস্ট SMS পাঠানো হয়নি।',
+              'No sandbox test SMS recorded yet.'
+            )}
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs sm:text-sm">
+              <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                <tr>
+                  <th className="px-4 py-3 font-semibold">{tr('নম্বর', 'Recipient')}</th>
+                  <th className="px-4 py-3 font-semibold">{tr('বার্তা', 'Message')}</th>
+                  <th className="px-4 py-3 font-semibold text-right">{tr('পার্ট', 'Parts')}</th>
+                  <th className="px-4 py-3 font-semibold">{tr('অবস্থা', 'Status')}</th>
+                  <th className="px-4 py-3 font-semibold">{tr('সময়', 'Time')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F0EAE1]">
+                {messages.map((msg) => (
+                  <tr key={msg.id} className="align-top">
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <div className="font-mono text-xs font-bold text-[#122622] tabular-nums">
+                        {msg.recipient}
+                      </div>
+                      <div className="font-mono text-[10px] text-[#6B7A75]">{msg.id}</div>
+                    </td>
+                    <td className="px-4 py-3 max-w-xs break-words">
+                      <div data-no-translate="true" className="text-xs text-[#2A3A35]">
+                        {msg.text}
+                      </div>
+                      {msg.failureReason && (
+                        <div className="text-[11px] text-[#9B1C1C] mt-1">{msg.failureReason}</div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right font-semibold tabular-nums">
+                      {formatNumber(msg.parts)}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      {msg.status === 'delivered' ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-[#0E6B5C]">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {tr('ডেলিভার্ড (টেস্ট)', 'Delivered (Test)')}
+                        </span>
+                      ) : msg.status === 'failed' ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-[#9B1C1C]">
+                          <XCircle className="w-3.5 h-3.5" />
+                          {tr('ব্যর্থ (টেস্ট)', 'Failed (Test)')}
+                        </span>
+                      ) : msg.status === 'sent' ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-[#0E6B5C]">
+                          <Clock className="w-3.5 h-3.5" />
+                          {tr('পাঠানো (টেস্ট)', 'Sent (Test)')}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-[#A66E0A]">
+                          <Clock className="w-3.5 h-3.5" />
+                          {tr('অপেক্ষমাণ', 'Pending')}
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
+                      {formatDateTime(
+                        msg.deliveredAtMs
+                          ? new Date(msg.deliveredAtMs)
+                          : msg.failedAtMs
+                            ? new Date(msg.failedAtMs)
+                            : msg.sentAtMs
+                              ? new Date(msg.sentAtMs)
+                              : msg.createdAt
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

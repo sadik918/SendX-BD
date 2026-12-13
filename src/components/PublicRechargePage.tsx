@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -17,6 +17,8 @@ import {
   type PublicPurchaseStatus,
   type PublicRechargeInfo,
 } from '../services/firestoreService';
+import { botCheckApi } from '../services/prompt11Service';
+import type { MaintenanceSettings } from '../types/models';
 import {
   calculateTopUpAmountBdt,
   formatBdtAmount,
@@ -26,13 +28,19 @@ import { formatNumber } from '../utils/smsUtils';
 import { applyBrandCssVariables, useBrand } from './BrandContext';
 import { BrandWordmark } from './BrandWordmark';
 import { Modal } from './Modal';
+import { OfflineBanner, useOffline } from './OfflineContext';
+import { QuickThemeLangControls } from './PreferenceControls';
+import { usePreferences } from './PreferencesContext';
 
 interface PublicRechargePageProps {
   token: string;
+  maintenance?: MaintenanceSettings | null;
 }
 
-export function PublicRechargePage({ token }: PublicRechargePageProps) {
+export function PublicRechargePage({ token, maintenance = null }: PublicRechargePageProps) {
   const { branding: contextBranding } = useBrand();
+  const { effectiveTheme, language } = usePreferences();
+  const { isOnline, getBlockedMessage } = useOffline();
   const [info, setInfo] = useState<PublicRechargeInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -42,6 +50,8 @@ export function PublicRechargePage({ token }: PublicRechargePageProps) {
   const [submittingTopUp, setSubmittingTopUp] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [checkoutModal, setCheckoutModal] = useState<CheckoutCreateResult | null>(null);
+  const [honeypot, setHoneypot] = useState('');
+  const formLoadedAtRef = useRef<number>(Date.now());
 
   const [returnRef] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -60,7 +70,7 @@ export function PublicRechargePage({ token }: PublicRechargePageProps) {
         setInfo(res);
         setTopUpSmsInput(String(res.minTopUpSms));
         if (res.branding) {
-          applyBrandCssVariables(res.branding);
+          applyBrandCssVariables(res.branding, effectiveTheme);
         }
       })
       .catch((err) => {
@@ -75,7 +85,7 @@ export function PublicRechargePage({ token }: PublicRechargePageProps) {
     return () => {
       active = false;
     };
-  }, [token]);
+  }, [token, effectiveTheme]);
 
   const activeBrandName = info?.branding?.brandName || contextBranding.brandName;
   const wordmarkOverride = info?.branding
@@ -106,8 +116,22 @@ export function PublicRechargePage({ token }: PublicRechargePageProps) {
 
   const handleBuyPlan = async (planId: string) => {
     setActionError(null);
+    if (!isOnline) {
+      setActionError(getBlockedMessage());
+      return;
+    }
+    if (maintenance?.enabled) {
+      setActionError(
+        language === 'en' ? maintenance.messageEn : maintenance.messageBn
+      );
+      return;
+    }
     setSubmittingPlanId(planId);
     try {
+      await botCheckApi({
+        website: honeypot,
+        formLoadedAtMs: formLoadedAtRef.current,
+      });
       const res = await createPublicRechargeCheckout(token, { type: 'plan', planId });
       setCheckoutModal(res);
     } catch (err) {
@@ -121,6 +145,16 @@ export function PublicRechargePage({ token }: PublicRechargePageProps) {
     e.preventDefault();
     if (!info) return;
     setActionError(null);
+    if (!isOnline) {
+      setActionError(getBlockedMessage());
+      return;
+    }
+    if (maintenance?.enabled) {
+      setActionError(
+        language === 'en' ? maintenance.messageEn : maintenance.messageBn
+      );
+      return;
+    }
     const count = Math.floor(Number(topUpSmsInput) || 0);
     if (count < info.minTopUpSms) {
       setActionError(`সর্বনিম্ন ${formatNumber(info.minTopUpSms)} SMS টপ-আপ করতে হবে।`);
@@ -128,6 +162,10 @@ export function PublicRechargePage({ token }: PublicRechargePageProps) {
     }
     setSubmittingTopUp(true);
     try {
+      await botCheckApi({
+        website: honeypot,
+        formLoadedAtMs: formLoadedAtRef.current,
+      });
       const res = await createPublicRechargeCheckout(token, { type: 'topup', smsCount: count });
       setCheckoutModal(res);
     } catch (err) {
@@ -143,15 +181,42 @@ export function PublicRechargePage({ token }: PublicRechargePageProps) {
   return (
     <div className="min-h-screen bg-[#FAF6F0] text-[#1A2421] flex flex-col">
       <header className="sticky top-0 z-20 h-16 bg-white/95 backdrop-blur-md border-b border-[#E8E2D9]">
-        <div className="max-w-5xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between">
+        <div className="max-w-5xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-2">
           <a href="/" aria-label={`${activeBrandName} হোম`}>
             <BrandWordmark size="md" override={wordmarkOverride} />
           </a>
-          <span className="text-xs font-semibold brand-text">SMS রিচার্জ পোর্টাল</span>
+          <div className="flex items-center gap-2.5">
+            <span className="hidden sm:inline text-xs font-semibold brand-text">SMS রিচার্জ পোর্টাল</span>
+            <QuickThemeLangControls compact />
+          </div>
         </div>
       </header>
 
       <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-8">
+        <OfflineBanner />
+        {maintenance?.enabled && (
+          <div
+            role="status"
+            data-testid="public-recharge-maintenance-banner"
+            className="rounded-[16px] bg-[#FFF8EB] border border-[#E9A426] p-4 flex items-start gap-3 text-sm text-[#7A4F00]"
+          >
+            <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-[#C27803]" />
+            <div className="space-y-1">
+              <p className="font-bold">সিস্টেম রক্ষণাবেক্ষণ চলছে</p>
+              <p>{language === 'en' ? maintenance.messageEn : maintenance.messageBn}</p>
+            </div>
+          </div>
+        )}
+        <input
+          type="text"
+          name="website"
+          tabIndex={-1}
+          autoComplete="off"
+          aria-hidden="true"
+          value={honeypot}
+          onChange={(e) => setHoneypot(e.target.value)}
+          className="sr-only"
+        />
         {loading ? (
           <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-3 animate-pulse">
             <div className="h-6 w-48 bg-[#ECE5DA] rounded mx-auto" />
@@ -186,10 +251,10 @@ export function PublicRechargePage({ token }: PublicRechargePageProps) {
                   <Globe className="w-6 h-6" />
                 </div>
                 <div className="min-w-0">
-                  <h1 className="text-xl sm:text-2xl font-bold text-[#122622] truncate">
+                  <h1 data-no-translate="true" className="text-xl sm:text-2xl font-bold text-[#122622] truncate">
                     {info.website.name}
                   </h1>
-                  <div className="font-mono text-sm brand-text truncate">
+                  <div data-no-translate="true" className="font-mono text-sm brand-text truncate">
                     {info.website.domain}
                   </div>
                 </div>
@@ -262,7 +327,7 @@ export function PublicRechargePage({ token }: PublicRechargePageProps) {
                     >
                       <div className="space-y-4">
                         <div className="flex items-center justify-between gap-2">
-                          <h3 className="text-xl font-bold text-[#122622]">{plan.name}</h3>
+                          <h3 data-no-translate="true" className="text-xl font-bold text-[#122622]">{plan.name}</h3>
                           {plan.isPopular && (
                             <span className="text-xs font-bold text-[#A66E0A]">জনপ্রিয়</span>
                           )}
@@ -357,7 +422,7 @@ export function PublicRechargePage({ token }: PublicRechargePageProps) {
       </main>
 
       <footer className="border-t border-[#E8E2D9] bg-white py-5 px-4 text-center text-xs text-[#5A6A65]">
-        {activeBrandName} · SMS গেটওয়ে ফোনের সাধারণ SIM নম্বর থেকে পাঠানো হয় — কোনো ব্র্যান্ড-নেম মাস্কিং নেই।
+        <span data-no-translate="true">{activeBrandName}</span> · SMS গেটওয়ে ফোনের সাধারণ SIM নম্বর থেকে পাঠানো হয় — কোনো ব্র্যান্ড-নেম মাস্কিং নেই।
       </footer>
 
       <Modal

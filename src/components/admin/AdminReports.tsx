@@ -13,7 +13,9 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { logAdminExportAuditApi } from '../../services/firestoreService';
 import type {
+  AdminActorSession,
   GatewayDeviceRecord,
   PurchaseRecord,
   SmsMessageRecord,
@@ -36,10 +38,15 @@ import {
   type BreakdownBucket,
   type FailureCategory,
 } from '../../utils/prompt08Rules';
+import {
+  canActorPerformPermission,
+  createOwnerActorSession,
+} from '../../utils/prompt09Rules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 
 interface AdminReportsProps {
+  actorSession?: AdminActorSession;
   messages: SmsMessageRecord[];
   customers: UserProfile[];
   purchases?: PurchaseRecord[];
@@ -71,6 +78,7 @@ function downloadCsv(filename: string, content: string) {
 }
 
 export function AdminReports({
+  actorSession = createOwnerActorSession(),
   messages,
   customers,
   purchases = [],
@@ -78,6 +86,7 @@ export function AdminReports({
   singleUserMode = false,
   onOpenCustomer,
 }: AdminReportsProps) {
+  const canExport = canActorPerformPermission(actorSession, 'exportData');
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [selectedFailureCategory, setSelectedFailureCategory] = useState<FailureCategory | 'all'>('all');
@@ -247,7 +256,17 @@ export function AdminReports({
     setPhoneSearch('');
   };
 
-  const handleExportCsv = () => {
+  const handleExportCsv = async () => {
+    if (!canExport) return;
+    try {
+      await logAdminExportAuditApi({
+        exportType: 'sms_reports_csv',
+        recordCount: filteredMessages.length,
+        filterSummary: `${selectedStatus}${fromDate ? ` · ${fromDate}` : ''}${toDate ? `-${toDate}` : ''}`,
+      });
+    } catch {
+      return;
+    }
     const csv = exportMessagesToCsv(
       filteredMessages.map((m) => ({
         createdAtIso: m.createdAt && typeof m.createdAt.toDate === 'function'
@@ -278,10 +297,10 @@ export function AdminReports({
           <span className="text-xs font-medium text-[#5A6A65] tabular-nums">
             ফলাফল: {formatNumber(filteredMessages.length)} / {formatNumber(messages.length)}টি
           </span>
-          {filteredMessages.length > 0 && (
+          {canExport && filteredMessages.length > 0 && (
             <button
               type="button"
-              onClick={handleExportCsv}
+              onClick={() => void handleExportCsv()}
               data-testid="admin-reports-csv-export"
               className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
             >
@@ -428,38 +447,52 @@ export function AdminReports({
                 নির্বাচিত সময়কালে কোনো SMS পাঠানো হয়নি।
               </p>
             ) : (
-              <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-                {analytics.dailyBuckets
-                  .slice()
-                  .reverse()
-                  .map((b) => {
-                    const total = b.sentOrDelivered + b.failed;
-                    const successPct = Math.round((b.sentOrDelivered / maxDailyVolume) * 100);
-                    const failPct = Math.round((b.failed / maxDailyVolume) * 100);
-                    return (
-                      <div key={b.dateKey} className="grid grid-cols-12 items-center gap-2 text-xs">
-                        <span className="col-span-3 text-[#4E5E59] truncate">{b.labelBn}</span>
-                        <div className="col-span-7 h-3 bg-white rounded-full overflow-hidden border border-[#E5DED3] flex">
-                          {b.sentOrDelivered > 0 && (
-                            <div
-                              className="h-full brand-bg"
-                              style={{ width: `${Math.max(4, successPct)}%` }}
-                            />
-                          )}
-                          {b.failed > 0 && (
-                            <div
-                              className="h-full bg-[#C0392B]"
-                              style={{ width: `${Math.max(4, failPct)}%` }}
-                            />
-                          )}
+              <>
+                <p
+                  data-testid="daily-trend-text-summary"
+                  className="text-xs text-[#4E5E59] bg-white/80 dark:bg-[#132421] rounded-xl px-3 py-2 border border-[#ECE5DA] tabular-nums"
+                >
+                  সারাংশ: মোট {formatNumber(analytics.totalMessages)} বার্তা · সফল{' '}
+                  {formatNumber(analytics.sentCount)} · ব্যর্থ {formatNumber(analytics.failedCount)} ·
+                  ডেলিভারি হার {formatNumber(analytics.deliveryRatePct)}%
+                </p>
+                <div
+                  role="img"
+                  aria-label={`দৈনিক SMS প্রবণতা চার্ট: মোট ${analytics.totalMessages}, সফল ${analytics.sentCount}, ব্যর্থ ${analytics.failedCount}`}
+                  className="space-y-2 max-h-60 overflow-y-auto pr-1"
+                >
+                  {analytics.dailyBuckets
+                    .slice()
+                    .reverse()
+                    .map((b) => {
+                      const total = b.sentOrDelivered + b.failed;
+                      const successPct = Math.round((b.sentOrDelivered / maxDailyVolume) * 100);
+                      const failPct = Math.round((b.failed / maxDailyVolume) * 100);
+                      return (
+                        <div key={b.dateKey} className="grid grid-cols-12 items-center gap-2 text-xs">
+                          <span className="col-span-3 text-[#4E5E59] truncate">{b.labelBn}</span>
+                          <div className="col-span-7 h-3 bg-white dark:bg-[#132421] rounded-full overflow-hidden border border-[#E5DED3] flex">
+                            {b.sentOrDelivered > 0 && (
+                              <div
+                                className="h-full brand-bg"
+                                style={{ width: `${Math.max(4, successPct)}%` }}
+                              />
+                            )}
+                            {b.failed > 0 && (
+                              <div
+                                className="h-full bg-[#C0392B] dark:bg-[#E5735C]"
+                                style={{ width: `${Math.max(4, failPct)}%` }}
+                              />
+                            )}
+                          </div>
+                          <span className="col-span-2 text-right font-semibold text-[#122622] tabular-nums">
+                            {formatNumber(total)}
+                          </span>
                         </div>
-                        <span className="col-span-2 text-right font-semibold text-[#122622] tabular-nums">
-                          {formatNumber(total)}
-                        </span>
-                      </div>
-                    );
-                  })}
-              </div>
+                      );
+                    })}
+                </div>
+              </>
             )}
           </div>
 
@@ -481,7 +514,7 @@ export function AdminReports({
                       className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-[#ECE5DA] text-xs"
                     >
                       <span className="font-semibold text-[#122622] truncate">
-                        {formatNumber(idx + 1)}. {c.userName}
+                        {formatNumber(idx + 1)}. <span data-no-translate="true">{c.userName}</span>
                       </span>
                       <span className="text-[#4E5E59] tabular-nums shrink-0">
                         {formatNumber(c.totalMessages)} বার্তা ·{' '}
@@ -612,37 +645,63 @@ export function AdminReports({
           {deliveryIntel.totalMessages === 0 ? (
             <p className="text-xs text-[#5A6A65] py-4 text-center">কোনো ডেটা নেই।</p>
           ) : (
-            <div className="grid grid-cols-12 sm:grid-cols-24 gap-1 items-end h-24 pt-2">
-              {deliveryIntel.hourlyDhaka.map((h) => {
-                const okH = Math.round((h.sentAndDelivered / maxHourlyTotal) * 68);
-                const failH = Math.round((h.failed / maxHourlyTotal) * 68);
-                return (
-                  <div
-                    key={h.key}
-                    title={`${h.label} — মোট: ${h.total}, সফল: ${h.sentAndDelivered}, ব্যর্থ: ${h.failed}`}
-                    className="flex flex-col items-center justify-end h-full gap-0.5"
-                  >
-                    <div className="w-full max-w-[14px] flex flex-col justify-end flex-1 bg-white/70 rounded-t">
-                      {h.failed > 0 && (
-                        <div
-                          className="w-full bg-[#C0392B] rounded-t-xs"
-                          style={{ height: `${Math.max(3, failH)}px` }}
-                        />
-                      )}
-                      {h.sentAndDelivered > 0 && (
-                        <div
-                          className="w-full brand-bg"
-                          style={{ height: `${Math.max(3, okH)}px` }}
-                        />
-                      )}
-                    </div>
-                    <span className="text-[9px] text-[#5A6A65] tabular-nums">
-                      {Number(h.key) % 3 === 0 ? h.key : ''}
-                    </span>
-                  </div>
+            <>
+              {(() => {
+                const peak = deliveryIntel.hourlyDhaka.reduce(
+                  (best, cur) => (cur.total > best.total ? cur : best),
+                  deliveryIntel.hourlyDhaka[0]
                 );
-              })}
-            </div>
+                const totalOk = deliveryIntel.hourlyDhaka.reduce((acc, h) => acc + h.sentAndDelivered, 0);
+                const totalFail = deliveryIntel.hourlyDhaka.reduce((acc, h) => acc + h.failed, 0);
+                return (
+                  <p
+                    data-testid="hourly-activity-text-summary"
+                    className="text-xs text-[#4E5E59] bg-white/80 dark:bg-[#132421] rounded-xl px-3 py-2 border border-[#ECE5DA] tabular-nums"
+                  >
+                    সারাংশ: মোট {formatNumber(deliveryIntel.totalMessages)} বার্তা · সফল{' '}
+                    {formatNumber(totalOk)} · ব্যর্থ {formatNumber(totalFail)}
+                    {peak && peak.total > 0
+                      ? ` · ব্যস্ততম ঘণ্টা: ${peak.label} (${formatNumber(peak.total)}টি)`
+                      : ''}
+                  </p>
+                );
+              })()}
+              <div
+                role="img"
+                aria-label={`২৪ ঘণ্টার SMS প্রেরণ চার্ট: মোট ${deliveryIntel.totalMessages} বার্তা`}
+                className="grid grid-cols-12 sm:grid-cols-24 gap-1 items-end h-24 pt-2"
+              >
+                {deliveryIntel.hourlyDhaka.map((h) => {
+                  const okH = Math.round((h.sentAndDelivered / maxHourlyTotal) * 68);
+                  const failH = Math.round((h.failed / maxHourlyTotal) * 68);
+                  return (
+                    <div
+                      key={h.key}
+                      title={`${h.label} — মোট: ${h.total}, সফল: ${h.sentAndDelivered}, ব্যর্থ: ${h.failed}`}
+                      className="flex flex-col items-center justify-end h-full gap-0.5"
+                    >
+                      <div className="w-full max-w-[14px] flex flex-col justify-end flex-1 bg-white/70 dark:bg-[#132421] rounded-t">
+                        {h.failed > 0 && (
+                          <div
+                            className="w-full bg-[#C0392B] dark:bg-[#E5735C] rounded-t-xs"
+                            style={{ height: `${Math.max(3, failH)}px` }}
+                          />
+                        )}
+                        {h.sentAndDelivered > 0 && (
+                          <div
+                            className="w-full brand-bg"
+                            style={{ height: `${Math.max(3, okH)}px` }}
+                          />
+                        )}
+                      </div>
+                      <span className="text-[9px] text-[#5A6A65] tabular-nums">
+                        {Number(h.key) % 3 === 0 ? h.key : ''}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
           )}
         </div>
 
@@ -737,7 +796,9 @@ export function AdminReports({
                         }}
                         className="w-full text-left bg-white rounded-xl px-3 py-2 border border-[#ECE5DA] hover:border-[#0E6B5C] text-xs flex items-center justify-between gap-2 cursor-pointer"
                       >
-                        <span className="font-semibold text-[#122622] truncate">{c.userName}</span>
+                        <span className="font-semibold text-[#122622] truncate" data-no-translate="true">
+                          {c.userName}
+                        </span>
                         <span className="text-[#9B1C1C] font-bold tabular-nums shrink-0">
                           {formatNumber(c.failureRatePct)}% ({formatNumber(c.failed)}/{formatNumber(c.resolved)})
                         </span>
@@ -794,7 +855,7 @@ export function AdminReports({
                           : 'border-[#ECE5DA] hover:border-[#0E6B5C]'
                       }`}
                     >
-                      <span className="font-semibold text-[#122622] truncate">
+                      <span className="font-semibold text-[#122622] truncate" data-no-translate="true">
                         {camp.campaignName}
                       </span>
                       <span className="font-bold text-[#9B1C1C] tabular-nums shrink-0">

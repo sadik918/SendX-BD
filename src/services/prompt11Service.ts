@@ -1,0 +1,725 @@
+import { EmailAuthProvider, reauthenticateWithCredential, updatePassword } from 'firebase/auth';
+import { doc, onSnapshot } from 'firebase/firestore';
+import { auth, db } from '../lib/firebase';
+import type {
+  AdminHealthPayload,
+  DataDeletionRequestRecord,
+  LaunchChecklistResult,
+  LockedAccountEntry,
+  MaintenanceSettings,
+  PublicStatusPayload,
+  SecuritySettings,
+  UserSessionRecord,
+} from '../types/models';
+import {
+  DEFAULT_MAINTENANCE_SETTINGS,
+  type BackupCollectionName,
+  type RestoreCollectionPreview,
+} from '../utils/prompt11Rules';
+
+const SESSION_ID_KEY = 'sendx_session_id';
+
+export function getStoredSessionId(): string {
+  try {
+    return localStorage.getItem(SESSION_ID_KEY) || sessionStorage.getItem(SESSION_ID_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredSessionId(id: string) {
+  try {
+    if (id) {
+      localStorage.setItem(SESSION_ID_KEY, id);
+      sessionStorage.setItem(SESSION_ID_KEY, id);
+    } else {
+      localStorage.removeItem(SESSION_ID_KEY);
+      sessionStorage.removeItem(SESSION_ID_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function getAuthHeaders(includeJson: boolean = true): Promise<Record<string, string>> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('লগইন সেশন পাওয়া যায়নি।');
+  const token = await user.getIdToken();
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+  };
+  const sid = getStoredSessionId();
+  if (sid) headers['x-sendx-session'] = sid;
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  return headers;
+}
+
+// =============================================================================
+// Public Security Config & Maintenance Subscription
+// =============================================================================
+
+export interface PublicSecurityClientConfig {
+  captchaEnabled: boolean;
+  captchaSiteKey: string;
+  canonicalUrl: string;
+  maintenance: {
+    enabled: boolean;
+    messageBn: string;
+    messageEn: string;
+    estimatedEndIso: string | null;
+    plannedBannerActive: boolean;
+    plannedBannerBn: string;
+    plannedBannerEn: string;
+    statusPagePublished: boolean;
+  };
+}
+
+export async function fetchPublicSecurityClientConfig(): Promise<PublicSecurityClientConfig> {
+  const res = await fetch('/api/public/security-client-config');
+  const data = (await res.json()) as PublicSecurityClientConfig;
+  return data;
+}
+
+export function subscribeMaintenanceSettings(
+  onChange: (settings: MaintenanceSettings) => void
+): () => void {
+  return onSnapshot(
+    doc(db, 'settings', 'maintenance'),
+    (snap) => {
+      if (!snap.exists()) {
+        onChange({ ...DEFAULT_MAINTENANCE_SETTINGS });
+        return;
+      }
+      const d = snap.data() as Partial<MaintenanceSettings>;
+      onChange({
+        enabled: Boolean(d.enabled),
+        messageBn:
+          typeof d.messageBn === 'string' && d.messageBn.trim()
+            ? d.messageBn
+            : DEFAULT_MAINTENANCE_SETTINGS.messageBn,
+        messageEn:
+          typeof d.messageEn === 'string' && d.messageEn.trim()
+            ? d.messageEn
+            : DEFAULT_MAINTENANCE_SETTINGS.messageEn,
+        estimatedEndIso: typeof d.estimatedEndIso === 'string' ? d.estimatedEndIso : null,
+        plannedBannerActive: Boolean(d.plannedBannerActive),
+        plannedBannerBn: typeof d.plannedBannerBn === 'string' ? d.plannedBannerBn : '',
+        plannedBannerEn: typeof d.plannedBannerEn === 'string' ? d.plannedBannerEn : '',
+        statusPagePublished: d.statusPagePublished !== false,
+        updatedAt: d.updatedAt ?? null,
+      });
+    },
+    () => {
+      onChange({ ...DEFAULT_MAINTENANCE_SETTINGS });
+    }
+  );
+}
+
+// =============================================================================
+// Login Brute-Force Precheck, Record & Bot Check
+// =============================================================================
+
+export async function loginPrecheckApi(params: {
+  email: string;
+  website?: string;
+  formLoadedAtMs?: number;
+  captchaToken?: string;
+}): Promise<{ ok: boolean; allowed: boolean; message?: string; messageEn?: string }> {
+  const res = await fetch('/api/auth/login-precheck', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    allowed?: boolean;
+    message?: string;
+    messageEn?: string;
+  };
+  if (!res.ok || !data.allowed) {
+    throw new Error(data.message || 'অনেকবার চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।');
+  }
+  return { ok: true, allowed: true };
+}
+
+export async function botCheckApi(params: {
+  website?: string;
+  formLoadedAtMs?: number;
+  captchaToken?: string;
+}): Promise<void> {
+  const res = await fetch('/api/auth/bot-check', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'অনুরোধটি যাচাই করা যায়নি।');
+  }
+}
+
+export async function recordLoginFailureApi(params: {
+  email: string;
+  portal: 'merchant' | 'admin';
+}): Promise<{ locked?: boolean; message?: string | null }> {
+  try {
+    const res = await fetch('/api/auth/login-record', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ outcome: 'failure', ...params }),
+    });
+    const data = (await res.json()) as { locked?: boolean; message?: string | null };
+    return data;
+  } catch {
+    return {};
+  }
+}
+
+export async function recordLoginSuccessApi(portal: 'merchant' | 'admin'): Promise<{
+  sessionId: string;
+  previousFailedCount: number;
+  totpRequired: boolean;
+  noticeBn: string | null;
+  noticeEn: string | null;
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/auth/login-record', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ outcome: 'success', portal }),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    sessionId?: string;
+    previousFailedCount?: number;
+    totpRequired?: boolean;
+    noticeBn?: string | null;
+    noticeEn?: string | null;
+  };
+  if (data.sessionId) {
+    setStoredSessionId(data.sessionId);
+  }
+  return {
+    sessionId: data.sessionId ?? getStoredSessionId(),
+    previousFailedCount: Number(data.previousFailedCount || 0),
+    totpRequired: Boolean(data.totpRequired),
+    noticeBn: data.noticeBn ?? null,
+    noticeEn: data.noticeEn ?? null,
+  };
+}
+
+// =============================================================================
+// Active Sessions & In-App Password Change
+// =============================================================================
+
+export async function fetchActiveSessionsApi(): Promise<{
+  sessions: UserSessionRecord[];
+  idleTimeoutHours: { merchant: number; admin: number };
+}> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/auth/sessions', { method: 'GET', headers });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    sessions?: UserSessionRecord[];
+    idleTimeoutHours?: { merchant: number; admin: number };
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'সক্রিয় সেশন লোড করা যায়নি।');
+  }
+  return {
+    sessions: data.sessions ?? [],
+    idleTimeoutHours: data.idleTimeoutHours ?? { merchant: 168, admin: 24 },
+  };
+}
+
+export async function revokeSessionApi(sessionId: string): Promise<string> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/auth/sessions/revoke', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ sessionId }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'সেশন বাতিল করা যায়নি।');
+  }
+  return data.message || 'সেশন বাতিল করা হয়েছে।';
+}
+
+export async function heartbeatSessionApi(): Promise<{ revoked: boolean; idleExpired: boolean }> {
+  try {
+    const headers = await getAuthHeaders(true);
+    const res = await fetch('/api/auth/sessions/heartbeat', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    const data = (await res.json()) as { revoked?: boolean; idleExpired?: boolean };
+    return {
+      revoked: Boolean(data.revoked),
+      idleExpired: Boolean(data.idleExpired),
+    };
+  } catch {
+    return { revoked: false, idleExpired: false };
+  }
+}
+
+export async function changePasswordAndRevokeOthers(
+  currentPassword: string,
+  newPassword: string
+): Promise<string> {
+  const user = auth.currentUser;
+  if (!user || !user.email) {
+    throw new Error('লগইন সেশন পাওয়া যায়নি।');
+  }
+  if (newPassword.length < 6) {
+    throw new Error('নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
+  }
+  const cred = EmailAuthProvider.credential(user.email, currentPassword);
+  await reauthenticateWithCredential(user, cred);
+  await updatePassword(user, newPassword);
+  await user.getIdToken(true);
+
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/auth/password-changed', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  return (
+    data.message ||
+    'পাসওয়ার্ড পরিবর্তন হয়েছে এবং অন্যান্য সব ডিভাইস থেকে লগআউট করা হয়েছে।'
+  );
+}
+
+// =============================================================================
+// Authenticator-App TOTP 2FA
+// =============================================================================
+
+export async function fetch2faStatusApi(): Promise<{
+  enabled: boolean;
+  recoveryCodesRemaining: number;
+  enrolledAtIso: string | null;
+}> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/auth/2fa/status', { method: 'GET', headers });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    enabled?: boolean;
+    recoveryCodesRemaining?: number;
+    enrolledAtIso?: string | null;
+  };
+  return {
+    enabled: Boolean(data.enabled),
+    recoveryCodesRemaining: Number(data.recoveryCodesRemaining || 0),
+    enrolledAtIso: data.enrolledAtIso ?? null,
+  };
+}
+
+export async function start2faSetupApi(): Promise<{
+  manualKey: string;
+  otpauthUri: string;
+  qrDataUrl: string;
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/auth/2fa/setup/start', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    manualKey?: string;
+    otpauthUri?: string;
+    qrDataUrl?: string;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.manualKey || !data.qrDataUrl) {
+    throw new Error(data.message || '2FA সেটআপ শুরু করা যায়নি।');
+  }
+  return {
+    manualKey: data.manualKey,
+    otpauthUri: data.otpauthUri || '',
+    qrDataUrl: data.qrDataUrl,
+  };
+}
+
+export async function confirm2faSetupApi(code: string): Promise<{
+  recoveryCodes: string[];
+  message: string;
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/auth/2fa/setup/confirm', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ code }),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    recoveryCodes?: string[];
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'কোড যাচাই করা যায়নি।');
+  }
+  return {
+    recoveryCodes: data.recoveryCodes ?? [],
+    message: data.message || '2FA চালু হয়েছে।',
+  };
+}
+
+export async function verify2faCodeApi(
+  code: string,
+  portal: 'merchant' | 'admin'
+): Promise<{ sessionId: string; usedRecoveryCode: boolean }> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/auth/2fa/verify', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ code, portal, sessionId: getStoredSessionId() }),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    sessionId?: string;
+    usedRecoveryCode?: boolean;
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'কোডটি সঠিক নয়।');
+  }
+  if (data.sessionId) setStoredSessionId(data.sessionId);
+  return {
+    sessionId: data.sessionId ?? getStoredSessionId(),
+    usedRecoveryCode: Boolean(data.usedRecoveryCode),
+  };
+}
+
+export async function disable2faApi(code: string): Promise<string> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/auth/2fa/disable', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ code }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || '2FA বন্ধ করা যায়নি।');
+  }
+  return data.message || '2FA বন্ধ করা হয়েছে।';
+}
+
+// =============================================================================
+// Owner Security Settings, Unlock & 2FA Reset
+// =============================================================================
+
+export async function fetchAdminSecuritySettingsApi(): Promise<{
+  settings: SecuritySettings;
+  lockedAccounts: LockedAccountEntry[];
+  twoFaUserIds: string[];
+  staffList: Array<{ uid: string; name: string; maskedEmail: string; totpEnabled: boolean }>;
+}> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/admin/security/settings', { method: 'GET', headers });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    settings?: SecuritySettings;
+    lockedAccounts?: LockedAccountEntry[];
+    twoFaUserIds?: string[];
+    staffList?: Array<{ uid: string; name: string; maskedEmail: string; totpEnabled: boolean }>;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.settings) {
+    throw new Error(data.message || 'নিরাপত্তা সেটিংস লোড করা যায়নি।');
+  }
+  return {
+    settings: data.settings,
+    lockedAccounts: data.lockedAccounts ?? [],
+    twoFaUserIds: data.twoFaUserIds ?? [],
+    staffList: data.staffList ?? [],
+  };
+}
+
+export async function saveAdminSecuritySettingsApi(
+  payload: Record<string, unknown>
+): Promise<{ settings: SecuritySettings; message: string }> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/admin/security/settings', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    settings?: SecuritySettings;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.settings) {
+    throw new Error(data.message || 'সেটিংস সংরক্ষণ করা যায়নি।');
+  }
+  return { settings: data.settings, message: data.message || 'সংরক্ষিত হয়েছে।' };
+}
+
+export async function unlockLoginGuardApi(guardId: string): Promise<string> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/admin/security/unlock-account', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ guardId }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'লক খোলা যায়নি।');
+  }
+  return data.message || 'লক খোলা হয়েছে।';
+}
+
+export async function resetUser2faApi(params: {
+  targetUid: string;
+  reason: string;
+  identityVerified: boolean;
+}): Promise<string> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/admin/security/reset-user-2fa', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || '2FA রিসেট করা যায়নি।');
+  }
+  return data.message || '2FA রিসেট করা হয়েছে।';
+}
+
+// =============================================================================
+// Backup, Restore, Merchant Data Export & Deletion Requests
+// =============================================================================
+
+export interface BackupMetaPayload {
+  lastBackupAtMs: number | null;
+  lastBackupAtIso: string | null;
+  lastBackupByName: string | null;
+  totalBackups: number;
+  lastRestoreAtIso: string | null;
+  reminderInterval: 'weekly' | 'monthly' | 'off';
+  overdue: boolean;
+}
+
+export async function fetchBackupMetaApi(): Promise<BackupMetaPayload> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/admin/backup/meta', { method: 'GET', headers });
+  const data = (await res.json()) as BackupMetaPayload & { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ব্যাকআপ তথ্য লোড করা যায়নি।');
+  }
+  return data;
+}
+
+export async function downloadOwnerBackupApi(): Promise<{ filename: string }> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/admin/backup/export', { method: 'GET', headers });
+  if (!res.ok) {
+    const errJson = (await res.json().catch(() => ({}))) as { message?: string };
+    throw new Error(errJson.message || 'ব্যাকআপ ডাউনলোড করা যায়নি।');
+  }
+  const text = await res.text();
+  const disp = res.headers.get('Content-Disposition') || '';
+  const match = /filename="([^"]+)"/.exec(disp);
+  const filename = match ? match[1] : `sendx-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  return { filename };
+}
+
+export async function previewBackupRestoreApi(backup: unknown): Promise<{
+  exportedAtIso: string;
+  brandName: string;
+  secretsReentryNoticeBn: string[];
+  secretsReentryNoticeEn: string[];
+  preview: RestoreCollectionPreview[];
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/admin/backup/preview', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ backup }),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    exportedAtIso?: string;
+    brandName?: string;
+    secretsReentryNoticeBn?: string[];
+    secretsReentryNoticeEn?: string[];
+    preview?: RestoreCollectionPreview[];
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.preview) {
+    throw new Error(data.message || 'ব্যাকআপ ফাইলটি বৈধ নয়।');
+  }
+  return {
+    exportedAtIso: data.exportedAtIso || '',
+    brandName: data.brandName || 'SendX BD',
+    secretsReentryNoticeBn: data.secretsReentryNoticeBn ?? [],
+    secretsReentryNoticeEn: data.secretsReentryNoticeEn ?? [],
+    preview: data.preview,
+  };
+}
+
+export async function executeBackupRestoreApi(params: {
+  backup: unknown;
+  collectionModes: Partial<Record<BackupCollectionName, 'merge' | 'replace' | 'skip'>>;
+  confirmText?: string;
+}): Promise<{ totalWritten: number; message: string }> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/admin/backup/restore', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    totalWritten?: number;
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'রিস্টোর সম্পন্ন করা যায়নি।');
+  }
+  return {
+    totalWritten: Number(data.totalWritten || 0),
+    message: data.message || 'রিস্টোর সম্পন্ন হয়েছে।',
+  };
+}
+
+export async function downloadMyMerchantDataApi(format: 'json' | 'csv'): Promise<void> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch(`/api/customer/export-my-data?format=${format}`, {
+    method: 'GET',
+    headers,
+  });
+  if (!res.ok) {
+    throw new Error('আপনার ডেটা এক্সপোর্ট করা যায়নি।');
+  }
+  const text = await res.text();
+  const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `sendx-my-data-${new Date().toISOString().slice(0, 10)}.${format}`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+export async function fetchMyDeletionRequestApi(): Promise<DataDeletionRequestRecord | null> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/customer/deletion-request', { method: 'GET', headers });
+  const data = (await res.json()) as { request?: DataDeletionRequestRecord | null };
+  return data.request ?? null;
+}
+
+export async function submitMyDeletionRequestApi(reason: string): Promise<string> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/customer/deletion-request', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ reason }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'অনুরোধ পাঠানো যায়নি।');
+  }
+  return data.message || 'অনুরোধ জমা হয়েছে।';
+}
+
+export async function fetchAdminDeletionRequestsApi(): Promise<DataDeletionRequestRecord[]> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/admin/deletion-requests', { method: 'GET', headers });
+  const data = (await res.json()) as { ok?: boolean; requests?: DataDeletionRequestRecord[] };
+  return data.requests ?? [];
+}
+
+export async function approveDeletionRequestApi(targetUid: string): Promise<string> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch(`/api/admin/deletion-requests/${encodeURIComponent(targetUid)}/approve`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'অনুমোদন করা যায়নি।');
+  }
+  return data.message || 'অনুমোদিত হয়েছে।';
+}
+
+// =============================================================================
+// Public Status, Admin Health, Maintenance & Launch Checklist
+// =============================================================================
+
+export async function fetchPublicStatusApi(): Promise<PublicStatusPayload> {
+  const res = await fetch('/api/public/status');
+  return (await res.json()) as PublicStatusPayload;
+}
+
+export async function fetchAdminHealthApi(): Promise<AdminHealthPayload> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/admin/health', { method: 'GET', headers });
+  const data = (await res.json()) as AdminHealthPayload & { message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'হেলথ তথ্য লোড করা যায়নি।');
+  }
+  return data;
+}
+
+export async function saveMaintenanceSettingsApi(
+  payload: Partial<MaintenanceSettings>
+): Promise<{ maintenance: MaintenanceSettings; message: string }> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/admin/maintenance', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    maintenance?: MaintenanceSettings;
+    message?: string;
+  };
+  if (!res.ok || !data.ok || !data.maintenance) {
+    throw new Error(data.message || 'রক্ষণাবেক্ষণ সেটিংস সংরক্ষণ করা যায়নি।');
+  }
+  return { maintenance: data.maintenance, message: data.message || 'সংরক্ষিত হয়েছে।' };
+}
+
+export interface LaunchChecklistApiResponse {
+  checklist: LaunchChecklistResult;
+  hiddenWhenComplete: boolean;
+  canonicalUrl: string;
+  currentHost: string;
+  backupOverdue: boolean;
+  lastBackupAtIso: string | null;
+}
+
+export async function fetchLaunchChecklistApi(): Promise<LaunchChecklistApiResponse> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/admin/launch-checklist', { method: 'GET', headers });
+  const data = (await res.json()) as LaunchChecklistApiResponse & {
+    ok?: boolean;
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'লঞ্চ চেকলিস্ট লোড করা যায়নি।');
+  }
+  return data;
+}

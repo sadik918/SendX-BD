@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  BookOpen,
   Check,
   CheckCircle2,
   FileText,
@@ -18,7 +19,12 @@ import {
   savePublicSiteContentApi,
   setAdminEditionMode,
 } from '../../services/firestoreService';
+import {
+  fetchPublicDeveloperDocsApi,
+  saveAdminDeveloperDocsApi,
+} from '../../services/prompt12Service';
 import type {
+  DeveloperFaqItem,
   EditionAuditRecord,
   PublicFaqItem,
   PublicSiteContent,
@@ -28,6 +34,7 @@ import {
   resolveAccentPreset,
   type EditionMode,
 } from '../../utils/prompt04Rules';
+import { DEFAULT_DEVELOPER_DOCS_CMS } from '../../utils/prompt12Rules';
 import { formatDateTime } from '../../utils/smsUtils';
 import { useBrand } from '../BrandContext';
 import { BrandWordmark } from '../BrandWordmark';
@@ -124,6 +131,15 @@ export function AdminBranding({ editionAudits, publicSiteContent }: AdminBrandin
   const [savingCms, setSavingCms] = useState(false);
   const [cmsFeedback, setCmsFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  // Developer Docs CMS state (/docs)
+  const [devIntroBn, setDevIntroBn] = useState(DEFAULT_DEVELOPER_DOCS_CMS.introBn);
+  const [devIntroEn, setDevIntroEn] = useState(DEFAULT_DEVELOPER_DOCS_CMS.introEn);
+  const [devFaqs, setDevFaqs] = useState<DeveloperFaqItem[]>(DEFAULT_DEVELOPER_DOCS_CMS.faqs);
+  const [savingDevDocs, setSavingDevDocs] = useState(false);
+  const [devDocsFeedback, setDevDocsFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
+    null
+  );
+
   useEffect(() => {
     setBrandName(branding.brandName);
     setAccentColor(branding.accentColor);
@@ -142,6 +158,21 @@ export function AdminBranding({ editionAudits, publicSiteContent }: AdminBrandin
     setPrivacyText(publicSiteContent.privacyText);
     setRefundText(publicSiteContent.refundText);
   }, [publicSiteContent]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchPublicDeveloperDocsApi()
+      .then((res) => {
+        if (!active) return;
+        setDevIntroBn(res.cms.introBn);
+        setDevIntroEn(res.cms.introEn);
+        setDevFaqs(res.cms.faqs);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const previewLogoUrl = pendingLogoUrl || branding.logoUrl;
   const activePreset = resolveAccentPreset(accentColor);
@@ -238,6 +269,70 @@ export function AdminBranding({ editionAudits, publicSiteContent }: AdminBrandin
       });
     } finally {
       setSavingCms(false);
+    }
+  };
+
+  const handleAddDevFaq = () => {
+    setDevFaqs((prev) => [
+      ...prev,
+      {
+        id: `dev_faq_${Date.now().toString(36)}`,
+        questionBn: '',
+        questionEn: '',
+        answerBn: '',
+        answerEn: '',
+      },
+    ]);
+  };
+
+  const handleUpdateDevFaq = (
+    index: number,
+    field: 'questionBn' | 'questionEn' | 'answerBn' | 'answerEn',
+    value: string
+  ) => {
+    setDevFaqs((prev) => prev.map((item, idx) => (idx === index ? { ...item, [field]: value } : item)));
+  };
+
+  const handleRemoveDevFaq = (index: number) => {
+    setDevFaqs((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleSaveDevDocs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDevDocsFeedback(null);
+    const cleanedFaqs = devFaqs
+      .map((f, idx) => ({
+        id: f.id || `dev_faq_${idx + 1}`,
+        questionBn: f.questionBn.trim(),
+        questionEn: f.questionEn.trim(),
+        answerBn: f.answerBn.trim(),
+        answerEn: f.answerEn.trim(),
+      }))
+      .filter((f) => f.questionBn && f.answerBn);
+
+    if (!devIntroBn.trim()) {
+      setDevDocsFeedback({ type: 'err', text: 'ডক্স পরিচিতি (বাংলা) লেখা আবশ্যক।' });
+      return;
+    }
+
+    setSavingDevDocs(true);
+    try {
+      const res = await saveAdminDeveloperDocsApi({
+        introBn: devIntroBn.trim(),
+        introEn: devIntroEn.trim(),
+        faqs: cleanedFaqs.length > 0 ? cleanedFaqs : DEFAULT_DEVELOPER_DOCS_CMS.faqs,
+      });
+      setDevIntroBn(res.cms.introBn);
+      setDevIntroEn(res.cms.introEn);
+      setDevFaqs(res.cms.faqs);
+      setDevDocsFeedback({ type: 'ok', text: res.message });
+    } catch (err) {
+      setDevDocsFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'ডেভেলপার ডক্স সংরক্ষণ করা যায়নি।',
+      });
+    } finally {
+      setSavingDevDocs(false);
     }
   };
 
@@ -823,6 +918,139 @@ export function AdminBranding({ editionAudits, publicSiteContent }: AdminBrandin
               className="min-h-[44px] px-6 py-2.5 rounded-xl brand-bg text-white font-semibold text-sm disabled:opacity-60 cursor-pointer"
             >
               {savingCms ? 'সংরক্ষণ হচ্ছে...' : 'পাবলিক কন্টেন্ট সংরক্ষণ করুন'}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {/* Section 4: Developer Docs (/docs) Intro & FAQ CMS */}
+      <section className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BookOpen className="w-5 h-5 brand-text" />
+            <h2 className="text-xl font-bold text-[#122622]">ডেভেলপার ডক্স কন্টেন্ট (/docs)</h2>
+          </div>
+          <button
+            type="button"
+            onClick={handleAddDevFaq}
+            data-testid="cms-add-dev-faq-btn"
+            className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-[#D8D1C5] bg-white text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5 brand-text" />
+            ডক্স FAQ যোগ করুন
+          </button>
+        </div>
+
+        <form onSubmit={handleSaveDevDocs} className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label htmlFor="dev-docs-intro-bn" className="block text-sm font-semibold text-[#122622]">
+                পরিচিতি (বাংলা)
+              </label>
+              <textarea
+                id="dev-docs-intro-bn"
+                rows={3}
+                value={devIntroBn}
+                onChange={(e) => setDevIntroBn(e.target.value)}
+                maxLength={1500}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] text-sm leading-relaxed focus:outline-none focus:border-[var(--brand-primary)]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="dev-docs-intro-en" className="block text-sm font-semibold text-[#122622]">
+                পরিচিতি (English)
+              </label>
+              <textarea
+                id="dev-docs-intro-en"
+                rows={3}
+                value={devIntroEn}
+                onChange={(e) => setDevIntroEn(e.target.value)}
+                maxLength={1500}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] text-sm leading-relaxed focus:outline-none focus:border-[var(--brand-primary)]"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <div className="text-sm font-bold text-[#122622]">ডেভেলপার FAQ</div>
+            {devFaqs.map((item, idx) => (
+              <div
+                key={item.id || idx}
+                className="rounded-2xl bg-[#FAF6F0] border border-[#E5DED3] p-4 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#5A6A65]">ডক্স প্রশ্ন #{idx + 1}</span>
+                  {devFaqs.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveDevFaq(idx)}
+                      className="min-h-[30px] px-2.5 rounded-lg text-xs font-semibold text-[#9B1C1C] hover:bg-[#FDF2F2] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      মুছুন
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <input
+                    type="text"
+                    value={item.questionBn}
+                    onChange={(e) => handleUpdateDevFaq(idx, 'questionBn', e.target.value)}
+                    placeholder="প্রশ্ন (বাংলা)..."
+                    maxLength={240}
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-white border border-[#D8D1C5] text-xs sm:text-sm font-semibold"
+                  />
+                  <input
+                    type="text"
+                    value={item.questionEn}
+                    onChange={(e) => handleUpdateDevFaq(idx, 'questionEn', e.target.value)}
+                    placeholder="Question (English)..."
+                    maxLength={240}
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-white border border-[#D8D1C5] text-xs sm:text-sm"
+                  />
+                  <textarea
+                    rows={2}
+                    value={item.answerBn}
+                    onChange={(e) => handleUpdateDevFaq(idx, 'answerBn', e.target.value)}
+                    placeholder="উত্তর (বাংলা)..."
+                    maxLength={1200}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#D8D1C5] text-xs sm:text-sm"
+                  />
+                  <textarea
+                    rows={2}
+                    value={item.answerEn}
+                    onChange={(e) => handleUpdateDevFaq(idx, 'answerEn', e.target.value)}
+                    placeholder="Answer (English)..."
+                    maxLength={1200}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#D8D1C5] text-xs sm:text-sm"
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {devDocsFeedback && (
+            <div
+              role={devDocsFeedback.type === 'err' ? 'alert' : 'status'}
+              className={`rounded-xl px-4 py-3 text-sm ${
+                devDocsFeedback.type === 'err'
+                  ? 'bg-[#FDF2F2] border border-[#F5C6C6] text-[#9B1C1C]'
+                  : 'brand-soft-bg border border-[var(--brand-primary)]/20 brand-text'
+              }`}
+            >
+              {devDocsFeedback.text}
+            </div>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={savingDevDocs}
+              data-testid="save-developer-docs-cms-btn"
+              className="min-h-[44px] px-6 py-2.5 rounded-xl brand-bg text-white font-semibold text-sm disabled:opacity-60 cursor-pointer"
+            >
+              {savingDevDocs ? 'সংরক্ষণ হচ্ছে...' : 'ডেভেলপার ডক্স সংরক্ষণ করুন'}
             </button>
           </div>
         </form>

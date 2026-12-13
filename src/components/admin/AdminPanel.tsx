@@ -1,13 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   BarChart3,
   Bell,
   BookOpen,
-  CheckCircle2,
   ClipboardList,
   Clock,
   CreditCard,
+  HardDriveDownload,
   LayoutDashboard,
   LifeBuoy,
   ListChecks,
@@ -17,9 +18,13 @@ import {
   Palette,
   Radio,
   Settings,
+  Shield,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
+  TrendingUp,
+  UserCog,
   Users,
   Wallet,
   X,
@@ -51,8 +56,10 @@ import {
   subscribeSimAlertSettings,
   subscribeSimStock,
   subscribeWebhookRejections,
+  type PortalSessionStatus,
 } from '../../services/firestoreService';
 import type {
+  AdminActorSession,
   AdminAuditRecord,
   CampaignRecord,
   EditionAuditRecord,
@@ -79,58 +86,103 @@ import type {
 import { getTodayDateKey, isDeviceOnline } from '../../utils/gatewayRules';
 import type { AdminTabId } from '../../utils/portalRules';
 import { getLicenceStatusLabelBn } from '../../utils/prompt04Rules';
+import {
+  canActorAccessTab,
+  createOwnerActorSession,
+  getFirstAllowedAdminTab,
+  sanitizeStaffPermissions,
+  STAFF_ROLE_LABELS_BN,
+} from '../../utils/prompt09Rules';
 import { computeSimStockSummary, formatDateTime, formatNumber } from '../../utils/smsUtils';
+import { AccountSecurityPanel } from '../AccountSecurityPanel';
 import { useBrand } from '../BrandContext';
 import { BrandWordmark } from '../BrandWordmark';
 import { Modal } from '../Modal';
+import { LastKnownBadge, OfflineBanner, useOffline } from '../OfflineContext';
+import { AppearanceAccessibilityPanel, QuickThemeLangControls } from '../PreferenceControls';
+import { usePreferences } from '../PreferencesContext';
+import { PWAInstallBanner } from '../PWAInstallBanner';
 import { AdminAbuseControl } from './AdminAbuseControl';
 import { AdminAlerts } from './AdminAlerts';
 import { AdminAudits } from './AdminAudits';
+import { AdminBackupRestore } from './AdminBackupRestore';
 import { AdminBranding } from './AdminBranding';
 import { AdminCustomers } from './AdminCustomers';
 import { AdminGatewayPhone } from './AdminGatewayPhone';
+import { AdminHealthStatus } from './AdminHealthStatus';
+import { AdminLaunchChecklist } from './AdminLaunchChecklist';
 import { AdminLicences } from './AdminLicences';
 import { AdminPayments } from './AdminPayments';
 import { AdminPlansEditor } from './AdminPlansEditor';
+import { AdminProfit } from './AdminProfit';
 import { AdminReports } from './AdminReports';
+import { AdminSecuritySettings } from './AdminSecuritySettings';
 import { AdminSetupGuide } from './AdminSetupGuide';
 import { AdminSimStock } from './AdminSimStock';
+import { AdminStaff } from './AdminStaff';
 import { AdminSupport } from './AdminSupport';
 
 interface AdminPanelProps {
   adminUser: UserProfile;
+  portalSession?: PortalSessionStatus | null;
   plans: PlanRecord[];
   plansLoading: boolean;
   publicSettings: PublicSettings;
   publicSiteContent: PublicSiteContent;
   initialTab?: AdminTabId;
+  loginSecurityNotice?: string | null;
+  onDismissLoginSecurityNotice?: () => void;
   onNavigateTab?: (tab: AdminTabId) => void;
   onAfterSignOut: () => void;
 }
 
 export function AdminPanel({
   adminUser,
+  portalSession = null,
   plans,
   plansLoading,
   publicSettings,
   publicSiteContent,
   initialTab = 'dashboard',
+  loginSecurityNotice = null,
+  onDismissLoginSecurityNotice,
   onNavigateTab,
   onAfterSignOut,
 }: AdminPanelProps) {
-  const { edition } = useBrand();
+  const { branding, edition } = useBrand();
+  const { tr } = usePreferences();
+  const { isOnline, reconnectTick, markSynced, getBlockedMessage, clearPortalOfflineData } =
+    useOffline();
   const isSingleUser = edition.mode === 'single_user';
 
+  const actorSession: AdminActorSession = useMemo(() => {
+    if (portalSession && portalSession.isStaff && !portalSession.isOwner) {
+      return {
+        isOwner: false,
+        isStaff: true,
+        staffId: portalSession.staffId ?? adminUser.uid,
+        staffName: portalSession.staffName ?? adminUser.name,
+        staffRole: portalSession.staffRole ?? 'custom',
+        permissions: sanitizeStaffPermissions(portalSession.staffPermissions),
+      };
+    }
+    return createOwnerActorSession();
+  }, [portalSession, adminUser.uid, adminUser.name]);
+
+  const roleBadgeLabel = actorSession.isOwner
+    ? 'মালিক · সুপার অ্যাডমিন'
+    : STAFF_ROLE_LABELS_BN[actorSession.staffRole ?? 'custom'];
+
   const sanitizeAdminTab = (candidate: AdminTabId): AdminTabId => {
-    if (
+    const blockedInSingleUser =
       isSingleUser &&
       (candidate === 'customers' ||
         candidate === 'plans' ||
         candidate === 'payments' ||
         candidate === 'abuse' ||
-        candidate === 'support')
-    ) {
-      return 'dashboard';
+        candidate === 'support');
+    if (blockedInSingleUser || !canActorAccessTab(actorSession, candidate)) {
+      return getFirstAllowedAdminTab(actorSession, isSingleUser);
     }
     return candidate;
   };
@@ -138,6 +190,17 @@ export function AdminPanel({
   const [activeTab, setActiveTab] = useState<AdminTabId>(() => sanitizeAdminTab(initialTab));
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
+
+  const showToast = (msg: string, type: 'success' | 'error' = 'success') => {
+    setToast({ msg, type });
+  };
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(t);
+  }, [toast]);
 
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [allMessages, setAllMessages] = useState<SmsMessageRecord[]>([]);
@@ -181,27 +244,24 @@ export function AdminPanel({
   const [securityNotice, setSecurityNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [securityBusy, setSecurityBusy] = useState(false);
 
+  // Appearance & Accessibility Modal
+  const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
+
   useEffect(() => {
     setActiveTab(sanitizeAdminTab(initialTab));
-  }, [initialTab, isSingleUser]);
+  }, [initialTab, isSingleUser, actorSession]);
 
   useEffect(() => {
     sessionStorage.setItem('sendx_admin_tab', activeTab);
   }, [activeTab]);
 
   useEffect(() => {
-    if (
-      isSingleUser &&
-      (activeTab === 'customers' ||
-        activeTab === 'plans' ||
-        activeTab === 'payments' ||
-        activeTab === 'abuse' ||
-        activeTab === 'support')
-    ) {
-      setActiveTab('dashboard');
-      onNavigateTab?.('dashboard');
+    const safe = sanitizeAdminTab(activeTab);
+    if (safe !== activeTab) {
+      setActiveTab(safe);
+      onNavigateTab?.(safe);
     }
-  }, [isSingleUser, activeTab, onNavigateTab]);
+  }, [isSingleUser, activeTab, actorSession, onNavigateTab]);
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 30000);
@@ -209,51 +269,70 @@ export function AdminPanel({
   }, []);
 
   useEffect(() => {
-    void seedInitialAdminDataIfEmpty();
-    void evaluateOwnerAlertsApi().catch(() => {});
+    if (actorSession.isOwner) {
+      void seedInitialAdminDataIfEmpty();
+      void evaluateOwnerAlertsApi().catch(() => {});
+    }
 
-    const unsubUsers = subscribeAllUsers(setAllUsers);
-    const unsubAllMsgs = subscribeAllMessagesForAdmin(setAllMessages);
-    const unsubQueue = subscribeAllPendingMessages(setPendingMessages);
-    const unsubSim = subscribeSimStock(setSimStockEntries);
-    const unsubDevices = subscribeGatewayDevices(setGatewayDevices);
-    const unsubGwAlerts = subscribeGatewayAlerts(setGatewayAlerts);
-    const unsubGwCommands = subscribeGatewayCommands(setGatewayCommands);
-    const unsubAlerts = subscribeSimAlertSettings(setSimAlerts);
-    const unsubPurchases = subscribeAllPurchasesForAdmin(setAllPurchases);
-    const unsubAudits = subscribePaymentAudits(setPaymentAudits);
-    const unsubRejections = subscribeWebhookRejections(setWebhookRejections);
-    const unsubLicences = subscribeLicences(setLicences);
-    const unsubLicenceAudits = subscribeLicenceAudits(setLicenceAudits);
-    const unsubEditionAudits = subscribeEditionAudits(setEditionAudits);
-    const unsubOwnerAlerts = subscribeOwnerAlerts(setOwnerAlerts);
-    const unsubOwnerAlertRules = subscribeOwnerAlertRules(setOwnerAlertRules);
-    const unsubAdminAudits = subscribeAdminAudits(setAdminAudits);
-    const unsubCampaigns = subscribeAllCampaignsForAdmin(setAllCampaigns);
-    const unsubTickets = subscribeAdminSupportTickets(setSupportTickets);
+    const unsubs: Array<() => void> = [
+      subscribeAllUsers((items) => {
+        setAllUsers(items);
+        markSynced();
+      }),
+      subscribeAllMessagesForAdmin((items) => {
+        setAllMessages(items);
+        markSynced();
+      }),
+      subscribeAllPendingMessages((items) => {
+        setPendingMessages(items);
+        markSynced();
+      }),
+      subscribeSimStock((items) => {
+        setSimStockEntries(items);
+        markSynced();
+      }),
+      subscribeGatewayDevices((items) => {
+        setGatewayDevices(items);
+        markSynced();
+      }),
+      subscribeGatewayAlerts(setGatewayAlerts),
+      subscribeGatewayCommands(setGatewayCommands),
+      subscribeSimAlertSettings(setSimAlerts),
+      subscribeAllPurchasesForAdmin(setAllPurchases),
+      subscribeOwnerAlerts(setOwnerAlerts),
+      subscribeAllCampaignsForAdmin(setAllCampaigns),
+      subscribeAdminSupportTickets(setSupportTickets),
+    ];
+
+    if (actorSession.isOwner) {
+      unsubs.push(
+        subscribePaymentAudits(setPaymentAudits),
+        subscribeWebhookRejections(setWebhookRejections),
+        subscribeLicences(setLicences),
+        subscribeLicenceAudits(setLicenceAudits),
+        subscribeEditionAudits(setEditionAudits),
+        subscribeOwnerAlertRules(setOwnerAlertRules),
+        subscribeAdminAudits(setAdminAudits)
+      );
+    }
 
     return () => {
-      unsubUsers();
-      unsubAllMsgs();
-      unsubQueue();
-      unsubSim();
-      unsubDevices();
-      unsubGwAlerts();
-      unsubGwCommands();
-      unsubAlerts();
-      unsubPurchases();
-      unsubAudits();
-      unsubRejections();
-      unsubLicences();
-      unsubLicenceAudits();
-      unsubEditionAudits();
-      unsubOwnerAlerts();
-      unsubOwnerAlertRules();
-      unsubAdminAudits();
-      unsubCampaigns();
-      unsubTickets();
+      for (const unsub of unsubs) {
+        try {
+          unsub();
+        } catch {
+          // ignore
+        }
+      }
     };
-  }, [adminUser.uid]);
+  }, [adminUser.uid, actorSession.isOwner, markSynced]);
+
+  useEffect(() => {
+    if (reconnectTick === 0 || !actorSession.isOwner) return;
+    void evaluateOwnerAlertsApi()
+      .then(() => markSynced())
+      .catch(() => {});
+  }, [reconnectTick, actorSession.isOwner, markSynced]);
 
   useEffect(() => {
     if (contactModalOpen) {
@@ -310,7 +389,7 @@ export function AdminPanel({
   ).length;
   const unreadTicketsCount = supportTickets.filter((t) => t.unreadByAdmin).length;
 
-  const sidebarItems: {
+  const allCandidateSidebarItems: {
     id: AdminTabId;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
@@ -320,11 +399,16 @@ export function AdminPanel({
         { id: 'dashboard', label: 'ড্যাশবোর্ড', icon: LayoutDashboard },
         { id: 'alerts', label: 'অ্যালার্ট', icon: Bell, badgeCount: unreadOwnerAlertsCount },
         { id: 'gateway', label: 'গেটওয়ে ফোন', icon: Radio },
+        { id: 'profit', label: 'খরচের হিসাব', icon: TrendingUp },
         { id: 'reports', label: 'রিপোর্ট', icon: BarChart3 },
         { id: 'simstock', label: 'SIM স্টক', icon: Smartphone },
         { id: 'queue', label: 'SMS কিউ', icon: ListChecks },
         { id: 'licences', label: 'লাইসেন্স', icon: ShieldCheck },
         { id: 'branding', label: 'ব্র্যান্ডিং ও CMS', icon: Palette },
+        { id: 'staff', label: 'স্টাফ ও অনুমতি', icon: UserCog },
+        { id: 'security', label: 'নিরাপত্তা ও ডোমেইন', icon: Shield },
+        { id: 'backup', label: 'ব্যাকআপ ও রিস্টোর', icon: HardDriveDownload },
+        { id: 'health', label: 'সিস্টেম হেলথ', icon: Activity },
         { id: 'audits', label: 'অডিট লগ', icon: ClipboardList },
         { id: 'guide', label: 'সেটআপ গাইড', icon: BookOpen },
       ]
@@ -333,6 +417,7 @@ export function AdminPanel({
         { id: 'alerts', label: 'অ্যালার্ট', icon: Bell, badgeCount: unreadOwnerAlertsCount },
         { id: 'gateway', label: 'গেটওয়ে ফোন', icon: Radio },
         { id: 'payments', label: 'পেমেন্ট সেটিংস', icon: Wallet },
+        { id: 'profit', label: 'লাভের হিসাব', icon: TrendingUp },
         { id: 'reports', label: 'রিপোর্ট', icon: BarChart3 },
         { id: 'customers', label: 'গ্রাহক তালিকা', icon: Users },
         {
@@ -352,23 +437,33 @@ export function AdminPanel({
         { id: 'queue', label: 'SMS কিউ', icon: ListChecks },
         { id: 'licences', label: 'লাইসেন্স', icon: ShieldCheck },
         { id: 'branding', label: 'ব্র্যান্ডিং ও CMS', icon: Palette },
+        { id: 'staff', label: 'স্টাফ ও অনুমতি', icon: UserCog },
+        { id: 'security', label: 'নিরাপত্তা ও ডোমেইন', icon: Shield },
+        { id: 'backup', label: 'ব্যাকআপ ও রিস্টোর', icon: HardDriveDownload },
+        { id: 'health', label: 'সিস্টেম হেলথ', icon: Activity },
         { id: 'audits', label: 'অডিট লগ', icon: ClipboardList },
         { id: 'guide', label: 'সেটআপ গাইড', icon: BookOpen },
       ];
 
-  const mobilePrimaryTabs = isSingleUser
-    ? ([
-        { id: 'dashboard', label: 'ড্যাশবোর্ড', icon: LayoutDashboard },
-        { id: 'gateway', label: 'গেটওয়ে', icon: Radio },
-        { id: 'alerts', label: 'অ্যালার্ট', icon: Bell },
-        { id: 'reports', label: 'রিপোর্ট', icon: BarChart3 },
-      ] as const)
-    : ([
-        { id: 'dashboard', label: 'ড্যাশবোর্ড', icon: LayoutDashboard },
-        { id: 'alerts', label: 'অ্যালার্ট', icon: Bell },
-        { id: 'reports', label: 'রিপোর্ট', icon: BarChart3 },
-        { id: 'customers', label: 'গ্রাহক', icon: Users },
-      ] as const);
+  const sidebarItems = allCandidateSidebarItems.filter((item) =>
+    canActorAccessTab(actorSession, item.id)
+  );
+
+  const preferredMobileIds: AdminTabId[] = isSingleUser
+    ? ['dashboard', 'gateway', 'alerts', 'reports']
+    : ['dashboard', 'alerts', 'reports', 'customers'];
+
+  const preferredAllowedMobile = preferredMobileIds
+    .map((id) => sidebarItems.find((s) => s.id === id))
+    .filter((item): item is NonNullable<typeof item> => Boolean(item));
+
+  const mobilePrimaryTabs =
+    preferredAllowedMobile.length >= 4
+      ? preferredAllowedMobile.slice(0, 4)
+      : [
+          ...preferredAllowedMobile,
+          ...sidebarItems.filter((s) => !preferredAllowedMobile.some((p) => p.id === s.id)),
+        ].slice(0, 4);
 
   const mobileMoreTabs = sidebarItems.filter(
     (item) => !mobilePrimaryTabs.some((p) => p.id === item.id)
@@ -397,12 +492,17 @@ export function AdminPanel({
   };
 
   const handleSignOut = async () => {
+    clearPortalOfflineData('admin', adminUser.uid);
     await logoutAccount();
     onAfterSignOut();
   };
 
   const handleAdminResetPassword = async () => {
     setSecurityNotice(null);
+    if (!isOnline) {
+      setSecurityNotice({ ok: false, text: getBlockedMessage() });
+      return;
+    }
     setSecurityBusy(true);
     try {
       await sendPortalPasswordResetEmail(adminUser.email, 'admin');
@@ -422,8 +522,13 @@ export function AdminPanel({
 
   const handleAdminLogoutAllDevices = async () => {
     setSecurityNotice(null);
+    if (!isOnline) {
+      setSecurityNotice({ ok: false, text: getBlockedMessage() });
+      return;
+    }
     setSecurityBusy(true);
     try {
+      clearPortalOfflineData('admin', adminUser.uid);
       await logoutAllDevicesApi();
       setSecurityModalOpen(false);
       onAfterSignOut();
@@ -438,6 +543,10 @@ export function AdminPanel({
 
   const handleSaveContact = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isOnline) {
+      setContactNotice(getBlockedMessage());
+      return;
+    }
     setContactSaving(true);
     try {
       await savePublicContactSettings({
@@ -457,18 +566,27 @@ export function AdminPanel({
       className="min-h-screen bg-[#FAF6F0] text-[#1A2421] flex flex-col lg:flex-row"
       data-testid="admin-panel-shell"
     >
+      <a href="#main-content" className="skip-to-content">
+        {tr('মূল অংশে যান', 'Skip to content')}
+      </a>
       {/* Desktop Sidebar */}
       <aside className="no-print hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-[#E8E2D9] z-30">
         <div className="h-16 px-5 flex items-center justify-between border-b border-[#F0EAE1]">
           <button
             type="button"
             onClick={() => handleSelectTab('dashboard')}
-            aria-label="সুপার অ্যাডমিন ড্যাশবোর্ড"
+            aria-label="অ্যাডমিন ড্যাশবোর্ড"
             className="cursor-pointer min-w-0"
           >
             <BrandWordmark size="md" />
           </button>
-          <span className="text-[11px] font-bold text-[#A66E0A] shrink-0">সুপার অ্যাডমিন</span>
+          <span
+            className={`text-[11px] font-bold shrink-0 ${
+              actorSession.isOwner ? 'text-[#A66E0A]' : 'text-[#0E6B5C]'
+            }`}
+          >
+            {actorSession.isOwner ? 'মালিক' : 'স্টাফ'}
+          </span>
         </div>
 
         <nav aria-label="সুপার অ্যাডমিন নেভিগেশন" className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
@@ -503,13 +621,24 @@ export function AdminPanel({
           })}
 
           <div className="pt-3 mt-3 border-t border-[#F0EAE1] space-y-1">
+            {actorSession.isOwner && (
+              <button
+                type="button"
+                onClick={() => setContactModalOpen(true)}
+                className="w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center gap-3 cursor-pointer"
+              >
+                <Settings className="w-4 h-4 shrink-0" />
+                <span>ফুটার যোগাযোগ</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setContactModalOpen(true)}
+              onClick={() => setAppearanceModalOpen(true)}
+              data-testid="admin-appearance-btn"
               className="w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center gap-3 cursor-pointer"
             >
-              <Settings className="w-4 h-4 shrink-0" />
-              <span>ফুটার যোগাযোগ</span>
+              <SlidersHorizontal className="w-4 h-4 shrink-0" />
+              <span>থিম ও ভাষা</span>
             </button>
             <button
               type="button"
@@ -527,8 +656,8 @@ export function AdminPanel({
 
         <div className="p-4 border-t border-[#F0EAE1] space-y-3">
           <div className="min-w-0">
-            <div className="text-sm font-bold text-[#122622] truncate">{adminUser.name}</div>
-            <div className="text-xs text-[#5A6A65] truncate">{adminUser.email}</div>
+            <div data-no-translate="true" className="text-sm font-bold text-[#122622] truncate">{adminUser.name}</div>
+            <div data-no-translate="true" className="text-xs text-[#5A6A65] truncate">{adminUser.email}</div>
           </div>
           <button
             type="button"
@@ -543,7 +672,7 @@ export function AdminPanel({
       </aside>
 
       {/* Mobile Compact Header */}
-      <header className="no-print lg:hidden sticky top-0 z-30 h-[52px] bg-white/95 backdrop-blur-md border-b border-[#E8E2D9] px-4 flex items-center justify-between">
+      <header className="no-print lg:hidden sticky top-0 z-30 min-h-[56px] bg-white/95 backdrop-blur-md border-b border-[#E8E2D9] px-3 py-1.5 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
@@ -553,13 +682,14 @@ export function AdminPanel({
           >
             <BrandWordmark size="sm" />
           </button>
-          <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0E6B5C] bg-[#EAF4F2] px-2 py-0.5 rounded-lg shrink-0">
+          <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-bold text-[#0E6B5C] bg-[#EAF4F2] px-2 py-0.5 rounded-lg shrink-0">
             <ShieldCheck className="w-3 h-3" />
-            সুপার অ্যাডমিন
+            {actorSession.isOwner ? 'মালিক' : roleBadgeLabel}
           </span>
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          <QuickThemeLangControls compact />
           <button
             type="button"
             onClick={() => {
@@ -567,7 +697,7 @@ export function AdminPanel({
               setSecurityModalOpen(true);
             }}
             aria-label="নিরাপত্তা ও সেশন"
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#4E5E59] hover:bg-[#FAF6F0] cursor-pointer"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#4E5E59] hover:bg-[#FAF6F0] cursor-pointer"
           >
             <Lock className="w-4 h-4" />
           </button>
@@ -575,7 +705,7 @@ export function AdminPanel({
             type="button"
             onClick={() => void handleSignOut()}
             aria-label="লগআউট"
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
           </button>
@@ -583,40 +713,81 @@ export function AdminPanel({
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 lg:pl-64 pb-24 lg:pb-10">
+      <main id="main-content" className="flex-1 lg:pl-64 pb-24 lg:pb-10">
+        {toast && (
+          <div
+            role="status"
+            className={`no-print fixed bottom-20 lg:bottom-6 right-4 lg:right-6 z-50 max-w-sm rounded-xl px-4 py-3 shadow-lg border text-sm font-semibold ${
+              toast.type === 'error'
+                ? 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
+                : 'bg-[#ECF7F4] border-[#B8E2D7] text-[#0A5247]'
+            }`}
+          >
+            {toast.msg}
+          </div>
+        )}
+
         {/* Desktop Admin Identity Strip */}
         <div
-          className="no-print hidden lg:flex h-14 bg-white/90 backdrop-blur-sm border-b border-[#E8E2D9] px-8 items-center justify-between"
+          className="no-print hidden lg:flex h-14 bg-white/90 backdrop-blur-sm border-b border-[#E8E2D9] px-8 items-center justify-between gap-4"
           data-testid="admin-header-identity"
         >
-          <div className="flex items-center gap-2.5 text-xs font-semibold text-[#122622]">
-            <span className="inline-flex items-center gap-1.5 rounded-lg bg-[#EAF4F2] text-[#0E6B5C] border border-[#CBE5DF] px-2.5 py-1 font-bold">
+          <div className="flex items-center gap-2.5 text-xs font-semibold text-[#122622] min-w-0">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-bold shrink-0 ${
+                actorSession.isOwner
+                  ? 'bg-[#EAF4F2] text-[#0E6B5C] border-[#CBE5DF]'
+                  : 'bg-[#FFF8EB] text-[#8F5B00] border-[#F2D59B]'
+              }`}
+            >
               <ShieldCheck className="w-3.5 h-3.5" />
-              সুপার অ্যাডমিন
+              {roleBadgeLabel}
             </span>
-            <span className="text-[#5A6A65]">{adminUser.email}</span>
+            <span data-no-translate="true" className="text-[#5A6A65] truncate">{adminUser.email}</span>
           </div>
-          <div className="flex items-center gap-2 text-xs text-[#5A6A65]">
+          <div className="flex items-center gap-2.5 text-xs text-[#5A6A65] shrink-0">
             <span>{isSingleUser ? 'Single-User মোড' : 'Provider মোড'}</span>
+            <QuickThemeLangControls />
             <button
               type="button"
               onClick={() => {
                 setSecurityNotice(null);
                 setSecurityModalOpen(true);
               }}
-              className="min-h-[34px] px-3 py-1 rounded-lg bg-[#FAF6F0] border border-[#D8D1C5] font-semibold text-[#1A2421] hover:bg-[#F2ECE2] cursor-pointer"
+              className="min-h-[40px] px-3 py-1 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] font-semibold text-[#1A2421] hover:bg-[#F2ECE2] cursor-pointer"
             >
               সেশন ও নিরাপত্তা
             </button>
           </div>
         </div>
 
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-5">
+          <OfflineBanner />
+          {loginSecurityNotice && (
+            <div
+              role="status"
+              data-testid="admin-login-security-notice"
+              className="rounded-[16px] bg-[#FFF8EB] border border-[#F3D79B] px-4 py-3 flex items-center justify-between gap-3 text-xs sm:text-sm text-[#7A4F00]"
+            >
+              <div className="flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{loginSecurityNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={onDismissLoginSecurityNotice}
+                className="text-xs font-bold underline shrink-0 cursor-pointer"
+              >
+                ঠিক আছে
+              </button>
+            </div>
+          )}
+          <PWAInstallBanner portal="admin" brandName={branding.brandName} />
           {activeTab === 'dashboard' && (
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
-                  সুপার অ্যাডমিন ড্যাশবোর্ড
+                  {actorSession.isOwner ? 'সুপার অ্যাডমিন ড্যাশবোর্ড' : 'অ্যাডমিন ড্যাশবোর্ড'}
                 </h1>
                 {isSingleUser && (
                   <span
@@ -627,6 +798,10 @@ export function AdminPanel({
                   </span>
                 )}
               </div>
+
+              {actorSession.isOwner && (
+                <AdminLaunchChecklist onNavigateTab={handleSelectTab} />
+              )}
 
               {/* Unread Owner Proactive Alerts Strip */}
               {activeOwnerAlerts.length > 0 && (
@@ -725,7 +900,10 @@ export function AdminPanel({
               {/* Live KPI Strip */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                  <div className="text-xs font-medium text-[#5A6A65]">গেটওয়ে ফোন</div>
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="text-xs font-medium text-[#5A6A65]">গেটওয়ে ফোন</div>
+                    <LastKnownBadge />
+                  </div>
                   <div className="flex items-center gap-2">
                     <span
                       className={`w-2.5 h-2.5 rounded-full shrink-0 ${
@@ -747,7 +925,10 @@ export function AdminPanel({
                 </div>
 
                 <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                  <div className="text-xs font-medium text-[#5A6A65]">অবশিষ্ট SIM বান্ডেল</div>
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="text-xs font-medium text-[#5A6A65]">অবশিষ্ট SIM বান্ডেল</div>
+                    <LastKnownBadge />
+                  </div>
                   <div
                     data-testid="admin-sim-remaining"
                     className={`text-3xl font-bold tabular-nums ${
@@ -766,7 +947,10 @@ export function AdminPanel({
                 </div>
 
                 <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                  <div className="text-xs font-medium text-[#5A6A65]">কিউতে অপেক্ষমাণ</div>
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="text-xs font-medium text-[#5A6A65]">কিউতে অপেক্ষমাণ</div>
+                    <LastKnownBadge />
+                  </div>
                   <div
                     data-testid="admin-total-queue"
                     className="text-3xl font-bold text-[#A66E0A] tabular-nums"
@@ -823,55 +1007,80 @@ export function AdminPanel({
                 </div>
               )}
 
-              {/* Quick Navigation Cards (Strictly Admin Features Only) */}
+              {/* Quick Navigation Cards (Strictly Permitted Features Only) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                <button
-                  type="button"
-                  onClick={() => handleSelectTab('gateway')}
-                  className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
-                >
-                  <div className="text-sm font-bold text-[#122622]">গেটওয়ে ফোন</div>
-                  <div className="text-xs text-[#5A6A65]">ফোন পেয়ারিং, রিমোট কন্ট্রোল ও SIM লাইভ স্ট্যাটাস</div>
-                </button>
+                {canActorAccessTab(actorSession, 'gateway') && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('gateway')}
+                    className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
+                  >
+                    <div className="text-sm font-bold text-[#122622]">গেটওয়ে ফোন</div>
+                    <div className="text-xs text-[#5A6A65]">ফোন পেয়ারিং, রিমোট কন্ট্রোল ও SIM লাইভ স্ট্যাটাস</div>
+                  </button>
+                )}
 
-                <button
-                  type="button"
-                  onClick={() => handleSelectTab('reports')}
-                  className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
-                >
-                  <div className="text-sm font-bold text-[#122622]">সম্পূর্ণ রিপোর্ট</div>
-                  <div className="text-xs text-[#5A6A65]">SMS ডেলিভারি, ফিল্টার ও ব্যর্থতার কারণ</div>
-                </button>
+                {canActorAccessTab(actorSession, 'reports') && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('reports')}
+                    className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
+                  >
+                    <div className="text-sm font-bold text-[#122622]">সম্পূর্ণ রিপোর্ট</div>
+                    <div className="text-xs text-[#5A6A65]">SMS ডেলিভারি, ফিল্টার ও ব্যর্থতার কারণ</div>
+                  </button>
+                )}
 
-                <button
-                  type="button"
-                  onClick={() => handleSelectTab(isSingleUser ? 'branding' : 'licences')}
-                  className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
-                >
-                  <div className="text-sm font-bold text-[#122622]">
-                    {isSingleUser ? 'ব্র্যান্ডিং ও এডিশন' : 'লাইসেন্স ব্যবস্থাপনা'}
-                  </div>
-                  <div className="text-xs text-[#5A6A65]">
-                    {isSingleUser
-                      ? 'ব্র্যান্ডের নাম, লোগো, রঙ এবং এডিশন মোড নিয়ন্ত্রণ করুন'
-                      : 'ক্রেতার লাইসেন্স তৈরি, মেয়াদ, বাইন্ডিং ও অডিট লগ'}
-                  </div>
-                </button>
+                {canActorAccessTab(actorSession, 'profit') && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('profit')}
+                    className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
+                  >
+                    <div className="text-sm font-bold text-[#122622]">
+                      {isSingleUser ? 'খরচের হিসাব' : 'লাভ ও খরচের হিসাব'}
+                    </div>
+                    <div className="text-xs text-[#5A6A65]">
+                      {isSingleUser
+                        ? 'SIM বান্ডেল খরচ ও প্রতি SMS ব্যয় বিশ্লেষণ'
+                        : 'নিশ্চিত আয়, বান্ডেল খরচ ও আনুমানিক লাভ'}
+                    </div>
+                  </button>
+                )}
+
+                {actorSession.isOwner && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab(isSingleUser ? 'branding' : 'licences')}
+                    className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
+                  >
+                    <div className="text-sm font-bold text-[#122622]">
+                      {isSingleUser ? 'ব্র্যান্ডিং ও এডিশন' : 'লাইসেন্স ব্যবস্থাপনা'}
+                    </div>
+                    <div className="text-xs text-[#5A6A65]">
+                      {isSingleUser
+                        ? 'ব্র্যান্ডের নাম, লোগো, রঙ এবং এডিশন মোড নিয়ন্ত্রণ করুন'
+                        : 'ক্রেতার লাইসেন্স তৈরি, মেয়াদ, বাইন্ডিং ও অডিট লগ'}
+                    </div>
+                  </button>
+                )}
               </div>
             </div>
           )}
 
-          {activeTab === 'alerts' && (
+          {activeTab === 'alerts' && canActorAccessTab(actorSession, 'alerts') && (
             <AdminAlerts
+              actorSession={actorSession}
               alerts={ownerAlerts}
               rules={ownerAlertRules}
               onNavigateTab={handleAlertTargetNavigate}
             />
           )}
 
-          {activeTab === 'gateway' && (
+          {activeTab === 'gateway' && canActorAccessTab(actorSession, 'gateway') && (
             <AdminGatewayPhone
               adminUid={adminUser.uid}
+              actorSession={actorSession}
               devices={gatewayDevices}
               alerts={gatewayAlerts}
               alertSettings={simAlerts}
@@ -879,23 +1088,40 @@ export function AdminPanel({
             />
           )}
 
-          {activeTab === 'payments' && !isSingleUser && (
+          {activeTab === 'payments' && !isSingleUser && canActorAccessTab(actorSession, 'payments') && (
             <AdminPayments
+              actorSession={actorSession}
               purchases={allPurchases}
               audits={paymentAudits}
               rejections={webhookRejections}
             />
           )}
 
-          {activeTab === 'reports' && (
+          {activeTab === 'profit' && canActorAccessTab(actorSession, 'profit') && (
+            <AdminProfit
+              actorSession={actorSession}
+              brandName={branding.brandName}
+              isSingleUserMode={isSingleUser}
+              purchases={allPurchases}
+              simStock={simStockEntries}
+              messages={allMessages}
+              users={customers}
+              plans={plans}
+              onGoToSimStock={() => handleSelectTab('simstock')}
+              onShowToast={showToast}
+            />
+          )}
+
+          {activeTab === 'reports' && canActorAccessTab(actorSession, 'reports') && (
             <AdminReports
+              actorSession={actorSession}
               messages={allMessages}
               customers={isSingleUser ? [] : customers}
               purchases={isSingleUser ? [] : allPurchases}
               devices={gatewayDevices}
               singleUserMode={isSingleUser}
               onOpenCustomer={
-                isSingleUser
+                isSingleUser || !canActorAccessTab(actorSession, 'customers')
                   ? undefined
                   : (uid) => {
                       setInspectCustomerId(uid);
@@ -905,9 +1131,10 @@ export function AdminPanel({
             />
           )}
 
-          {activeTab === 'customers' && !isSingleUser && (
+          {activeTab === 'customers' && !isSingleUser && canActorAccessTab(actorSession, 'customers') && (
             <AdminCustomers
               adminUid={adminUser.uid}
+              actorSession={actorSession}
               customers={customers}
               plans={plans}
               inspectUserId={inspectCustomerId}
@@ -915,38 +1142,61 @@ export function AdminPanel({
             />
           )}
 
-          {activeTab === 'abuse' && !isSingleUser && (
-            <AdminAbuseControl campaigns={allCampaigns} />
+          {activeTab === 'abuse' && !isSingleUser && canActorAccessTab(actorSession, 'abuse') && (
+            <AdminAbuseControl actorSession={actorSession} campaigns={allCampaigns} />
           )}
 
-          {activeTab === 'support' && !isSingleUser && (
+          {activeTab === 'support' && !isSingleUser && canActorAccessTab(actorSession, 'support') && (
             <AdminSupport tickets={supportTickets} />
           )}
 
-          {activeTab === 'plans' && !isSingleUser && (
+          {activeTab === 'plans' && !isSingleUser && canActorAccessTab(actorSession, 'plans') && (
             <AdminPlansEditor plans={plans} loading={plansLoading} />
           )}
 
-          {activeTab === 'simstock' && (
+          {activeTab === 'simstock' && canActorAccessTab(actorSession, 'simstock') && (
             <AdminSimStock
               adminUid={adminUser.uid}
+              actorSession={actorSession}
               entries={simStockEntries}
               alertSettings={simAlerts}
               totalCreditsSold={isSingleUser ? 0 : totalSmsSold}
             />
           )}
 
-          {activeTab === 'licences' && (
+          {activeTab === 'licences' && actorSession.isOwner && (
             <AdminLicences licences={licences} audits={licenceAudits} />
           )}
 
-          {activeTab === 'branding' && (
+          {activeTab === 'branding' && actorSession.isOwner && (
             <AdminBranding editionAudits={editionAudits} publicSiteContent={publicSiteContent} />
           )}
 
-          {activeTab === 'audits' && <AdminAudits audits={adminAudits} />}
+          {activeTab === 'staff' && actorSession.isOwner && (
+            <AdminStaff onShowToast={showToast} />
+          )}
 
-          {activeTab === 'guide' && <AdminSetupGuide />}
+          {activeTab === 'security' && actorSession.isOwner && (
+            <AdminSecuritySettings customers={customers} onShowToast={showToast} />
+          )}
+
+          {activeTab === 'backup' && actorSession.isOwner && (
+            <AdminBackupRestore onShowToast={showToast} />
+          )}
+
+          {activeTab === 'health' && canActorAccessTab(actorSession, 'health') && (
+            <AdminHealthStatus isOwner={actorSession.isOwner} onShowToast={showToast} />
+          )}
+
+          {activeTab === 'audits' && canActorAccessTab(actorSession, 'audits') && (
+            <AdminAudits
+              audits={adminAudits}
+              actorSession={actorSession}
+              onShowToast={showToast}
+            />
+          )}
+
+          {activeTab === 'guide' && actorSession.isOwner && <AdminSetupGuide />}
 
           {activeTab === 'queue' && (
             <div className="space-y-6">
@@ -981,13 +1231,13 @@ export function AdminPanel({
                       <tbody className="divide-y divide-[#F0EAE1]">
                         {pendingMessages.map((msg) => (
                           <tr key={msg.id} className="hover:bg-[#FAF6F0]/50">
-                            <td className="px-4 py-3 font-semibold text-[#122622] whitespace-nowrap">
+                            <td data-no-translate="true" className="px-4 py-3 font-semibold text-[#122622] whitespace-nowrap">
                               {msg.userName}
                             </td>
                             <td className="px-4 py-3 font-mono text-xs sm:text-sm tabular-nums whitespace-nowrap">
                               {msg.recipient}
                             </td>
-                            <td className="px-4 py-3 text-[#2A3A35] max-w-xs break-words">
+                            <td data-no-translate="true" className="px-4 py-3 text-[#2A3A35] max-w-xs break-words">
                               {msg.text}
                             </td>
                             <td className="px-4 py-3 text-right font-bold tabular-nums">
@@ -1017,7 +1267,7 @@ export function AdminPanel({
       {/* Mobile Bottom Navigation (5 items) */}
       <nav
         aria-label="সুপার অ্যাডমিন মোবাইল নেভিগেশন"
-        className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 h-[60px] bg-white/95 backdrop-blur-md border-t border-[#E8E2D9] grid grid-cols-5 items-center"
+        className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 min-h-[60px] py-1 bg-white/95 backdrop-blur-md border-t border-[#E8E2D9] grid grid-cols-5 items-center"
       >
         {mobilePrimaryTabs.map((item) => {
           const Icon = item.icon;
@@ -1027,12 +1277,12 @@ export function AdminPanel({
               key={item.id}
               type="button"
               onClick={() => handleSelectTab(item.id)}
-              className={`h-full relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+              className={`min-h-[52px] px-1 relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
                 active ? 'brand-text' : 'text-[#5A6A65]'
               }`}
             >
               <div className="relative">
-                <Icon className="w-5 h-5" />
+                <Icon className="w-5 h-5 shrink-0" />
                 {item.id === 'alerts' && unreadOwnerAlertsCount > 0 && (
                   <span
                     aria-label="অপঠিত অ্যালার্ট"
@@ -1040,7 +1290,7 @@ export function AdminPanel({
                   />
                 )}
               </div>
-              <span className="truncate max-w-[68px]">{item.label}</span>
+              <span className="mobile-nav-label">{item.label}</span>
             </button>
           );
         })}
@@ -1048,12 +1298,12 @@ export function AdminPanel({
         <button
           type="button"
           onClick={() => setMoreSheetOpen(true)}
-          className={`h-full flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+          className={`min-h-[52px] px-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
             mobileMoreTabs.some((t) => t.id === activeTab) ? 'brand-text' : 'text-[#5A6A65]'
           }`}
         >
-          <MoreHorizontal className="w-5 h-5" />
-          <span>আরও</span>
+          <MoreHorizontal className="w-5 h-5 shrink-0" />
+          <span className="mobile-nav-label">আরও</span>
         </button>
       </nav>
 
@@ -1109,13 +1359,26 @@ export function AdminPanel({
               type="button"
               onClick={() => {
                 setMoreSheetOpen(false);
-                setContactModalOpen(true);
+                setAppearanceModalOpen(true);
               }}
               className="w-full min-h-[48px] px-4 py-3 rounded-xl flex items-center gap-3 text-sm font-semibold text-[#1A2421] hover:bg-[#FAF6F0] cursor-pointer"
             >
-              <Settings className="w-5 h-5 shrink-0" />
-              <span>ফুটার যোগাযোগ</span>
+              <SlidersHorizontal className="w-5 h-5 shrink-0" />
+              <span>থিম ও ভাষা</span>
             </button>
+            {actorSession.isOwner && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreSheetOpen(false);
+                  setContactModalOpen(true);
+                }}
+                className="w-full min-h-[48px] px-4 py-3 rounded-xl flex items-center gap-3 text-sm font-semibold text-[#1A2421] hover:bg-[#FAF6F0] cursor-pointer"
+              >
+                <Settings className="w-5 h-5 shrink-0" />
+                <span>ফুটার যোগাযোগ</span>
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1201,55 +1464,27 @@ export function AdminPanel({
       {/* Admin Security & Session Modal */}
       <Modal
         open={securityModalOpen}
-        title="অ্যাডমিন নিরাপত্তা ও সেশন"
+        title="অ্যাডমিন নিরাপত্তা, 2FA ও সেশন"
         onClose={() => !securityBusy && setSecurityModalOpen(false)}
+        maxWidthClass="max-w-2xl"
       >
-        <div className="space-y-4">
-          <div className="rounded-xl bg-[#FAF6F0] border border-[#E8E2D9] p-3.5 text-xs text-[#4A5A55] space-y-1">
-            <div>
-              বর্তমান অ্যাডমিন: <strong className="text-[#122622]">{adminUser.email}</strong>
-            </div>
-            <div>সব ডিভাইস থেকে লগআউট করলে অন্য ব্রাউজার বা ট্যাবের পুরনো সেশন বাতিল হবে।</div>
-          </div>
-
-          {securityNotice && (
-            <div
-              role={securityNotice.ok ? 'status' : 'alert'}
-              className={`rounded-xl px-3.5 py-3 border text-sm flex items-start gap-2 ${
-                securityNotice.ok
-                  ? 'bg-[#ECF7F4] border-[#B8E2D7] text-[#0A5247]'
-                  : 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
-              }`}
-            >
-              {securityNotice.ok ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-              ) : (
-                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
-              )}
-              <span>{securityNotice.text}</span>
-            </div>
-          )}
-
-          <div className="flex flex-col gap-2.5">
-            <button
-              type="button"
-              disabled={securityBusy}
-              onClick={handleAdminResetPassword}
-              className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-sm font-semibold text-[#122622] hover:bg-[#F2ECE2] disabled:opacity-60 cursor-pointer"
-            >
-              পাসওয়ার্ড রিসেট ইমেইল পাঠান
-            </button>
-            <button
-              type="button"
-              disabled={securityBusy}
-              onClick={handleAdminLogoutAllDevices}
-              data-testid="admin-logout-all-btn"
-              className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] text-sm font-semibold text-[#9B1C1C] hover:bg-[#FCE8E8] disabled:opacity-60 cursor-pointer"
-            >
-              {securityBusy ? 'অপেক্ষা করুন...' : 'সব ডিভাইস থেকে লগআউট'}
-            </button>
-          </div>
+        <div className="max-h-[75vh] overflow-y-auto pr-1">
+          <AccountSecurityPanel
+            portal="admin"
+            userEmail={adminUser.email}
+            onSendPasswordReset={handleAdminResetPassword}
+            onLogoutAllDevices={handleAdminLogoutAllDevices}
+          />
         </div>
+      </Modal>
+      {/* Appearance, Language & Accessibility Modal */}
+      <Modal
+        open={appearanceModalOpen}
+        title={tr('থিম, ভাষা ও সহজ ব্যবহার', 'Appearance, Language & Accessibility')}
+        onClose={() => setAppearanceModalOpen(false)}
+        maxWidthClass="max-w-lg"
+      >
+        <AppearanceAccessibilityPanel />
       </Modal>
     </div>
   );

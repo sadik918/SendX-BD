@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { X } from 'lucide-react';
+import { usePreferences } from './PreferencesContext';
 
 interface ModalProps {
   open: boolean;
@@ -16,6 +17,8 @@ export function Modal({
   children,
   maxWidthClass = 'max-w-md',
 }: ModalProps) {
+  const { tr } = usePreferences();
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -50,8 +53,8 @@ export function Modal({
           <button
             type="button"
             onClick={onClose}
-            aria-label="বন্ধ করুন"
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#4E5E59] hover:bg-[#FAF6F0] hover:text-[#1A2421] transition-colors cursor-pointer"
+            aria-label={tr('বন্ধ করুন', 'Close')}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#4E5E59] hover:bg-[#FAF6F0] hover:text-[#1A2421] transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>

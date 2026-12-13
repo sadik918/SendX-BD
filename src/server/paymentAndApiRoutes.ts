@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import type { Express, Request, Response } from 'express';
 import { initializeApp, type FirebaseApp } from 'firebase/app';
 import {
@@ -14,6 +16,7 @@ import {
   getDocFromServer,
   getDocs,
   getFirestore,
+  increment,
   limit,
   query,
   runTransaction,
@@ -39,9 +42,20 @@ import {
   prepareBulkRecipients,
   PURCHASE_EXPIRY_MS,
   resolveSmsPriority,
+  signWebhookPayload,
   validateSafeExternalUrl,
   verifyIncomingWebhookSecret,
 } from '../utils/paymentApiRules';
+import {
+  classifyApiKeyPrefix,
+  classifySandboxTestNumber,
+  classifyWebhookFailure,
+  maskPhonePreview,
+  maskWebhookSignaturePreview,
+  resolveEffectiveSandboxStatus,
+  SANDBOX_FIXED_BALANCE,
+  sanitizeWebhookBodyPreview,
+} from '../utils/prompt12Rules';
 import { analyzeSmsText } from '../utils/smsUtils';
 import {
   DEFAULT_BRAND_NAME,
@@ -54,8 +68,11 @@ import {
 } from './licenceAndBrandingRoutes';
 import { lookupFirebaseTokenUser } from './portalAuthRoutes';
 import { isSessionRevokedByTimestamp } from '../utils/portalRules';
+import { validateMandatoryReason } from '../utils/prompt09Rules';
 import { writeAdminAudit } from './prompt05Routes';
 import { enforceAbusePreSendCheck } from './prompt08Routes';
+import { requireAdminActorOrSend } from './prompt09Routes';
+import { getLiveSecuritySettings, resolveCanonicalBaseUrlForRequest } from './prompt11Routes';
 
 export interface ServerFirebaseConfig {
   apiKey: string;
@@ -64,6 +81,7 @@ export interface ServerFirebaseConfig {
   storageBucket: string;
   messagingSenderId: string;
   appId: string;
+  measurementId?: string;
   firestoreDatabaseId: string;
 }
 
@@ -139,7 +157,10 @@ function deriveBackendServicePassword(cfg: ServerFirebaseConfig): string {
 async function initBackendService(cfg: ServerFirebaseConfig): Promise<BackendServiceContext> {
   const svcApp = initializeApp(cfg, `sendx_backend_svc_${crypto.randomBytes(3).toString('hex')}`);
   const svcAuth = getAuth(svcApp);
-  const svcDb = getFirestore(svcApp, cfg.firestoreDatabaseId);
+  const svcDb =
+    cfg.firestoreDatabaseId && cfg.firestoreDatabaseId !== '(default)'
+      ? getFirestore(svcApp, cfg.firestoreDatabaseId)
+      : getFirestore(svcApp);
   const password = deriveBackendServicePassword(cfg);
 
   let uid: string;
@@ -224,6 +245,100 @@ export async function verifyCustomerBearerToken(
   return { uid: fbUser.uid, email: fbUser.email };
 }
 
+function isPrivateOrDisallowedIpAddress(rawIp: string): boolean {
+  const clean = rawIp.trim().toLowerCase().replace(/^::ffff:/, '');
+  if (!clean) return true;
+  if (clean === '::1' || clean === '::' || clean === '0.0.0.0') return true;
+  if (net.isIPv4(clean)) {
+    const parts = clean.split('.').map(Number);
+    if (parts.length !== 4) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+  if (net.isIPv6(clean)) {
+    if (
+      clean === '::1' ||
+      clean.startsWith('fe80:') ||
+      clean.startsWith('fc') ||
+      clean.startsWith('fd')
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+export async function assertSafeExternalUrlWithDns(rawUrl: string): Promise<{
+  valid: boolean;
+  normalized: string;
+  reasonBn?: string;
+}> {
+  const basic = validateSafeExternalUrl(rawUrl);
+  if (!basic.valid) return basic;
+
+  try {
+    const parsed = new URL(basic.normalized);
+    const host = parsed.hostname;
+    if (net.isIP(host)) {
+      if (isPrivateOrDisallowedIpAddress(host)) {
+        return {
+          valid: false,
+          normalized: '',
+          reasonBn: 'লোকালহোস্ট বা প্রাইভেট নেটওয়ার্ক IP ঠিকানা অনুমোদিত নয়।',
+        };
+      }
+      return basic;
+    }
+
+    const records = await dns.lookup(host, { all: true }).catch(() => []);
+    for (const rec of records) {
+      if (isPrivateOrDisallowedIpAddress(rec.address)) {
+        return {
+          valid: false,
+          normalized: '',
+          reasonBn: 'ডোমেইনটি প্রাইভেট বা ইন্টারনাল নেটওয়ার্ক IP-তে নির্দেশ করছে — এটি অনুমোদিত নয়।',
+        };
+      }
+    }
+  } catch {
+    // Allow DNS resolution failure to be reported honestly on delivery test rather than blocking if offline
+  }
+
+  return basic;
+}
+
+export function createInternalPlaygroundToken(uid: string, mode: 'sandbox' | 'live'): string {
+  const ts = Date.now();
+  const sigSeed = `${process.env.SENDX_SERVER_SECRET || 'sendx_internal_pg_v1'}:${uid}:${mode}:${ts}`;
+  const sig = sha256Hex(sigSeed);
+  return `${uid}:${mode}:${ts}:${sig}`;
+}
+
+export function verifyInternalPlaygroundToken(token: string): {
+  uid: string;
+  mode: 'sandbox' | 'live';
+} | null {
+  const parts = token.split(':');
+  if (parts.length !== 4) return null;
+  const [uid, mode, tsStr, sig] = parts;
+  if (!uid || (mode !== 'sandbox' && mode !== 'live')) return null;
+  const ts = Number(tsStr);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > 30_000) return null;
+  const expected = sha256Hex(
+    `${process.env.SENDX_SERVER_SECRET || 'sendx_internal_pg_v1'}:${uid}:${mode}:${ts}`
+  );
+  if (sig.length !== expected.length) return null;
+  const match = crypto.timingSafeEqual(Buffer.from(sig, 'utf8'), Buffer.from(expected, 'utf8'));
+  return match ? { uid, mode } : null;
+}
+
 // =============================================================================
 // Customer Delivery Webhook Dispatcher (called asynchronously on status change)
 // =============================================================================
@@ -238,24 +353,55 @@ export async function dispatchCustomerDeliveryWebhook(
     parts: number;
     failureReason?: string | null;
     refunded?: boolean;
+    mode?: 'live' | 'sandbox';
   }
 ): Promise<void> {
+  const mode: 'live' | 'sandbox' = params.mode === 'sandbox' ? 'sandbox' : 'live';
   try {
     const { db } = await getBackendService();
-    const secretSnap = await getDoc(doc(db, 'serverSecrets', `cwh_${params.userId}`));
+    const [secretSnap, usageSnap] = await Promise.all([
+      getDoc(doc(db, 'serverSecrets', `cwh_${params.userId}`)),
+      getDoc(doc(db, 'customerSandboxUsage', params.userId)),
+    ]);
     if (!secretSnap.exists()) return;
 
-    const secretData = secretSnap.data() as { url?: string; secret?: string };
-    const url = typeof secretData.url === 'string' ? secretData.url.trim() : '';
-    const secret = typeof secretData.secret === 'string' ? secretData.secret.trim() : '';
+    if (mode === 'live' && usageSnap.exists() && usageSnap.data().webhooksPaused === true) {
+      return;
+    }
+
+    const secretData = secretSnap.data() as {
+      url?: string;
+      secret?: string;
+      sandboxUrl?: string;
+      sandboxSecret?: string;
+    };
+    const url =
+      mode === 'sandbox'
+        ? typeof secretData.sandboxUrl === 'string'
+          ? secretData.sandboxUrl.trim()
+          : ''
+        : typeof secretData.url === 'string'
+          ? secretData.url.trim()
+          : '';
+    const secret =
+      mode === 'sandbox'
+        ? typeof secretData.sandboxSecret === 'string'
+          ? secretData.sandboxSecret.trim()
+          : ''
+        : typeof secretData.secret === 'string'
+          ? secretData.secret.trim()
+          : '';
     if (!url || !secret) return;
 
-    const urlCheck = validateSafeExternalUrl(url);
+    const urlCheck = await assertSafeExternalUrlWithDns(url);
     if (!urlCheck.valid) return;
 
     const eventName = `sms.${params.status}`;
+    const eventId = randomDocId('evt');
     const payload: Record<string, unknown> = {
       event: eventName,
+      eventId,
+      sandbox: mode === 'sandbox',
       messageId: params.messageId,
       to: params.to,
       status: params.status,
@@ -264,23 +410,87 @@ export async function dispatchCustomerDeliveryWebhook(
       refunded: Boolean(params.refunded),
       timestamp: new Date().toISOString(),
     };
+    const rawBody = JSON.stringify(payload);
+    const sig = signWebhookPayload(rawBody, secret);
+    const maskedSignature = maskWebhookSignaturePreview(sig);
+    const requestPreview = sanitizeWebhookBodyPreview(rawBody);
 
-    await dispatchSignedWebhookWithRetries({
+    const retryDelaysMs = mode === 'sandbox' ? [1500, 3000] : [2000, 5000, 10000];
+    const maxRetries = retryDelaysMs.length;
+    const totalAttemptsPlanned = 1 + maxRetries;
+    const logIds: string[] = [];
+    let attemptDurationMs: number | null = null;
+
+    const result = await dispatchSignedWebhookWithRetries({
       url: urlCheck.normalized,
       secret,
       payload,
-      maxRetries: 3,
-      retryDelaysMs: [2000, 5000, 10000],
-      onAttempt: async (attempt) => {
+      maxRetries,
+      retryDelaysMs,
+      sendFn: async (u, body, hdrs) => {
+        const started = Date.now();
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
         try {
-          await setDoc(doc(db, 'customerWebhookLogs', randomDocId('whl')), {
+          const res = await fetch(u, {
+            method: 'POST',
+            headers: {
+              ...hdrs,
+              'X-SendX-Event-Id': eventId,
+              ...(mode === 'sandbox' ? { 'X-SendX-Sandbox': 'true' } : {}),
+            },
+            body,
+            signal: controller.signal,
+          });
+          attemptDurationMs = Date.now() - started;
+          return { ok: res.ok, status: res.status };
+        } catch (err) {
+          attemptDurationMs = Date.now() - started;
+          return {
+            ok: false,
+            status: null,
+            error: err instanceof Error ? err.message.slice(0, 160) : 'নেটওয়ার্ক সংযোগ ব্যর্থ',
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      onAttempt: async (attempt) => {
+        const hasMoreRetries = !attempt.ok && attempt.attempt < totalAttemptsPlanned;
+        const nextDelayMs = hasMoreRetries ? (retryDelaysMs[attempt.attempt - 1] ?? 2000) : null;
+        const failureInfo = attempt.ok
+          ? { category: null, hintBn: null, hintEn: null }
+          : classifyWebhookFailure({
+              ok: attempt.ok,
+              httpStatus: attempt.httpStatus,
+              errorMessage: attempt.errorMessage,
+            });
+        const logId = randomDocId('whl');
+        logIds.push(logId);
+        try {
+          await setDoc(doc(db, 'customerWebhookLogs', logId), {
             userId: params.userId,
+            eventId,
             messageId: params.messageId,
             event: eventName,
+            mode,
             url: urlCheck.normalized,
+            recipientMasked: maskPhonePreview(params.to),
             attempt: attempt.attempt,
             ok: attempt.ok,
             httpStatus: attempt.httpStatus,
+            durationMs: attemptDurationMs,
+            nextRetryAtMs: nextDelayMs ? Date.now() + nextDelayMs : null,
+            finalState: attempt.ok ? 'delivered' : hasMoreRetries ? 'retrying' : 'failed',
+            isResend: false,
+            failureCategory: failureInfo.category,
+            failureHintBn: failureInfo.hintBn,
+            failureHintEn: failureInfo.hintEn,
+            maskedSignature,
+            requestPreview,
+            responsePreview: attempt.ok
+              ? `HTTP ${attempt.httpStatus}`
+              : attempt.errorMessage || `HTTP ${attempt.httpStatus ?? '—'}`,
             errorMessage: attempt.errorMessage,
             createdAt: serverTimestamp(),
           });
@@ -289,6 +499,57 @@ export async function dispatchCustomerDeliveryWebhook(
         }
       },
     });
+
+    if (mode === 'live') {
+      const usageRef = doc(db, 'customerSandboxUsage', params.userId);
+      const whMetaRef = doc(db, 'customerWebhooks', params.userId);
+      if (result.delivered) {
+        await Promise.all([
+          setDoc(
+            usageRef,
+            {
+              userId: params.userId,
+              consecutiveWebhookFailures: 0,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          ),
+          setDoc(
+            whMetaRef,
+            {
+              userId: params.userId,
+              consecutiveFailures: 0,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          ),
+        ]).catch(() => {});
+      } else {
+        await Promise.all([
+          setDoc(
+            usageRef,
+            {
+              userId: params.userId,
+              webhookFailuresTotal: increment(1),
+              consecutiveWebhookFailures: increment(1),
+              lastWebhookFailureAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          ),
+          setDoc(
+            whMetaRef,
+            {
+              userId: params.userId,
+              totalFailures: increment(1),
+              consecutiveFailures: increment(1),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          ),
+        ]).catch(() => {});
+      }
+    }
   } catch {
     // Non-fatal background webhook error
   }
@@ -400,12 +661,12 @@ async function createPayVerifyCheckout(params: {
 
 const apiKeyRateWindow = new Map<string, number[]>();
 
-function checkApiKeyRateLimit(keyHash: string): boolean {
+function checkApiKeyRateLimit(keyHash: string, maxPerMin: number): boolean {
   const now = Date.now();
   const windowMs = 60_000;
   const prev = apiKeyRateWindow.get(keyHash) ?? [];
   const recent = prev.filter((t) => now - t < windowMs);
-  if (recent.length >= API_RATE_LIMIT_PER_MIN) {
+  if (recent.length >= maxPerMin) {
     apiKeyRateWindow.set(keyHash, recent);
     return false;
   }
@@ -431,16 +692,25 @@ export function registerPaymentAndApiRoutes(params: {
     return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   };
 
-  // Helper: authenticate Customer Send API v1 via Bearer or X-API-Key
+  // Helper: authenticate Customer Send API v1 via Bearer, X-API-Key, or verified Playground internal token
   async function authenticateCustomerApiKey(req: Request, res: Response): Promise<{
     db: Firestore;
     svcUid: string;
     userId: string;
     userData: Record<string, unknown>;
     keyHash: string;
+    mode: 'live' | 'sandbox';
+    maskedKey: string;
   } | null> {
+    const pgToken = (req.header('X-SendX-Playground-Internal') ?? '').trim();
+    const pgVerified = pgToken ? verifyInternalPlaygroundToken(pgToken) : null;
+
     const rawKey = (extractBearer(req) || req.header('X-API-Key') || '').trim();
-    if (!rawKey || !rawKey.startsWith('sxb_') || rawKey.length < 16) {
+    const keyMode = pgVerified
+      ? pgVerified.mode
+      : classifyApiKeyPrefix(rawKey);
+
+    if (!pgVerified && (keyMode === 'invalid' || rawKey.length < 16)) {
       res.status(401).json({
         ok: false,
         errorCode: 'INVALID_API_KEY',
@@ -449,41 +719,80 @@ export function registerPaymentAndApiRoutes(params: {
       return null;
     }
 
-    const keyHash = sha256Hex(rawKey);
-    if (!checkApiKeyRateLimit(keyHash)) {
-      res.status(429).json({
-        ok: false,
-        errorCode: 'RATE_LIMITED',
-        message: `প্রতি মিনিটে সর্বোচ্চ ${API_RATE_LIMIT_PER_MIN}টি API রিকোয়েস্ট অনুমোদিত। একটু পর আবার চেষ্টা করুন।`,
-      });
-      return null;
-    }
+    const mode: 'live' | 'sandbox' = keyMode === 'sandbox' ? 'sandbox' : 'live';
+    const keyHash = pgVerified ? `pg_${pgVerified.uid}_${mode}` : sha256Hex(rawKey);
 
     try {
-      const { db, uid: svcUid } = await getBackendService();
-      const keySnap = await getDocs(
-        query(collection(db, 'apiKeys'), where('keyHash', '==', keyHash), limit(1))
-      );
-      if (keySnap.empty) {
-        res.status(401).json({
+      const [sec, { db, uid: svcUid }] = await Promise.all([
+        getLiveSecuritySettings(getBackendService),
+        getBackendService(),
+      ]);
+
+      const maxPerMin =
+        mode === 'sandbox'
+          ? sec.rateLimits.sandboxApiPerMinPerKey || 20
+          : sec.rateLimits.sendApiPerMinPerKey || API_RATE_LIMIT_PER_MIN;
+
+      if (!checkApiKeyRateLimit(keyHash, maxPerMin)) {
+        res.status(429).json({
           ok: false,
-          errorCode: 'API_KEY_NOT_FOUND',
-          message: 'API Key সঠিক নয় বা বাতিল হয়ে গেছে।',
+          errorCode: 'RATE_LIMITED',
+          message: `প্রতি মিনিটে সর্বোচ্চ ${maxPerMin}টি API রিকোয়েস্ট অনুমোদিত। একটু পর আবার চেষ্টা করুন।`,
         });
         return null;
       }
 
-      const keyData = keySnap.docs[0].data();
-      if (keyData.status !== 'active' || typeof keyData.userId !== 'string') {
-        res.status(401).json({
-          ok: false,
-          errorCode: 'API_KEY_INACTIVE',
-          message: 'এই API Key-টি সক্রিয় নয়।',
-        });
-        return null;
+      let resolvedUserId = '';
+      let resolvedMaskedKey = '';
+
+      if (pgVerified) {
+        const colName = mode === 'sandbox' ? 'sandboxKeys' : 'apiKeys';
+        const keyDocSnap = await getDoc(doc(db, colName, pgVerified.uid));
+        if (!keyDocSnap.exists() || keyDocSnap.data().status !== 'active') {
+          res.status(401).json({
+            ok: false,
+            errorCode: mode === 'sandbox' ? 'SANDBOX_KEY_REQUIRED' : 'API_KEY_NOT_FOUND',
+            message:
+              mode === 'sandbox'
+                ? 'প্রথমে একটি স্যান্ডবক্স টেস্ট কী (sxb_test_...) তৈরি করুন।'
+                : 'আগে একটি সক্রিয় লাইভ API Key (sxb_...) তৈরি করুন।',
+          });
+          return null;
+        }
+        resolvedUserId = pgVerified.uid;
+        resolvedMaskedKey = String(keyDocSnap.data().maskedKey || '');
+      } else {
+        // Strict isolation: sxb_test_ checks sandboxKeys ONLY; sxb_ checks apiKeys ONLY
+        const colName = mode === 'sandbox' ? 'sandboxKeys' : 'apiKeys';
+        const keySnap = await getDocs(
+          query(collection(db, colName), where('keyHash', '==', keyHash), limit(1))
+        );
+        if (keySnap.empty) {
+          res.status(401).json({
+            ok: false,
+            errorCode: 'API_KEY_NOT_FOUND',
+            message:
+              mode === 'sandbox'
+                ? 'স্যান্ডবক্স টেস্ট কী সঠিক নয় বা বাতিল হয়ে গেছে।'
+                : 'API Key সঠিক নয় বা বাতিল হয়ে গেছে।',
+          });
+          return null;
+        }
+
+        const keyData = keySnap.docs[0].data();
+        if (keyData.status !== 'active' || typeof keyData.userId !== 'string') {
+          res.status(401).json({
+            ok: false,
+            errorCode: 'API_KEY_INACTIVE',
+            message: 'এই API Key-টি সক্রিয় নয়।',
+          });
+          return null;
+        }
+        resolvedUserId = keyData.userId;
+        resolvedMaskedKey = String(keyData.maskedKey || '');
       }
 
-      const userSnap = await getDoc(doc(db, 'users', keyData.userId));
+      const userSnap = await getDoc(doc(db, 'users', resolvedUserId));
       if (!userSnap.exists()) {
         res.status(401).json({
           ok: false,
@@ -503,12 +812,25 @@ export function registerPaymentAndApiRoutes(params: {
         return null;
       }
 
-      // Prompt 04: In Single-User mode, non-owner customer accounts cannot access API
+      if (mode === 'sandbox') {
+        const usageSnap = await getDoc(doc(db, 'customerSandboxUsage', resolvedUserId));
+        if (usageSnap.exists() && usageSnap.data().sandboxDisabledByAdmin === true) {
+          res.status(403).json({
+            ok: false,
+            errorCode: 'SANDBOX_DISABLED',
+            message:
+              'অ্যাডমিন কর্তৃক আপনার স্যান্ডবক্স টেস্ট সুবিধা সাময়িকভাবে বন্ধ করা হয়েছে।',
+          });
+          return null;
+        }
+      }
+
+      // Prompt 04: In Single-User mode, non-owner customer accounts cannot access live API
       const edition = await getEditionModeAndOwner(db);
       if (edition.mode === 'single_user') {
         const role = String(userData.role || 'customer');
         const isOwnerOrAdmin =
-          role === 'super_admin' || (edition.ownerUid !== null && edition.ownerUid === keyData.userId);
+          role === 'super_admin' || (edition.ownerUid !== null && edition.ownerUid === resolvedUserId);
         if (!isOwnerOrAdmin) {
           res.status(403).json({
             ok: false,
@@ -519,7 +841,15 @@ export function registerPaymentAndApiRoutes(params: {
         }
       }
 
-      return { db, svcUid, userId: keyData.userId, userData, keyHash };
+      return {
+        db,
+        svcUid,
+        userId: resolvedUserId,
+        userData,
+        keyHash,
+        mode,
+        maskedKey: resolvedMaskedKey,
+      };
     } catch {
       res.status(500).json({
         ok: false,
@@ -534,11 +864,10 @@ export function registerPaymentAndApiRoutes(params: {
   // A. SUPER ADMIN — PayVerify Settings & Top-up Rate
   // ---------------------------------------------------------------------------
   app.get('/api/admin/payment-settings', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      ownerOnly: true,
+    });
+    if (!actor) return;
 
     try {
       const { db } = await getBackendService();
@@ -573,7 +902,7 @@ export function registerPaymentAndApiRoutes(params: {
                 : DEFAULT_MIN_TOPUP_SMS,
           updatedAt: toIsoSafe(cfg.updatedAt),
         },
-        webhookEndpointUrl: `${resolvePublicOrigin(req)}/api/payments/payverify/webhook`,
+        webhookEndpointUrl: `${await resolveCanonicalBaseUrlForRequest(req, getBackendService)}/api/payments/payverify/webhook`,
       });
     } catch {
       res.status(500).json({
@@ -585,11 +914,10 @@ export function registerPaymentAndApiRoutes(params: {
   });
 
   app.post('/api/admin/payment-settings', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      ownerOnly: true,
+    });
+    if (!actor) return;
 
     const baseUrlRaw = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl.trim() : undefined;
     const storeKeyRaw = typeof req.body?.storeKey === 'string' ? req.body.storeKey.trim() : '';
@@ -719,6 +1047,16 @@ export function registerPaymentAndApiRoutes(params: {
         updatedAt: serverTimestamp(),
       });
 
+      await writeAdminAudit(db, {
+        category: 'security',
+        action: 'payment_settings_updated',
+        detailBn: `PayVerify ও টপ-আপ সেটিংস আপডেট করা হয়েছে (রেট: ৳${finalTopUpRate}/SMS, সর্বনিম্ন: ${finalMinTopUp} SMS)।`,
+        actorRole: 'owner',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
+      });
+
       const freshCfgSnap = await getDoc(cfgRef);
       const fresh = freshCfgSnap.data() || {};
 
@@ -746,11 +1084,10 @@ export function registerPaymentAndApiRoutes(params: {
   });
 
   app.post('/api/admin/payment-settings/test', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      ownerOnly: true,
+    });
+    if (!actor) return;
 
     try {
       const { db } = await getBackendService();
@@ -799,6 +1136,17 @@ export function registerPaymentAndApiRoutes(params: {
         clearTimeout(timer);
       }
 
+      if (checks.reachable) {
+        await setDoc(
+          doc(db, 'settings', 'paymentConfig'),
+          {
+            lastTestOk: true,
+            lastTestVerifiedAt: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
+
       res.json({
         ok: checks.reachable,
         checks,
@@ -819,28 +1167,28 @@ export function registerPaymentAndApiRoutes(params: {
   // B. SUPER ADMIN — Manual Mark-as-Paid (with mandatory reason & audit log)
   // ---------------------------------------------------------------------------
   app.post('/api/admin/purchases/:purchaseId/mark-paid', async (req, res) => {
-    const admin = await verifySuperAdminBearerToken(extractBearer(req));
-    if (!admin) {
-      res.status(401).json({ ok: false, errorCode: 'ADMIN_UNAUTHORIZED', message: 'অনুমোদিত নয়।' });
-      return;
-    }
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'manualMarkPaid',
+    });
+    if (!actor) return;
 
     const purchaseId = String(req.params.purchaseId || '').trim();
-    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : '';
+    const reasonCheck = validateMandatoryReason(req.body?.reason, 4);
 
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(purchaseId)) {
       res.status(400).json({ ok: false, errorCode: 'INVALID_ID', message: 'সঠিক অর্ডার ID নয়।' });
       return;
     }
 
-    if (reason.length < 3) {
+    if (!reasonCheck.ok) {
       res.status(400).json({
         ok: false,
         errorCode: 'REASON_REQUIRED',
-        message: 'ম্যানুয়াল পেমেন্ট নিশ্চিত করার কারণ লেখা বাধ্যতামূলক (কমপক্ষে ৩ অক্ষর)।',
+        message: reasonCheck.errorBn,
       });
       return;
     }
+    const reason = reasonCheck.value;
 
     try {
       const { db, uid: svcUid } = await getBackendService();
@@ -854,8 +1202,7 @@ export function registerPaymentAndApiRoutes(params: {
       const preData = preSnap.data();
       const targetUserId = String(preData.userId);
       const userRef = doc(db, 'users', targetUserId);
-      const adminSnap = await getDoc(doc(db, 'users', admin.uid));
-      const adminName = adminSnap.exists() ? String(adminSnap.data().name || admin.email) : admin.email;
+      const adminName = actor.name;
 
       const ledgerRef = doc(db, 'wallets', targetUserId, 'ledger', randomDocId('man'));
       const auditRef = doc(db, 'paymentAudits', randomDocId('aud'));
@@ -873,7 +1220,8 @@ export function registerPaymentAndApiRoutes(params: {
         const u = uSnap.data();
         const smsCount = Number(p.smsCount || 0);
         const amountBdt = Number(p.amountBdt || 0);
-        const nextBalance = Number(u.smsBalance || 0) + smsCount;
+        const prevBalance = Number(u.smsBalance || 0);
+        const nextBalance = prevBalance + smsCount;
         const nextTotalGiven = Number(u.totalCreditsGiven || 0) + smsCount;
 
         tx.update(purchaseRef, {
@@ -881,7 +1229,7 @@ export function registerPaymentAndApiRoutes(params: {
           paidAmountBdt: amountBdt,
           paidAt: serverTimestamp(),
           manualMarkReason: reason,
-          manualMarkedBy: admin.uid,
+          manualMarkedBy: actor.uid,
           manualMarkedByName: adminName,
           updatedAt: serverTimestamp(),
         });
@@ -902,7 +1250,7 @@ export function registerPaymentAndApiRoutes(params: {
           type: 'credit',
           amount: smsCount,
           balanceAfter: nextBalance,
-          reason: `ম্যানুয়াল পেমেন্ট (${p.reference}) — ${reason}`.slice(0, 200),
+          reason: `ম্যানুয়াল পেমেন্ট নিশ্চিত (${p.reference})`.slice(0, 200),
           createdBy: svcUid,
           createdAt: serverTimestamp(),
         });
@@ -915,13 +1263,13 @@ export function registerPaymentAndApiRoutes(params: {
           smsCount,
           amountBdt,
           reason,
-          adminUid: admin.uid,
+          adminUid: actor.uid,
           adminName,
-          adminEmail: admin.email,
+          adminEmail: actor.email,
           createdAt: serverTimestamp(),
         });
 
-        return { alreadyPaid: false, smsCount, balanceAfter: nextBalance };
+        return { alreadyPaid: false, smsCount, prevBalance, balanceAfter: nextBalance };
       });
 
       if (txResult.alreadyPaid) {
@@ -939,9 +1287,13 @@ export function registerPaymentAndApiRoutes(params: {
         detailBn: `${String(preData.userName || 'গ্রাহক')}-এর ${String(preData.reference || purchaseId)} অর্ডারে ${txResult.smsCount} SMS ম্যানুয়ালি পরিশোধিত চিহ্নিত করা হয়েছে।`,
         reason,
         targetId: purchaseId,
-        adminUid: admin.uid,
+        targetLabel: String(preData.reference || purchaseId),
+        beforeValue: `অপেক্ষমাণ (ব্যালেন্স ${txResult.prevBalance} SMS)`,
+        afterValue: `পরিশোধিত ৳${Number(preData.amountBdt || 0)} (ব্যালেন্স ${txResult.balanceAfter} SMS)`,
+        actorRole: actor.isOwner ? 'owner' : 'staff',
+        adminUid: actor.uid,
         adminName,
-        adminEmail: admin.email,
+        adminEmail: actor.email,
       });
 
       res.json({
@@ -1060,7 +1412,7 @@ export function registerPaymentAndApiRoutes(params: {
       const purchaseId = randomDocId('pur');
       const reference = generatePurchaseReference();
       const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
-      const origin = resolvePublicOrigin(req);
+      const origin = await resolveCanonicalBaseUrlForRequest(req, getBackendService);
       const returnUrl = `${origin}${returnPath}${returnPath.includes('?') ? '&' : '?'}payment=return&ref=${encodeURIComponent(reference)}`;
       const webhookUrl = `${origin}/api/payments/payverify/webhook`;
 
@@ -1608,7 +1960,7 @@ export function registerPaymentAndApiRoutes(params: {
   });
 
   // ---------------------------------------------------------------------------
-  // F. CUSTOMER DELIVERY WEBHOOK SETTINGS & TEST (Customer Bearer Auth)
+  // F. CUSTOMER DELIVERY WEBHOOK SETTINGS & TEST (Live + Sandbox Isolated)
   // ---------------------------------------------------------------------------
   app.post('/api/customer/webhook', async (req, res) => {
     const user = await verifyCustomerBearerToken(firebaseConfig, extractBearer(req), getBackendService);
@@ -1617,22 +1969,51 @@ export function registerPaymentAndApiRoutes(params: {
       return;
     }
 
-    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const hasLiveUrl = typeof req.body?.url === 'string';
+    const rawUrl = hasLiveUrl ? req.body.url.trim() : undefined;
     const customSecret = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
     const rotateSecret = Boolean(req.body?.rotateSecret);
 
-    let normalizedUrl: string | null = null;
-    if (rawUrl) {
-      const check = validateSafeExternalUrl(rawUrl);
-      if (!check.valid) {
-        res.status(400).json({
-          ok: false,
-          errorCode: 'INVALID_WEBHOOK_URL',
-          message: check.reasonBn || 'সঠিক পাবলিক Webhook URL লিখুন।',
-        });
-        return;
+    const hasSandboxUrl = typeof req.body?.sandboxUrl === 'string';
+    const rawSandboxUrl = hasSandboxUrl ? req.body.sandboxUrl.trim() : undefined;
+    const customSandboxSecret =
+      typeof req.body?.sandboxSecret === 'string' ? req.body.sandboxSecret.trim() : '';
+    const rotateSandboxSecret = Boolean(req.body?.rotateSandboxSecret);
+
+    let normalizedUrl: string | null | undefined = undefined;
+    if (rawUrl !== undefined) {
+      if (rawUrl === '') {
+        normalizedUrl = null;
+      } else {
+        const check = await assertSafeExternalUrlWithDns(rawUrl);
+        if (!check.valid) {
+          res.status(400).json({
+            ok: false,
+            errorCode: 'INVALID_WEBHOOK_URL',
+            message: check.reasonBn || 'সঠিক পাবলিক Webhook URL লিখুন।',
+          });
+          return;
+        }
+        normalizedUrl = check.normalized;
       }
-      normalizedUrl = check.normalized;
+    }
+
+    let normalizedSandboxUrl: string | null | undefined = undefined;
+    if (rawSandboxUrl !== undefined) {
+      if (rawSandboxUrl === '') {
+        normalizedSandboxUrl = null;
+      } else {
+        const check = await assertSafeExternalUrlWithDns(rawSandboxUrl);
+        if (!check.valid) {
+          res.status(400).json({
+            ok: false,
+            errorCode: 'INVALID_WEBHOOK_URL',
+            message: check.reasonBn || 'সঠিক পাবলিক স্যান্ডবক্স Webhook URL লিখুন।',
+          });
+          return;
+        }
+        normalizedSandboxUrl = check.normalized;
+      }
     }
 
     if (customSecret && (customSecret.length < 12 || customSecret.length > 128)) {
@@ -1640,6 +2021,15 @@ export function registerPaymentAndApiRoutes(params: {
         ok: false,
         errorCode: 'INVALID_WEBHOOK_SECRET',
         message: 'Webhook Secret কমপক্ষে ১২ এবং সর্বোচ্চ ১২৮ অক্ষরের হতে হবে।',
+      });
+      return;
+    }
+
+    if (customSandboxSecret && (customSandboxSecret.length < 12 || customSandboxSecret.length > 128)) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_WEBHOOK_SECRET',
+        message: 'স্যান্ডবক্স Webhook Secret কমপক্ষে ১২ এবং সর্বোচ্চ ১২৮ অক্ষরের হতে হবে।',
       });
       return;
     }
@@ -1654,44 +2044,88 @@ export function registerPaymentAndApiRoutes(params: {
         getDoc(metaRef),
       ]);
 
-      const prevSecret = prevSecretSnap.exists() ? String(prevSecretSnap.data().secret || '') : '';
+      const prevSecData = prevSecretSnap.exists() ? prevSecretSnap.data() : {};
+      const prevSecret = typeof prevSecData.secret === 'string' ? prevSecData.secret : '';
+      const prevSandboxSecret =
+        typeof prevSecData.sandboxSecret === 'string' ? prevSecData.sandboxSecret : '';
       const prevMeta = prevMetaSnap.exists() ? prevMetaSnap.data() : {};
+
+      const nextLiveUrl =
+        normalizedUrl !== undefined
+          ? normalizedUrl
+          : typeof prevSecData.url === 'string' && prevSecData.url
+            ? prevSecData.url
+            : null;
+      const nextSandboxUrl =
+        normalizedSandboxUrl !== undefined
+          ? normalizedSandboxUrl
+          : typeof prevSecData.sandboxUrl === 'string' && prevSecData.sandboxUrl
+            ? prevSecData.sandboxUrl
+            : null;
 
       let finalSecret = prevSecret;
       let freshSecret: string | null = null;
-
       if (rotateSecret) {
         finalSecret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
         freshSecret = finalSecret;
       } else if (customSecret) {
         finalSecret = customSecret;
         freshSecret = finalSecret;
-      } else if (!finalSecret && normalizedUrl) {
+      } else if (!finalSecret && nextLiveUrl) {
         finalSecret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
         freshSecret = finalSecret;
       }
 
+      let finalSandboxSecret = prevSandboxSecret;
+      let freshSandboxSecret: string | null = null;
+      if (rotateSandboxSecret) {
+        finalSandboxSecret = `whsec_test_${crypto.randomBytes(22).toString('hex')}`;
+        freshSandboxSecret = finalSandboxSecret;
+      } else if (customSandboxSecret) {
+        finalSandboxSecret = customSandboxSecret;
+        freshSandboxSecret = finalSandboxSecret;
+      } else if (!finalSandboxSecret && nextSandboxUrl) {
+        finalSandboxSecret = `whsec_test_${crypto.randomBytes(22).toString('hex')}`;
+        freshSandboxSecret = finalSandboxSecret;
+      }
+
       await setDoc(secretRef, {
         userId: user.uid,
-        url: normalizedUrl,
+        url: nextLiveUrl,
         secret: finalSecret,
+        sandboxUrl: nextSandboxUrl,
+        sandboxSecret: finalSandboxSecret,
         updatedAt: serverTimestamp(),
       });
 
       const maskedSecret = finalSecret ? maskSecretValue(finalSecret) : null;
-      await setDoc(metaRef, {
-        userId: user.uid,
-        url: normalizedUrl,
-        maskedSecret,
-        secretSavedAt: freshSecret ? serverTimestamp() : prevMeta.secretSavedAt ?? null,
-        updatedAt: serverTimestamp(),
-      });
+      const sandboxMaskedSecret = finalSandboxSecret ? maskSecretValue(finalSandboxSecret) : null;
+
+      await setDoc(
+        metaRef,
+        {
+          userId: user.uid,
+          url: nextLiveUrl,
+          maskedSecret,
+          secretSavedAt: freshSecret ? serverTimestamp() : prevMeta.secretSavedAt ?? null,
+          sandboxUrl: nextSandboxUrl,
+          sandboxMaskedSecret,
+          sandboxSecretSavedAt: freshSandboxSecret
+            ? serverTimestamp()
+            : prevMeta.sandboxSecretSavedAt ?? null,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
 
       res.json({
         ok: true,
-        url: normalizedUrl,
+        url: nextLiveUrl,
         maskedSecret,
         freshSecret,
+        sandboxUrl: nextSandboxUrl,
+        sandboxMaskedSecret,
+        freshSandboxSecret,
         message: 'ডেলিভারি Webhook সেটিংস সংরক্ষিত হয়েছে।',
       });
     } catch {
@@ -1710,6 +2144,8 @@ export function registerPaymentAndApiRoutes(params: {
       return;
     }
 
+    const mode: 'live' | 'sandbox' = req.body?.mode === 'sandbox' ? 'sandbox' : 'live';
+
     try {
       const { db } = await getBackendService();
       const secretSnap = await getDoc(doc(db, 'serverSecrets', `cwh_${user.uid}`));
@@ -1717,50 +2153,131 @@ export function registerPaymentAndApiRoutes(params: {
         res.status(400).json({
           ok: false,
           errorCode: 'NO_WEBHOOK',
-          message: 'আগে একটি Webhook URL সংরক্ষণ করুন।',
+          message:
+            mode === 'sandbox'
+              ? 'আগে একটি স্যান্ডবক্স Webhook URL সংরক্ষণ করুন।'
+              : 'আগে একটি Webhook URL সংরক্ষণ করুন।',
         });
         return;
       }
 
       const data = secretSnap.data();
-      const url = typeof data.url === 'string' ? data.url.trim() : '';
-      const secret = typeof data.secret === 'string' ? data.secret.trim() : '';
-      const check = validateSafeExternalUrl(url);
+      const url =
+        mode === 'sandbox'
+          ? typeof data.sandboxUrl === 'string'
+            ? data.sandboxUrl.trim()
+            : ''
+          : typeof data.url === 'string'
+            ? data.url.trim()
+            : '';
+      const secret =
+        mode === 'sandbox'
+          ? typeof data.sandboxSecret === 'string'
+            ? data.sandboxSecret.trim()
+            : ''
+          : typeof data.secret === 'string'
+            ? data.secret.trim()
+            : '';
+      const check = await assertSafeExternalUrlWithDns(url);
 
       if (!check.valid || !secret) {
         res.status(400).json({
           ok: false,
           errorCode: 'INVALID_WEBHOOK_CONFIG',
-          message: 'সঠিক Webhook URL এবং Secret সংরক্ষিত থাকতে হবে।',
+          message:
+            check.reasonBn ||
+            (mode === 'sandbox'
+              ? 'সঠিক স্যান্ডবক্স Webhook URL এবং Secret সংরক্ষিত থাকতে হবে।'
+              : 'সঠিক Webhook URL এবং Secret সংরক্ষিত থাকতে হবে।'),
         });
         return;
       }
 
-      const testMsgId = `test_${crypto.randomBytes(6).toString('hex')}`;
+      const testMsgId = `${mode === 'sandbox' ? 'sbm_test' : 'test'}_${crypto.randomBytes(6).toString('hex')}`;
+      const eventId = randomDocId('evt');
+      const payload: Record<string, unknown> = {
+        event: 'sms.test',
+        eventId,
+        sandbox: mode === 'sandbox',
+        messageId: testMsgId,
+        to: '01700000001',
+        status: 'delivered',
+        parts: 1,
+        failureReason: null,
+        refunded: false,
+        timestamp: new Date().toISOString(),
+      };
+      const rawBody = JSON.stringify(payload);
+      const maskedSignature = maskWebhookSignaturePreview(signWebhookPayload(rawBody, secret));
+      const requestPreview = sanitizeWebhookBodyPreview(rawBody);
+
+      let measuredDurationMs: number | null = null;
+
       const result = await dispatchSignedWebhookWithRetries({
         url: check.normalized,
         secret,
         maxRetries: 0,
-        payload: {
-          event: 'sms.test',
-          messageId: testMsgId,
-          to: '01700000000',
-          status: 'delivered',
-          parts: 1,
-          failureReason: null,
-          refunded: false,
-          timestamp: new Date().toISOString(),
+        payload,
+        sendFn: async (u, body, hdrs) => {
+          const started = Date.now();
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 8000);
+          try {
+            const response = await fetch(u, {
+              method: 'POST',
+              headers: {
+                ...hdrs,
+                'X-SendX-Event-Id': eventId,
+                ...(mode === 'sandbox' ? { 'X-SendX-Sandbox': 'true' } : {}),
+              },
+              body,
+              signal: controller.signal,
+            });
+            measuredDurationMs = Date.now() - started;
+            return { ok: response.ok, status: response.status };
+          } catch (err) {
+            measuredDurationMs = Date.now() - started;
+            return {
+              ok: false,
+              status: null,
+              error: err instanceof Error ? err.message.slice(0, 160) : 'নেটওয়ার্ক সংযোগ ব্যর্থ',
+            };
+          } finally {
+            clearTimeout(timer);
+          }
         },
         onAttempt: async (attempt) => {
+          const failureInfo = attempt.ok
+            ? { category: null, hintBn: null, hintEn: null }
+            : classifyWebhookFailure({
+                ok: attempt.ok,
+                httpStatus: attempt.httpStatus,
+                errorMessage: attempt.errorMessage,
+              });
           try {
             await setDoc(doc(db, 'customerWebhookLogs', randomDocId('whl')), {
               userId: user.uid,
+              eventId,
               messageId: testMsgId,
               event: 'sms.test',
+              mode,
               url: check.normalized,
+              recipientMasked: maskPhonePreview('01700000001'),
               attempt: attempt.attempt,
               ok: attempt.ok,
               httpStatus: attempt.httpStatus,
+              durationMs: measuredDurationMs,
+              nextRetryAtMs: null,
+              finalState: attempt.ok ? 'delivered' : 'failed',
+              isResend: false,
+              failureCategory: failureInfo.category,
+              failureHintBn: failureInfo.hintBn,
+              failureHintEn: failureInfo.hintEn,
+              maskedSignature,
+              requestPreview,
+              responsePreview: attempt.ok
+                ? `HTTP ${attempt.httpStatus}`
+                : attempt.errorMessage || `HTTP ${attempt.httpStatus ?? '—'}`,
               errorMessage: attempt.errorMessage,
               createdAt: serverTimestamp(),
             });
@@ -1770,15 +2287,52 @@ export function registerPaymentAndApiRoutes(params: {
         },
       });
 
+      let resumedWebhooks = false;
+      if (mode === 'live' && result.delivered) {
+        const usageRef = doc(db, 'customerSandboxUsage', user.uid);
+        const whMetaRef = doc(db, 'customerWebhooks', user.uid);
+        const usageSnap = await getDoc(usageRef);
+        if (usageSnap.exists() && usageSnap.data().webhooksPaused === true) {
+          resumedWebhooks = true;
+        }
+        await Promise.all([
+          setDoc(
+            usageRef,
+            {
+              userId: user.uid,
+              webhooksPaused: false,
+              pausedReasonBn: null,
+              consecutiveWebhookFailures: 0,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          ),
+          setDoc(
+            whMetaRef,
+            {
+              userId: user.uid,
+              webhooksPaused: false,
+              pausedReasonBn: null,
+              consecutiveFailures: 0,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          ),
+        ]).catch(() => {});
+      }
+
       const first = result.attempts[0];
       res.json({
         ok: result.delivered,
         delivered: result.delivered,
+        mode,
+        resumedWebhooks,
         httpStatus: first?.httpStatus ?? null,
+        durationMs: measuredDurationMs,
         errorMessage: first?.errorMessage ?? null,
         messageBn: result.delivered
-          ? `টেস্ট Webhook সফলভাবে পৌঁছেছে (HTTP ${first?.httpStatus})।`
-          : `টেস্ট Webhook ব্যর্থ হয়েছে: ${first?.errorMessage || 'সার্ভার সাড়া দেয়নি'}।`,
+          ? `${mode === 'sandbox' ? 'স্যান্ডবক্স ' : ''}টেস্ট Webhook সফলভাবে পৌঁছেছে (HTTP ${first?.httpStatus})।${resumedWebhooks ? ' স্থগিত থাকা লাইভ Webhook পুনরায় সচল হয়েছে।' : ''}`
+          : `${mode === 'sandbox' ? 'স্যান্ডবক্স ' : ''}টেস্ট Webhook ব্যর্থ হয়েছে: ${first?.errorMessage || 'সার্ভার সাড়া দেয়নি'}।`,
       });
     } catch {
       res.status(500).json({
@@ -1790,14 +2344,28 @@ export function registerPaymentAndApiRoutes(params: {
   });
 
   // ---------------------------------------------------------------------------
-  // G. CUSTOMER SEND API v1 (Bearer API Key Auth)
+  // G. CUSTOMER SEND API v1 (Bearer API Key Auth — Live + Sandbox Isolated)
   // ---------------------------------------------------------------------------
   app.get('/api/v1/balance', async (req, res) => {
     const ctx = await authenticateCustomerApiKey(req, res);
     if (!ctx) return;
 
+    if (ctx.mode === 'sandbox') {
+      res.json({
+        ok: true,
+        sandbox: true,
+        smsBalance: SANDBOX_FIXED_BALANCE,
+        planName: 'Sandbox Test Mode',
+        isActive: Boolean(ctx.userData.isActive),
+        totalSent: 0,
+        totalPending: 0,
+      });
+      return;
+    }
+
     res.json({
       ok: true,
+      sandbox: false,
       smsBalance: Number(ctx.userData.smsBalance || 0),
       planName: ctx.userData.planName ?? null,
       isActive: Boolean(ctx.userData.isActive),
@@ -1817,6 +2385,85 @@ export function registerPaymentAndApiRoutes(params: {
     }
 
     try {
+      if (ctx.mode === 'sandbox') {
+        const msgSnap = await getDoc(doc(ctx.db, 'sandboxMessages', msgId));
+        if (!msgSnap.exists() || msgSnap.data().userId !== ctx.userId) {
+          res.status(404).json({
+            ok: false,
+            errorCode: 'MESSAGE_NOT_FOUND',
+            message: 'স্যান্ডবক্সে এই ID-এর কোনো টেস্ট SMS পাওয়া যায়নি।',
+          });
+          return;
+        }
+        const m = msgSnap.data();
+        const createdAtMs = toMillisSafe(m.createdAt) ?? Date.now();
+        const rawStoredStatus = String(m.status || 'pending');
+        const storedStatus: 'pending' | 'sent' | 'delivered' | 'failed' =
+          rawStoredStatus === 'sent' ||
+          rawStoredStatus === 'delivered' ||
+          rawStoredStatus === 'failed'
+            ? rawStoredStatus
+            : 'pending';
+        const testScenario: 'always_delivered' | 'always_failed' | 'normal_simulated' =
+          m.testScenario === 'always_failed' || m.testBehavior === 'always_failed'
+            ? 'always_failed'
+            : m.testScenario === 'normal_simulated'
+              ? 'normal_simulated'
+              : 'always_delivered';
+        const resolved = resolveEffectiveSandboxStatus({
+          storedStatus,
+          testScenario,
+          createdAtMs,
+          nowMs: Date.now(),
+        });
+        const effectiveStatus = resolved.status;
+
+        if (m.status !== effectiveStatus) {
+          const patch: Record<string, unknown> = {
+            status: effectiveStatus,
+            updatedAt: serverTimestamp(),
+          };
+          if (effectiveStatus === 'sent' && !m.sentAt) {
+            patch.sentAt = serverTimestamp();
+          }
+          if (effectiveStatus === 'delivered' && !m.deliveredAt) {
+            patch.deliveredAt = serverTimestamp();
+          }
+          if (effectiveStatus === 'failed' && !m.failedAt) {
+            patch.failedAt = serverTimestamp();
+            patch.failureReason = resolved.failureReason;
+          }
+          await updateDoc(msgSnap.ref, patch).catch(() => {});
+        }
+
+        res.json({
+          ok: true,
+          sandbox: true,
+          message: {
+            id: msgSnap.id,
+            to: String(m.recipient),
+            status: effectiveStatus,
+            parts: Number(m.parts || 1),
+            encoding: String(m.encoding || 'gsm'),
+            priority: String(m.priority || 'normal'),
+            smsType: String(m.smsType || 'alert'),
+            websiteName: m.websiteName ?? null,
+            failureReason:
+              effectiveStatus === 'failed'
+                ? m.failureReason ?? resolved.failureReason ?? 'Sandbox simulated failure (01700000002)'
+                : null,
+            refunded: false,
+            createdAt: toIsoSafe(m.createdAt),
+            sentAt: effectiveStatus !== 'pending' ? (toIsoSafe(m.sentAt) ?? new Date().toISOString()) : null,
+            deliveredAt:
+              effectiveStatus === 'delivered' ? (toIsoSafe(m.deliveredAt) ?? new Date().toISOString()) : null,
+            failedAt:
+              effectiveStatus === 'failed' ? (toIsoSafe(m.failedAt) ?? new Date().toISOString()) : null,
+          },
+        });
+        return;
+      }
+
       const msgSnap = await getDoc(doc(ctx.db, 'messages', msgId));
       if (!msgSnap.exists() || msgSnap.data().userId !== ctx.userId) {
         res.status(404).json({
@@ -1830,6 +2477,7 @@ export function registerPaymentAndApiRoutes(params: {
       const m = msgSnap.data();
       res.json({
         ok: true,
+        sandbox: false,
         message: {
           id: msgSnap.id,
           to: String(m.recipient),
@@ -1855,6 +2503,66 @@ export function registerPaymentAndApiRoutes(params: {
       });
     }
   });
+
+  function scheduleSandboxMessageLifecycle(params: {
+    db: Firestore;
+    userId: string;
+    messageId: string;
+    to: string;
+    parts: number;
+    behavior: 'always_delivered' | 'always_failed';
+  }) {
+    const { db, userId, messageId, to, parts, behavior } = params;
+    const msgRef = doc(db, 'sandboxMessages', messageId);
+
+    setTimeout(() => {
+      void updateDoc(msgRef, {
+        status: 'sent',
+        sentAtMs: Date.now(),
+        sentAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }, 1500);
+
+    setTimeout(() => {
+      void (async () => {
+        const finalStatus = behavior === 'always_failed' ? 'failed' : 'delivered';
+        const failureReason =
+          finalStatus === 'failed'
+            ? 'স্যান্ডবক্স টেস্ট নম্বর 01700000002 — সিমুলেটেড ডেলিভারি ব্যর্থ'
+            : null;
+        try {
+          const snap = await getDoc(msgRef);
+          if (!snap.exists()) return;
+          const alreadyFired = Boolean(snap.data().webhookFired);
+          const nowTs = Date.now();
+          await updateDoc(msgRef, {
+            status: finalStatus,
+            ...(finalStatus === 'delivered'
+              ? { deliveredAt: serverTimestamp(), deliveredAtMs: nowTs }
+              : { failedAt: serverTimestamp(), failedAtMs: nowTs, failureReason }),
+            webhookDispatched: true,
+            webhookFired: true,
+            updatedAt: serverTimestamp(),
+          });
+          if (!alreadyFired) {
+            await dispatchCustomerDeliveryWebhook(getBackendService, {
+              userId,
+              messageId,
+              to,
+              status: finalStatus,
+              parts,
+              failureReason,
+              refunded: false,
+              mode: 'sandbox',
+            });
+          }
+        } catch {
+          // Non-fatal simulation update
+        }
+      })();
+    }, 3500);
+  }
 
   app.post('/api/v1/sms/send', async (req, res) => {
     const ctx = await authenticateCustomerApiKey(req, res);
@@ -1900,6 +2608,133 @@ export function registerPaymentAndApiRoutes(params: {
     }
 
     const { smsType, priority } = resolveSmsPriority(req.body?.type);
+
+    // SANDBOX ISOLATED EXECUTION PATH — never touches wallets, messages, simStock, or real balance
+    if (ctx.mode === 'sandbox') {
+      const testScenario = classifySandboxTestNumber(phoneCheck.normalized);
+      if (testScenario === 'invalid_number') {
+        res.status(400).json({
+          ok: false,
+          sandbox: true,
+          errorCode: 'SANDBOX_INVALID_TEST_NUMBER',
+          message:
+            'স্যান্ডবক্স টেস্ট নম্বর 01700000003 সবসময় HTTP 400 ত্রুটি ফেরত দেয় — এরর হ্যান্ডলিং পরীক্ষার জন্য।',
+        });
+        return;
+      }
+
+      try {
+        let resolvedWebsiteId: string | null = null;
+        let resolvedWebsiteName: string | null = null;
+        if (websiteIdRaw && /^[a-zA-Z0-9_-]{1,128}$/.test(websiteIdRaw)) {
+          const wSnap = await getDoc(doc(ctx.db, 'websites', websiteIdRaw));
+          if (wSnap.exists() && wSnap.data().userId === ctx.userId) {
+            resolvedWebsiteId = wSnap.id;
+            resolvedWebsiteName = String(wSnap.data().name);
+          }
+        }
+
+        const idemDocId = idemRaw
+          ? `sbidm_${sha256Hex(`${ctx.userId}:sandbox_send:${idemRaw}`).slice(0, 48)}`
+          : null;
+        const idemRef = idemDocId ? doc(ctx.db, 'apiIdempotency', idemDocId) : null;
+        if (idemRef) {
+          const existingIdem = await getDoc(idemRef);
+          if (existingIdem.exists()) {
+            res.status(200).json({
+              ...(existingIdem.data().response as Record<string, unknown>),
+              idempotent: true,
+            });
+            return;
+          }
+        }
+
+        const sbmId = randomDocId('sbm');
+        const behavior: 'always_delivered' | 'always_failed' =
+          testScenario === 'always_failed' ? 'always_failed' : 'always_delivered';
+
+        const payload: Record<string, unknown> = {
+          ok: true,
+          sandbox: true,
+          messageId: sbmId,
+          to: phoneCheck.normalized,
+          status: 'pending',
+          testScenario,
+          parts: analysis.parts,
+          encoding: analysis.encoding,
+          smsType,
+          priority,
+          balanceAfter: SANDBOX_FIXED_BALANCE,
+        };
+
+        await Promise.all([
+          setDoc(doc(ctx.db, 'sandboxMessages', sbmId), {
+            userId: ctx.userId,
+            websiteId: resolvedWebsiteId,
+            websiteName: resolvedWebsiteName,
+            recipient: phoneCheck.normalized,
+            text: messageRaw,
+            encoding: analysis.encoding,
+            charCount: analysis.charCount,
+            parts: analysis.parts,
+            smsType,
+            priority,
+            status: 'pending',
+            testScenario,
+            testBehavior: behavior,
+            failureReason: null,
+            webhookDispatched: false,
+            webhookFired: false,
+            createdAtMs: Date.now(),
+            createdAt: serverTimestamp(),
+            sentAtMs: null,
+            deliveredAtMs: null,
+            failedAtMs: null,
+            sentAt: null,
+            deliveredAt: null,
+            failedAt: null,
+          }),
+          setDoc(
+            doc(ctx.db, 'customerSandboxUsage', ctx.userId),
+            {
+              userId: ctx.userId,
+              sandboxCallsTotal: increment(1),
+              sandboxLastCallAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          ),
+          ...(idemRef
+            ? [
+                setDoc(idemRef, {
+                  userId: ctx.userId,
+                  response: payload,
+                  createdAt: serverTimestamp(),
+                }),
+              ]
+            : []),
+        ]);
+
+        scheduleSandboxMessageLifecycle({
+          db: ctx.db,
+          userId: ctx.userId,
+          messageId: sbmId,
+          to: phoneCheck.normalized,
+          parts: analysis.parts,
+          behavior,
+        });
+
+        res.status(201).json(payload);
+      } catch {
+        res.status(500).json({
+          ok: false,
+          sandbox: true,
+          errorCode: 'SANDBOX_SEND_FAILED',
+          message: 'স্যান্ডবক্স টেস্ট SMS তৈরি করতে সমস্যা হয়েছে।',
+        });
+      }
+      return;
+    }
 
     try {
       const singleUserGate = await evaluateSingleUserSendOnServer(
@@ -2217,6 +3052,153 @@ export function registerPaymentAndApiRoutes(params: {
       req.header('Idempotency-Key') ||
       (typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey : '')
     ).trim();
+
+    // SANDBOX BULK ISOLATION PATH
+    if (ctx.mode === 'sandbox') {
+      const invalidSandboxNums = recipientCheck.uniqueRecipients.filter(
+        (num) => classifySandboxTestNumber(num) === 'invalid_number'
+      );
+      if (invalidSandboxNums.length > 0) {
+        res.status(400).json({
+          ok: false,
+          sandbox: true,
+          errorCode: 'SANDBOX_INVALID_TEST_NUMBER',
+          message:
+            'প্রাপক তালিকায় অবৈধ স্যান্ডবক্স টেস্ট নম্বর (01700000003) রয়েছে — কোনো টেস্ট SMS কিউ হয়নি।',
+          invalidRecipients: invalidSandboxNums,
+        });
+        return;
+      }
+
+      try {
+        let resolvedWebsiteId: string | null = null;
+        let resolvedWebsiteName: string | null = null;
+        if (websiteIdRaw && /^[a-zA-Z0-9_-]{1,128}$/.test(websiteIdRaw)) {
+          const wSnap = await getDoc(doc(ctx.db, 'websites', websiteIdRaw));
+          if (wSnap.exists() && wSnap.data().userId === ctx.userId) {
+            resolvedWebsiteId = wSnap.id;
+            resolvedWebsiteName = String(wSnap.data().name);
+          }
+        }
+
+        const idemDocId = idemRaw
+          ? `sbidm_${sha256Hex(`${ctx.userId}:sandbox_bulk:${idemRaw}`).slice(0, 48)}`
+          : null;
+        const idemRef = idemDocId ? doc(ctx.db, 'apiIdempotency', idemDocId) : null;
+        if (idemRef) {
+          const existingIdem = await getDoc(idemRef);
+          if (existingIdem.exists()) {
+            res.status(200).json({
+              ...(existingIdem.data().response as Record<string, unknown>),
+              idempotent: true,
+            });
+            return;
+          }
+        }
+
+        const messageIds = recipientCheck.uniqueRecipients.map(() => randomDocId('sbm'));
+        const payload: Record<string, unknown> = {
+          ok: true,
+          sandbox: true,
+          queuedCount: recipientCheck.uniqueRecipients.length,
+          duplicatesRemoved: recipientCheck.duplicatesRemoved,
+          partsPerMessage: cost.parts,
+          totalParts: cost.totalParts,
+          encoding: cost.encoding,
+          smsType,
+          priority,
+          balanceAfter: SANDBOX_FIXED_BALANCE,
+          messageIds,
+        };
+
+        const CHUNK_SIZE = 200;
+        for (let i = 0; i < recipientCheck.uniqueRecipients.length; i += CHUNK_SIZE) {
+          const batch = writeBatch(ctx.db);
+          const slice = recipientCheck.uniqueRecipients.slice(i, i + CHUNK_SIZE);
+          for (let j = 0; j < slice.length; j += 1) {
+            const idx = i + j;
+            const recPhone = slice[j];
+            const testScenario = classifySandboxTestNumber(recPhone);
+            const behavior: 'always_delivered' | 'always_failed' =
+              testScenario === 'always_failed' ? 'always_failed' : 'always_delivered';
+            batch.set(doc(ctx.db, 'sandboxMessages', messageIds[idx]), {
+              userId: ctx.userId,
+              websiteId: resolvedWebsiteId,
+              websiteName: resolvedWebsiteName,
+              recipient: recPhone,
+              text: messageRaw,
+              encoding: cost.encoding,
+              charCount: cost.charCount,
+              parts: cost.parts,
+              smsType,
+              priority,
+              status: 'pending',
+              testScenario,
+              testBehavior: behavior,
+              failureReason: null,
+              webhookDispatched: false,
+              webhookFired: false,
+              createdAtMs: Date.now(),
+              createdAt: serverTimestamp(),
+              sentAtMs: null,
+              deliveredAtMs: null,
+              failedAtMs: null,
+              sentAt: null,
+              deliveredAt: null,
+              failedAt: null,
+            });
+          }
+          await batch.commit();
+        }
+
+        await Promise.all([
+          setDoc(
+            doc(ctx.db, 'customerSandboxUsage', ctx.userId),
+            {
+              userId: ctx.userId,
+              sandboxCallsTotal: increment(1),
+              sandboxLastCallAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          ),
+          ...(idemRef
+            ? [
+                setDoc(idemRef, {
+                  userId: ctx.userId,
+                  response: payload,
+                  createdAt: serverTimestamp(),
+                }),
+              ]
+            : []),
+        ]);
+
+        recipientCheck.uniqueRecipients.slice(0, 15).forEach((recPhone, idx) => {
+          const behavior: 'always_delivered' | 'always_failed' =
+            classifySandboxTestNumber(recPhone) === 'always_failed'
+              ? 'always_failed'
+              : 'always_delivered';
+          scheduleSandboxMessageLifecycle({
+            db: ctx.db,
+            userId: ctx.userId,
+            messageId: messageIds[idx],
+            to: recPhone,
+            parts: cost.parts,
+            behavior,
+          });
+        });
+
+        res.status(201).json(payload);
+      } catch {
+        res.status(500).json({
+          ok: false,
+          sandbox: true,
+          errorCode: 'SANDBOX_BULK_FAILED',
+          message: 'স্যান্ডবক্স বাল্ক SMS তৈরি করতে সমস্যা হয়েছে।',
+        });
+      }
+      return;
+    }
 
     try {
       const singleUserGate = await evaluateSingleUserSendOnServer(

@@ -163,6 +163,16 @@ export async function ensureOrBootstrapUserProfile(
   const userRef = doc(db, 'users', uid);
   const existingSnap = await getDoc(userRef);
   if (existingSnap.exists()) {
+    const cleanExistingEmail = (fbUser.email || '').trim().toLowerCase();
+    const { tenantId: currentTid } = getActiveTenantRequestContext();
+    const isVerifiedOwnerExisting =
+      !currentTid &&
+      (cleanExistingEmail === OWNER_EMAIL.trim().toLowerCase() ||
+        (cleanExistingEmail === PROJECT_OWNER_GOOGLE_EMAIL.trim().toLowerCase() &&
+          fbUser.emailVerified));
+    if (isVerifiedOwnerExisting) {
+      void seedInitialAdminDataIfEmpty().catch(() => {});
+    }
     return existingSnap.data() as UserProfile;
   }
 
@@ -320,12 +330,14 @@ export async function loginOnlyCredentials(email: string, password: string): Pro
 
 export async function loginWithGoogle(): Promise<void> {
   const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
   const cred = await signInWithPopup(auth, provider);
   await ensureOrBootstrapUserProfile(cred.user);
 }
 
 export async function loginGoogleOnly(): Promise<User> {
   const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
   const cred = await signInWithPopup(auth, provider);
   return cred.user;
 }

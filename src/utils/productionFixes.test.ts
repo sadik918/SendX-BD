@@ -17,9 +17,11 @@ import {
   readApiJson,
 } from '../config/apiConfig';
 import {
+  evaluateAccountLinkState,
   evaluatePasswordStrength,
   isValidEmailAddress,
   validateAdminAuthForm,
+  validateLinkPasswordForm,
   validateMerchantAuthForm,
   validateOptionalBdPhone,
 } from './authFormRules';
@@ -397,5 +399,45 @@ test('browser pairing QR generation produces a valid PNG data URL from Worker qr
   assert.ok(dataUrl.startsWith('data:image/png;base64,'));
   assert.ok(dataUrl.length > 200);
 });
+
+test('evaluateAccountLinkState and validateLinkPasswordForm enforce same-account Email+Google linking rules', () => {
+  assert.deepEqual(evaluateAccountLinkState(['google.com']), {
+    hasPassword: false,
+    hasGoogle: true,
+    bothLinked: false,
+  });
+  assert.deepEqual(evaluateAccountLinkState(['password']), {
+    hasPassword: true,
+    hasGoogle: false,
+    bothLinked: false,
+  });
+  assert.deepEqual(evaluateAccountLinkState(['google.com', 'password']), {
+    hasPassword: true,
+    hasGoogle: true,
+    bothLinked: true,
+  });
+
+  assert.equal(
+    validateLinkPasswordForm({ newPassword: '123', confirmPassword: '123', language: 'bn' }).valid,
+    false
+  );
+  assert.equal(
+    validateLinkPasswordForm({
+      newPassword: 'Password1!',
+      confirmPassword: 'Password2!',
+      language: 'en',
+    }).error,
+    'Passwords do not match.'
+  );
+  assert.equal(
+    validateLinkPasswordForm({
+      newPassword: 'Password1!',
+      confirmPassword: 'Password1!',
+      language: 'bn',
+    }).valid,
+    true
+  );
+});
+
 
 

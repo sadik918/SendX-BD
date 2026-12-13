@@ -70,6 +70,14 @@ export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): stri
       : 'এই ইমেইল দিয়ে আগেই একটি অ্যাকাউন্ট খোলা আছে। অনুগ্রহ করে লগইন করুন।';
   }
   if (
+    code === 'auth/account-exists-with-different-credential' ||
+    code === 'auth/credential-already-in-use'
+  ) {
+    return isEn
+      ? 'This email is already linked to another sign-in method. Sign in with your existing method first, then link Google or Password from Security settings.'
+      : 'এই ইমেইলটি অন্য লগইন পদ্ধতিতে যুক্ত আছে। আগে সেই পদ্ধতিতে লগইন করে নিরাপত্তা সেটিংস থেকে Google বা পাসওয়ার্ড লিংক করুন।';
+  }
+  if (
     code === 'auth/invalid-credential' ||
     code === 'auth/wrong-password' ||
     code === 'auth/user-not-found'

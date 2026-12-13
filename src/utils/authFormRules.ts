@@ -162,3 +162,59 @@ export function validateAdminAuthForm(params: {
   };
 }
 
+export interface LinkedProviderState {
+  hasPassword: boolean;
+  hasGoogle: boolean;
+  bothLinked: boolean;
+}
+
+export function evaluateAccountLinkState(providerIds: readonly string[]): LinkedProviderState {
+  const normalized = new Set(providerIds.map((id) => (id || '').trim().toLowerCase()));
+  const hasPassword = normalized.has('password');
+  const hasGoogle = normalized.has('google.com');
+  return {
+    hasPassword,
+    hasGoogle,
+    bothLinked: hasPassword && hasGoogle,
+  };
+}
+
+export function validateLinkPasswordForm(params: {
+  newPassword: string;
+  confirmPassword: string;
+  language: 'bn' | 'en';
+}): { valid: boolean; error: string | null } {
+  const { newPassword, confirmPassword, language } = params;
+  const isEn = language === 'en';
+  if (!newPassword) {
+    return {
+      valid: false,
+      error: isEn ? 'Please enter a new password.' : 'নতুন পাসওয়ার্ড লিখুন।',
+    };
+  }
+  if (newPassword.length < 6) {
+    return {
+      valid: false,
+      error: isEn
+        ? 'Password must be at least 6 characters.'
+        : 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।',
+    };
+  }
+  if (newPassword.length > 128) {
+    return {
+      valid: false,
+      error: isEn
+        ? 'Password is too long (max 128 characters).'
+        : 'পাসওয়ার্ড সর্বোচ্চ ১২৮ অক্ষরের হতে পারে।',
+    };
+  }
+  if (newPassword !== confirmPassword) {
+    return {
+      valid: false,
+      error: isEn ? 'Passwords do not match.' : 'দুটি পাসওয়ার্ড মেলেনি।',
+    };
+  }
+  return { valid: true, error: null };
+}
+
+

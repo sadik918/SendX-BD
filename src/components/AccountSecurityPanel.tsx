@@ -4,8 +4,11 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   KeyRound,
   Laptop,
+  Link2,
   LogOut,
   ShieldAlert,
   ShieldCheck,
@@ -19,11 +22,15 @@ import {
   fetch2faStatusApi,
   fetchActiveSessionsApi,
   fetchMyDeletionRequestApi,
+  getLinkedAuthProviders,
+  linkGoogleToCurrentUser,
+  linkPasswordToCurrentUser,
   revokeSessionApi,
   start2faSetupApi,
   submitMyDeletionRequestApi,
 } from '../services/prompt11Service';
 import type { DataDeletionRequestRecord, UserSessionRecord } from '../types/models';
+import { validateLinkPasswordForm, type LinkedProviderState } from '../utils/authFormRules';
 import { formatNumber } from '../utils/smsUtils';
 import { useOffline } from './OfflineContext';
 import { usePreferences } from './PreferencesContext';
@@ -43,11 +50,20 @@ export function AccountSecurityPanel({
   onLogoutAllDevices,
   isSingleUser = false,
 }: AccountSecurityPanelProps) {
-  const { tr } = usePreferences();
+  const { language, tr } = usePreferences();
   const { isOnline, getBlockedMessage } = useOffline();
 
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Linked Sign-In Methods (Email/Password + Google on the exact same Firebase UID)
+  const [linkedProviders, setLinkedProviders] = useState<LinkedProviderState>(() =>
+    getLinkedAuthProviders()
+  );
+  const [showLinkPwdForm, setShowLinkPwdForm] = useState(false);
+  const [linkNewPassword, setLinkNewPassword] = useState('');
+  const [linkConfirmPassword, setLinkConfirmPassword] = useState('');
+  const [showLinkPasswordText, setShowLinkPasswordText] = useState(false);
 
   // Active Sessions
   const [sessions, setSessions] = useState<UserSessionRecord[]>([]);
@@ -79,6 +95,7 @@ export function AccountSecurityPanel({
 
   const loadData = async () => {
     setSessionsLoading(true);
+    setLinkedProviders(getLinkedAuthProviders());
     try {
       const [sRes, faRes] = await Promise.all([
         fetchActiveSessionsApi().catch(() => ({
@@ -124,6 +141,61 @@ export function AccountSecurityPanel({
       await loadData();
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : 'সেশন বাতিল করা যায়নি।' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLinkPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isOnline) {
+      setNotice({ ok: false, text: getBlockedMessage() });
+      return;
+    }
+    const validation = validateLinkPasswordForm({
+      newPassword: linkNewPassword,
+      confirmPassword: linkConfirmPassword,
+      language,
+    });
+    if (!validation.valid) {
+      setNotice({ ok: false, text: validation.error || 'সঠিক পাসওয়ার্ড দিন।' });
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const msg = await linkPasswordToCurrentUser(linkNewPassword, language);
+      setLinkNewPassword('');
+      setLinkConfirmPassword('');
+      setShowLinkPwdForm(false);
+      setLinkedProviders(getLinkedAuthProviders());
+      setNotice({ ok: true, text: msg });
+    } catch (err) {
+      setNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'পাসওয়ার্ড যুক্ত করা যায়নি।',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLinkGoogle = async () => {
+    if (!isOnline) {
+      setNotice({ ok: false, text: getBlockedMessage() });
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const msg = await linkGoogleToCurrentUser(language);
+      setLinkedProviders(getLinkedAuthProviders());
+      setNotice({ ok: true, text: msg });
+    } catch (err) {
+      setNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Google অ্যাকাউন্ট যুক্ত করা যায়নি।',
+      });
     } finally {
       setBusy(false);
     }
@@ -445,7 +517,162 @@ export function AccountSecurityPanel({
         )}
       </div>
 
-      {/* 2. Password Change & Logout All */}
+      {/* 2. Linked Sign-In Methods (Email/Password + Google on Same Account) */}
+      <div
+        className="rounded-2xl bg-[#FAF6F0] border border-[#E8E2D9] p-4 space-y-3"
+        data-testid="linked-providers-card"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Link2 className="w-4 h-4 brand-text shrink-0" />
+            <h3 className="text-sm font-bold text-[#122622]">
+              {tr('লগইন পদ্ধতি ও একই অ্যাকাউন্ট লিংক', 'Linked Sign-In Methods')}
+            </h3>
+          </div>
+          {linkedProviders.bothLinked && (
+            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#ECF7F4] text-[#0A5247] border border-[#B8E2D7]">
+              {tr('দুটিই যুক্ত আছে', 'Both Linked')}
+            </span>
+          )}
+        </div>
+
+        <p className="text-xs text-[#4E5E59] leading-relaxed">
+          {linkedProviders.bothLinked
+            ? tr(
+                'ইমেইল ও পাসওয়ার্ড এবং Google — দুটিই এই একই অ্যাকাউন্টে যুক্ত আছে। যেকোনো পদ্ধতিতে লগইন করলে এই একই অ্যাকাউন্ট খুলবে।',
+                'Both Email/Password and Google are linked to this exact account. Signing in with either method opens the same account.'
+              )
+            : tr(
+                'ইমেইল+পাসওয়ার্ড এবং একই Gmail দিয়ে Continue with Google — দুটিই যুক্ত রাখলে যেভাবেই লগইন করুন, একই অ্যাকাউন্ট খুলবে।',
+                'Link both Email/Password and Google to this account so signing in with either method always opens the exact same account.'
+              )}
+        </p>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+          <div className="rounded-xl bg-white border border-[#E8E2D9] px-3 py-2.5 flex items-center justify-between gap-2">
+            <span className="font-semibold text-[#122622]">
+              {tr('ইমেইল ও পাসওয়ার্ড', 'Email & Password')}
+            </span>
+            <span
+              className={`font-bold ${
+                linkedProviders.hasPassword ? 'text-[#0E6B5C]' : 'text-[#8A5A00]'
+              }`}
+            >
+              {linkedProviders.hasPassword
+                ? tr('যুক্ত আছে', 'Connected')
+                : tr('সেট করা নেই', 'Not set')}
+            </span>
+          </div>
+          <div className="rounded-xl bg-white border border-[#E8E2D9] px-3 py-2.5 flex items-center justify-between gap-2">
+            <span className="font-semibold text-[#122622]">
+              {tr('Google অ্যাকাউন্ট', 'Google Sign-In')}
+            </span>
+            <span
+              className={`font-bold ${
+                linkedProviders.hasGoogle ? 'text-[#0E6B5C]' : 'text-[#8A5A00]'
+              }`}
+            >
+              {linkedProviders.hasGoogle
+                ? tr('যুক্ত আছে', 'Connected')
+                : tr('যুক্ত নেই', 'Not linked')}
+            </span>
+          </div>
+        </div>
+
+        {(!linkedProviders.hasPassword || !linkedProviders.hasGoogle) && (
+          <div className="flex flex-wrap gap-2">
+            {!linkedProviders.hasPassword && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setShowLinkPwdForm((v) => !v)}
+                data-testid="link-password-toggle-btn"
+                className="min-h-[40px] px-3.5 py-2 rounded-xl brand-bg text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {tr('পাসওয়ার্ড সেট করুন (একই অ্যাকাউন্টে)', 'Set Password for This Account')}
+              </button>
+            )}
+            {!linkedProviders.hasGoogle && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleLinkGoogle()}
+                data-testid="link-google-btn"
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#F5EFE6] cursor-pointer disabled:opacity-60"
+              >
+                {tr('Google অ্যাকাউন্ট লিংক করুন', 'Link Google Account')}
+              </button>
+            )}
+          </div>
+        )}
+
+        {showLinkPwdForm && !linkedProviders.hasPassword && (
+          <form
+            onSubmit={handleLinkPassword}
+            className="rounded-xl bg-white border border-[#E8E2D9] p-3.5 space-y-2.5"
+          >
+            <p className="text-xs text-[#4E5E59]">
+              {tr(
+                `${userEmail} অ্যাকাউন্টের জন্য পাসওয়ার্ড সেট করুন — এরপর ইমেইল+পাসওয়ার্ড এবং Google দুটিতেই এই একই অ্যাকাউন্ট খুলবে।`,
+                `Set a password for ${userEmail} so both Email/Password and Google open this exact same account.`
+              )}
+            </p>
+            <div className="relative">
+              <input
+                type={showLinkPasswordText ? 'text' : 'password'}
+                value={linkNewPassword}
+                onChange={(e) => setLinkNewPassword(e.target.value)}
+                placeholder={tr('নতুন পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)', 'New password (min 6 characters)')}
+                minLength={6}
+                maxLength={128}
+                required
+                className="w-full min-h-[40px] pl-3 pr-10 py-2 rounded-xl border border-[#D8D1C5] text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => setShowLinkPasswordText((v) => !v)}
+                aria-label={tr('পাসওয়ার্ড দেখুন/লুকান', 'Toggle password visibility')}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center text-[#5A6A65] cursor-pointer"
+              >
+                {showLinkPasswordText ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            <input
+              type={showLinkPasswordText ? 'text' : 'password'}
+              value={linkConfirmPassword}
+              onChange={(e) => setLinkConfirmPassword(e.target.value)}
+              placeholder={tr('পাসওয়ার্ড পুনরায় লিখুন', 'Confirm password')}
+              minLength={6}
+              maxLength={128}
+              required
+              className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-[#D8D1C5] text-xs"
+            />
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                disabled={busy}
+                data-testid="link-password-submit-btn"
+                className="min-h-[38px] px-4 py-1.5 rounded-xl brand-bg text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {tr('পাসওয়ার্ড যুক্ত করুন', 'Save & Link Password')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLinkPwdForm(false);
+                  setLinkNewPassword('');
+                  setLinkConfirmPassword('');
+                }}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#5A6A65] cursor-pointer"
+              >
+                {tr('বাতিল', 'Cancel')}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      {/* 3. Password Change & Logout All */}
       <div className="rounded-2xl bg-[#FAF6F0] border border-[#E8E2D9] p-4 space-y-3">
         <div className="flex items-center gap-2">
           <KeyRound className="w-4 h-4 brand-text shrink-0" />
@@ -457,14 +684,16 @@ export function AccountSecurityPanel({
         </div>
 
         <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => setShowPwdForm((v) => !v)}
-            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white border border-[#D8D1C5] text-xs font-semibold text-[#122622] cursor-pointer"
-          >
-            পাসওয়ার্ড পরিবর্তন করুন
-          </button>
+          {linkedProviders.hasPassword && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setShowPwdForm((v) => !v)}
+              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white border border-[#D8D1C5] text-xs font-semibold text-[#122622] cursor-pointer"
+            >
+              পাসওয়ার্ড পরিবর্তন করুন
+            </button>
+          )}
           <button
             type="button"
             disabled={busy}
@@ -485,7 +714,7 @@ export function AccountSecurityPanel({
           </button>
         </div>
 
-        {showPwdForm && (
+        {showPwdForm && linkedProviders.hasPassword && (
           <form onSubmit={handleChangePassword} className="rounded-xl bg-white border border-[#E8E2D9] p-3.5 space-y-2.5">
             <p className="text-xs text-[#5A6A65]">
               পাসওয়ার্ড পরিবর্তন করলে এই ডিভাইস ছাড়া অন্যান্য সব ডিভাইসের সেশন স্বয়ংক্রিয়ভাবে বন্ধ হয়ে যাবে।

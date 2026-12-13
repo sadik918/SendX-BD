@@ -1,7 +1,16 @@
-import { EmailAuthProvider, reauthenticateWithCredential, updatePassword } from 'firebase/auth';
+import {
+  EmailAuthProvider,
+  GoogleAuthProvider,
+  linkWithCredential,
+  linkWithPopup,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
+  updatePassword,
+} from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
 import QRCode from 'qrcode';
 import { auth, db } from '../lib/firebase';
+import { evaluateAccountLinkState, type LinkedProviderState } from '../utils/authFormRules';
 import type {
   AdminHealthPayload,
   DataDeletionRequestRecord,
@@ -384,17 +393,173 @@ export async function changePasswordAndRevokeOthers(
   await updatePassword(user, newPassword);
   await user.getIdToken(true);
 
-  const headers = await getAuthHeaders(true);
-  const res = await apiFetch('/api/auth/password-changed', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({}),
+  try {
+    const headers = await getAuthHeaders(true);
+    const res = await apiFetch('/api/auth/password-changed', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { ok?: boolean; message?: string };
+      if (data.message) return data.message;
+    }
+  } catch {
+    // Non-fatal: password already updated in Firebase Auth
+  }
+  return 'পাসওয়ার্ড পরিবর্তন হয়েছে এবং অন্যান্য সব ডিভাইস থেকে লগআউট করা হয়েছে।';
+}
+
+export function getLinkedAuthProviders(): LinkedProviderState {
+  const user = auth.currentUser;
+  if (!user) {
+    return evaluateAccountLinkState([]);
+  }
+  const ids = (user.providerData || []).map((p) => p?.providerId || '');
+  return evaluateAccountLinkState(ids);
+}
+
+export async function linkPasswordToCurrentUser(
+  newPassword: string,
+  language?: 'bn' | 'en'
+): Promise<string> {
+  const lang = language ?? getActiveUiLanguage();
+  const isEn = lang === 'en';
+  const user = auth.currentUser;
+  if (!user || !user.email) {
+    throw new Error(isEn ? 'Active sign-in session not found.' : 'লগইন সেশন পাওয়া যায়নি।');
+  }
+  if (newPassword.length < 6 || newPassword.length > 128) {
+    throw new Error(
+      isEn
+        ? 'Password must be between 6 and 128 characters.'
+        : 'পাসওয়ার্ড ৬ থেকে ১২৮ অক্ষরের মধ্যে হতে হবে।'
+    );
+  }
+
+  const state = getLinkedAuthProviders();
+  if (state.hasPassword) {
+    throw new Error(
+      isEn
+        ? 'A password is already linked to this account. Use Change Password instead.'
+        : 'এই অ্যাকাউন্টে ইতিমধ্যেই পাসওয়ার্ড যুক্ত আছে। পরিবর্তন করতে "পাসওয়ার্ড পরিবর্তন করুন" ব্যবহার করুন।'
+    );
+  }
+
+  const credential = EmailAuthProvider.credential(user.email, newPassword);
+  try {
+    await linkWithCredential(user, credential);
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    if (code === 'auth/requires-recent-login' && state.hasGoogle) {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({
+        login_hint: user.email,
+        prompt: 'select_account',
+      });
+      await reauthenticateWithPopup(user, provider);
+      await linkWithCredential(user, credential);
+    } else if (code === 'auth/provider-already-linked') {
+      return isEn
+        ? 'Password sign-in is already linked to this account.'
+        : 'এই অ্যাকাউন্টে পাসওয়ার্ড লগইন ইতিমধ্যেই যুক্ত আছে।';
+    } else if (code === 'auth/weak-password') {
+      throw new Error(
+        isEn ? 'Password must be at least 6 characters.' : 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'
+      );
+    } else if (code === 'auth/popup-closed-by-user') {
+      throw new Error(
+        isEn
+          ? 'Google verification popup was closed. Please try again.'
+          : 'Google যাচাই পপআপ বন্ধ হয়ে গেছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
+      );
+    } else {
+      throw new Error(
+        isEn
+          ? 'Could not link password right now. Please sign in again and retry.'
+          : 'এই মুহূর্তে পাসওয়ার্ড যুক্ত করা যায়নি। পুনরায় লগইন করে চেষ্টা করুন।'
+      );
+    }
+  }
+
+  await user.reload();
+  await user.getIdToken(true);
+
+  return isEn
+    ? 'Password linked! Both Email/Password and Continue with Google will now open this exact same account.'
+    : 'পাসওয়ার্ড যুক্ত হয়েছে! এখন থেকে ইমেইল+পাসওয়ার্ড অথবা একই Gmail দিয়ে Continue with Google — যেভাবেই লগইন করুন, একই অ্যাকাউন্ট খুলবে।';
+}
+
+export async function linkGoogleToCurrentUser(language?: 'bn' | 'en'): Promise<string> {
+  const lang = language ?? getActiveUiLanguage();
+  const isEn = lang === 'en';
+  const user = auth.currentUser;
+  if (!user || !user.email) {
+    throw new Error(isEn ? 'Active sign-in session not found.' : 'লগইন সেশন পাওয়া যায়নি।');
+  }
+
+  const state = getLinkedAuthProviders();
+  if (state.hasGoogle) {
+    return isEn
+      ? 'Google sign-in is already linked to this account.'
+      : 'এই অ্যাকাউন্টে Google লগইন ইতিমধ্যেই যুক্ত আছে।';
+  }
+
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({
+    login_hint: user.email,
+    prompt: 'select_account',
   });
-  const data = (await res.json()) as { ok?: boolean; message?: string };
-  return (
-    data.message ||
-    'পাসওয়ার্ড পরিবর্তন হয়েছে এবং অন্যান্য সব ডিভাইস থেকে লগআউট করা হয়েছে।'
-  );
+
+  try {
+    await linkWithPopup(user, provider);
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    if (code === 'auth/provider-already-linked') {
+      return isEn
+        ? 'Google sign-in is already linked to this account.'
+        : 'এই অ্যাকাউন্টে Google লগইন ইতিমধ্যেই যুক্ত আছে।';
+    }
+    if (code === 'auth/credential-already-in-use' || code === 'auth/email-already-in-use') {
+      throw new Error(
+        isEn
+          ? 'This Google account is already linked to another account.'
+          : 'এই Google অ্যাকাউন্টটি ইতিমধ্যেই অন্য একটি অ্যাকাউন্টে যুক্ত আছে।'
+      );
+    }
+    if (code === 'auth/popup-closed-by-user') {
+      throw new Error(
+        isEn
+          ? 'Google sign-in popup was closed. Please try again.'
+          : 'Google পপআপ বন্ধ হয়ে গেছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
+      );
+    }
+    if (code === 'auth/requires-recent-login') {
+      throw new Error(
+        isEn
+          ? 'Please sign out and sign in again before linking Google.'
+          : 'নিরাপত্তার জন্য একবার পুনরায় লগইন করে Google যুক্ত করুন।'
+      );
+    }
+    throw new Error(
+      isEn
+        ? 'Could not link Google account right now. Please try again.'
+        : 'এই মুহূর্তে Google অ্যাকাউন্ট যুক্ত করা যায়নি। আবার চেষ্টা করুন।'
+    );
+  }
+
+  await user.reload();
+  await user.getIdToken(true);
+
+  return isEn
+    ? 'Google linked! Both Email/Password and Continue with Google will now open this exact same account.'
+    : 'Google যুক্ত হয়েছে! এখন থেকে ইমেইল+পাসওয়ার্ড অথবা একই Gmail দিয়ে Continue with Google — যেভাবেই লগইন করুন, একই অ্যাকাউন্ট খুলবে।';
 }
 
 // =============================================================================

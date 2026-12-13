@@ -1,4 +1,4 @@
-name: Deploy SendX BD to Firebase Hosting
+name: Deploy SendX BD (Hosting & Firestore Rules)
 
 on:
   push:
@@ -16,6 +16,11 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
+      - name: Setup Node.js (for Firebase CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
@@ -27,10 +32,35 @@ jobs:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
         run: bun run build
 
-      - name: Deploy to Firebase Hosting
-        uses: FirebaseExtended/action-hosting-deploy@v0
-        with:
-          repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_SENDXBD }}
-          channelId: live
-          projectId: sendxbd
+      - name: Deploy Hosting and Firestore Rules
+        shell: bash
+        env:
+          FIREBASE_SERVICE_ACCOUNT_SENDXBD: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_SENDXBD }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "firestore.rules" ]; then
+            echo "::error::Missing firestore.rules in repository root."
+            exit 1
+          fi
+
+          if [ -z "${FIREBASE_SERVICE_ACCOUNT_SENDXBD}" ]; then
+            echo "::error::Missing FIREBASE_SERVICE_ACCOUNT_SENDXBD secret."
+            exit 1
+          fi
+
+          SA_FILE="${RUNNER_TEMP}/firebase-sa.json"
+          printf '%s' "${FIREBASE_SERVICE_ACCOUNT_SENDXBD}" > "${SA_FILE}"
+          chmod 600 "${SA_FILE}"
+
+          export GOOGLE_APPLICATION_CREDENTIALS="${SA_FILE}"
+
+          npx --yes firebase-tools deploy \
+            --only hosting,firestore:rules \
+            --project sendxbd \
+            --non-interactive
+
+      - name: Clean up temporary service account credentials
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/firebase-sa.json"

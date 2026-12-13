@@ -4,10 +4,7 @@ import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../config/firebaseConfig';
 
 const app = initializeApp(firebaseConfig);
-export const db =
-  firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
-    ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-    : getFirestore(app);
+export const db = getFirestore(app);
 export const auth = getAuth(app);
 
 export enum OperationType {

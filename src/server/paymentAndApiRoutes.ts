@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { Express, Request, Response } from 'express';
-import { initializeApp, type FirebaseApp } from 'firebase/app';
+import { deleteApp, initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
   getAuth,
@@ -22,6 +22,8 @@ import {
   runTransaction,
   serverTimestamp,
   setDoc,
+  setLogLevel,
+  terminate,
   Timestamp,
   updateDoc,
   where,
@@ -92,7 +94,6 @@ export interface ServerFirebaseConfig {
   messagingSenderId: string;
   appId: string;
   measurementId?: string;
-  firestoreDatabaseId: string;
 }
 
 export interface RequestWithRawBody extends Request {
@@ -155,68 +156,93 @@ function resolvePublicOrigin(req: Request): string {
 // Singleton Backend Service Identity (Zero-IAM Firestore Access)
 // =============================================================================
 
+// Silence harmless Node.js gRPC idle Listen stream disconnect logs (Code: 1 CANCELLED)
+setLogLevel('silent');
+
 let backendContextPromise: Promise<BackendServiceContext> | null = null;
+let backendInitLastFailedAtMs = 0;
+let backendInitLastError: unknown = null;
+const BACKEND_INIT_FAILURE_COOLDOWN_MS = 15_000;
 
 function deriveBackendServicePassword(cfg: ServerFirebaseConfig): string {
   const seed =
     (process.env.SENDX_SERVER_SECRET ?? '').trim() ||
-    `${cfg.apiKey}:${cfg.projectId}:${cfg.firestoreDatabaseId}:sendx_backend_v1`;
+    `${cfg.apiKey}:${cfg.projectId}:(default):sendx_backend_v1`;
   return `SxSvc!${sha256Hex(seed).slice(0, 44)}`;
 }
 
 async function initBackendService(cfg: ServerFirebaseConfig): Promise<BackendServiceContext> {
   const svcApp = initializeApp(cfg, `sendx_backend_svc_${crypto.randomBytes(3).toString('hex')}`);
   const svcAuth = getAuth(svcApp);
-  const svcDb =
-    cfg.firestoreDatabaseId && cfg.firestoreDatabaseId !== '(default)'
-      ? getFirestore(svcApp, cfg.firestoreDatabaseId)
-      : getFirestore(svcApp);
+  const svcDb = getFirestore(svcApp);
   const password = deriveBackendServicePassword(cfg);
 
-  let uid: string;
   try {
-    const cred = await signInWithEmailAndPassword(svcAuth, BACKEND_SERVICE_EMAIL, password);
-    uid = cred.user.uid;
-  } catch {
-    const cred = await createUserWithEmailAndPassword(svcAuth, BACKEND_SERVICE_EMAIL, password);
-    uid = cred.user.uid;
-  }
+    let uid: string;
+    try {
+      const cred = await signInWithEmailAndPassword(svcAuth, BACKEND_SERVICE_EMAIL, password);
+      uid = cred.user.uid;
+    } catch {
+      const cred = await createUserWithEmailAndPassword(svcAuth, BACKEND_SERVICE_EMAIL, password);
+      uid = cred.user.uid;
+    }
 
-  const identityRef = doc(svcDb, 'serverMeta', 'serviceIdentity');
-  const identitySnap = await getDocFromServer(identityRef);
-  if (!identitySnap.exists()) {
-    await setDoc(identityRef, {
-      serviceUid: uid,
-      createdAt: serverTimestamp(),
-    });
-  }
-
-  // Ensure default public payment pricing exists without ever resetting saved values
-  try {
-    const pubRef = doc(svcDb, 'settings', 'paymentPublic');
-    const pubSnap = await getDoc(pubRef);
-    if (!pubSnap.exists()) {
-      await setDoc(pubRef, {
-        topUpRateBdt: DEFAULT_TOPUP_RATE_BDT,
-        minTopUpSms: DEFAULT_MIN_TOPUP_SMS,
-        payverifyConfigured: false,
-        updatedAt: serverTimestamp(),
+    const identityRef = doc(svcDb, 'serverMeta', 'serviceIdentity');
+    const identitySnap = await getDocFromServer(identityRef);
+    if (!identitySnap.exists()) {
+      await setDoc(identityRef, {
+        serviceUid: uid,
+        createdAt: serverTimestamp(),
       });
     }
-  } catch {
-    // Non-fatal if rules are still deploying
-  }
 
-  return { app: svcApp, auth: svcAuth, db: svcDb, uid };
+    // Ensure default public payment pricing exists without ever resetting saved values
+    try {
+      const pubRef = doc(svcDb, 'settings', 'paymentPublic');
+      const pubSnap = await getDoc(pubRef);
+      if (!pubSnap.exists()) {
+        await setDoc(pubRef, {
+          topUpRateBdt: DEFAULT_TOPUP_RATE_BDT,
+          minTopUpSms: DEFAULT_MIN_TOPUP_SMS,
+          payverifyConfigured: false,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-fatal if rules are still deploying
+    }
+
+    return { app: svcApp, auth: svcAuth, db: svcDb, uid };
+  } catch (err) {
+    // Always terminate Firestore and delete the app on failure to prevent leaked gRPC Listen streams
+    await terminate(svcDb).catch(() => {});
+    await deleteApp(svcApp).catch(() => {});
+    throw err;
+  }
 }
 
 export function createBackendServiceGetter(cfg: ServerFirebaseConfig) {
   return async function getBackendService(): Promise<BackendServiceContext> {
     if (!backendContextPromise) {
-      backendContextPromise = initBackendService(cfg).catch((err) => {
-        backendContextPromise = null;
-        throw err;
-      });
+      const nowMs = Date.now();
+      if (
+        backendInitLastFailedAtMs > 0 &&
+        nowMs - backendInitLastFailedAtMs < BACKEND_INIT_FAILURE_COOLDOWN_MS
+      ) {
+        throw backendInitLastError ?? new Error('Backend Firestore service temporarily unavailable');
+      }
+      backendContextPromise = initBackendService(cfg)
+        .then((ctx) => {
+          backendInitLastFailedAtMs = 0;
+          backendInitLastError = null;
+          return ctx;
+        })
+        .catch((err) => {
+          backendContextPromise = null;
+          backendInitLastFailedAtMs = Date.now();
+          backendInitLastError = err;
+          throw err;
+        });
     }
     return backendContextPromise;
   };

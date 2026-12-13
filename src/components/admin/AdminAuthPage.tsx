@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Eye, EyeOff, KeyRound, ShieldAlert, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, Clock, Eye, EyeOff, KeyRound, ShieldAlert, ShieldCheck } from 'lucide-react';
 import {
   logAdminPortalAuthAttempt,
   loginGoogleOnly,
@@ -8,13 +8,16 @@ import {
 } from '../../services/firestoreService';
 import {
   botCheckApi,
+  LoginLockoutError,
   loginPrecheckApi,
   recordLoginFailureApi,
 } from '../../services/prompt11Service';
+import { validateAdminAuthForm } from '../../utils/authFormRules';
 import { BrandWordmark } from '../BrandWordmark';
 import { mapPortalAuthError } from '../MerchantAuthPage';
 import { OfflineBanner } from '../OfflineContext';
 import { QuickThemeLangControls } from '../PreferenceControls';
+import { usePreferences } from '../PreferencesContext';
 
 interface AdminAuthPageProps {
   initialMode: 'login' | 'reset';
@@ -23,12 +26,33 @@ interface AdminAuthPageProps {
   onSyncModeUrl: (mode: 'login' | 'reset') => void;
 }
 
+interface LockoutNoticeState {
+  messageBn: string;
+  messageEn: string;
+  remainingSec: number;
+}
+
+function formatRemainingWait(remainingSec: number, language: 'bn' | 'en'): string {
+  const safeSec = Math.max(0, Math.ceil(remainingSec));
+  if (safeSec <= 0) return '';
+  if (safeSec >= 60) {
+    const mins = Math.floor(safeSec / 60);
+    const secs = safeSec % 60;
+    if (language === 'en') {
+      return secs > 0 ? `${mins}m ${secs}s remaining` : `${mins} minute(s) remaining`;
+    }
+    return secs > 0 ? `আনুমানিক ${mins} মিনিট ${secs} সেকেন্ড বাকি` : `আনুমানিক ${mins} মিনিট বাকি`;
+  }
+  return language === 'en' ? `${safeSec}s remaining` : `আনুমানিক ${safeSec} সেকেন্ড বাকি`;
+}
+
 export function AdminAuthPage({
   initialMode,
   externalError = null,
   onClearExternalError,
   onSyncModeUrl,
 }: AdminAuthPageProps) {
+  const { language, tr } = usePreferences();
   const [mode, setMode] = useState<'login' | 'reset'>(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -37,7 +61,13 @@ export function AdminAuthPage({
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(externalError);
+  const [lockoutNotice, setLockoutNotice] = useState<LockoutNoticeState | null>(null);
   const [resetSentNotice, setResetSentNotice] = useState<string | null>(null);
+  const [attemptedSubmit, setAttemptedSubmit] = useState(false);
+  const [touched, setTouched] = useState<{ email: boolean; password: boolean }>({
+    email: false,
+    password: false,
+  });
 
   useEffect(() => {
     setMode(initialMode);
@@ -49,10 +79,40 @@ export function AdminAuthPage({
     }
   }, [externalError]);
 
+  useEffect(() => {
+    if (!lockoutNotice || lockoutNotice.remainingSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setLockoutNotice((prev) => {
+        if (!prev) return null;
+        if (prev.remainingSec <= 1) return null;
+        return { ...prev, remainingSec: prev.remainingSec - 1 };
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [lockoutNotice !== null && lockoutNotice.remainingSec > 0]);
+
+  const formValidation = useMemo(
+    () =>
+      validateAdminAuthForm({
+        mode,
+        email,
+        password,
+        language,
+      }),
+    [mode, email, password, language]
+  );
+
+  const isLockedActive = Boolean(lockoutNotice && lockoutNotice.remainingSec > 0);
+  const showEmailError = (touched.email || attemptedSubmit) && formValidation.errors.email;
+  const showPasswordError = (touched.password || attemptedSubmit) && formValidation.errors.password;
+
   const switchMode = (next: 'login' | 'reset') => {
     setMode(next);
     setError(null);
+    setLockoutNotice(null);
     setResetSentNotice(null);
+    setAttemptedSubmit(false);
+    setTouched({ email: false, password: false });
     formLoadedAtRef.current = Date.now();
     onClearExternalError?.();
     onSyncModeUrl(next);
@@ -60,9 +120,15 @@ export function AdminAuthPage({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAttemptedSubmit(true);
     setError(null);
     setResetSentNotice(null);
     onClearExternalError?.();
+
+    if (!formValidation.valid || isLockedActive) {
+      return;
+    }
+
     setSubmitting(true);
 
     try {
@@ -70,17 +136,23 @@ export function AdminAuthPage({
         await botCheckApi({
           website: honeypot,
           formLoadedAtMs: formLoadedAtRef.current,
+          language,
         });
         await sendPortalPasswordResetEmail(email, 'admin');
         setResetSentNotice(
-          'এই ইমেইলে অ্যাডমিন অ্যাকাউন্ট থাকলে পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে। রিসেটের পর /admin পেজে ফিরে আসুন।'
+          tr(
+            'এই ইমেইলে অ্যাডমিন অ্যাকাউন্ট থাকলে পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে। রিসেটের পর /admin পেজে ফিরে আসুন।',
+            'If an admin account exists for this email, a password reset link has been sent. Return to /admin after resetting.'
+          )
         );
       } else {
         await loginPrecheckApi({
           email: email.trim(),
           website: honeypot,
           formLoadedAtMs: formLoadedAtRef.current,
+          language,
         });
+        setLockoutNotice(null);
         try {
           await loginOnlyCredentials(email, password);
         } catch (loginErr) {
@@ -88,25 +160,61 @@ export function AdminAuthPage({
             email: email.trim(),
             portal: 'admin',
           });
-          const msg = rec.locked && rec.message ? rec.message : mapPortalAuthError(loginErr);
+          if (rec.locked && (rec.message || rec.messageEn)) {
+            const msgBn =
+              rec.message ||
+              'একাধিকবার ব্যর্থ লগইন চেষ্টার কারণে সাময়িকভাবে বিরতি দেওয়া হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।';
+            const msgEn =
+              rec.messageEn ||
+              'Too many failed sign-in attempts. Please wait a moment and try again.';
+            setLockoutNotice({
+              messageBn: msgBn,
+              messageEn: msgEn,
+              remainingSec: Math.max(0, Number(rec.retryAfterSec || 0)),
+            });
+            setError(null);
+            void logAdminPortalAuthAttempt({
+              outcome: 'failed',
+              email: email.trim(),
+              reasonBn: msgBn,
+            });
+            return;
+          }
+          const msg = mapPortalAuthError(loginErr, language);
           setError(msg);
           void logAdminPortalAuthAttempt({
             outcome: 'failed',
             email: email.trim(),
-            reasonBn: msg,
+            reasonBn: mapPortalAuthError(loginErr, 'bn'),
           });
           return;
         }
       }
     } catch (err) {
-      const msg = mapPortalAuthError(err);
-      setError(msg);
-      if (mode === 'login') {
-        void logAdminPortalAuthAttempt({
-          outcome: 'failed',
-          email: email.trim(),
-          reasonBn: msg,
+      if (err instanceof LoginLockoutError) {
+        setLockoutNotice({
+          messageBn: err.messageBn,
+          messageEn: err.messageEn,
+          remainingSec: err.retryAfterSec,
         });
+        setError(null);
+        if (mode === 'login') {
+          void logAdminPortalAuthAttempt({
+            outcome: 'failed',
+            email: email.trim(),
+            reasonBn: err.messageBn,
+          });
+        }
+      } else {
+        const msg = mapPortalAuthError(err, language);
+        setError(msg);
+        if (mode === 'login') {
+          void logAdminPortalAuthAttempt({
+            outcome: 'failed',
+            email: email.trim(),
+            reasonBn: mapPortalAuthError(err, 'bn'),
+          });
+        }
       }
     } finally {
       setSubmitting(false);
@@ -117,17 +225,18 @@ export function AdminAuthPage({
     setError(null);
     setResetSentNotice(null);
     onClearExternalError?.();
+    if (isLockedActive) return;
     setSubmitting(true);
 
     try {
       await loginGoogleOnly();
     } catch (err) {
-      const msg = mapPortalAuthError(err);
+      const msg = mapPortalAuthError(err, language);
       setError(msg);
       void logAdminPortalAuthAttempt({
         outcome: 'failed',
         email: email.trim() || undefined,
-        reasonBn: msg,
+        reasonBn: mapPortalAuthError(err, 'bn'),
       });
     } finally {
       setSubmitting(false);
@@ -138,7 +247,8 @@ export function AdminAuthPage({
     <div
       className="min-h-screen flex flex-col justify-center px-4 py-8 sm:py-12"
       style={{
-        background: 'linear-gradient(155deg, var(--brand-hover, #094D42) 0%, var(--brand-primary, #0E6B5C) 100%)',
+        background:
+          'linear-gradient(155deg, var(--brand-hover, #094D42) 0%, var(--brand-primary, #0E6B5C) 100%)',
       }}
       data-testid="admin-auth-page"
     >
@@ -152,7 +262,7 @@ export function AdminAuthPage({
             <div className="flex justify-center">
               <span className="inline-flex items-center gap-1.5 rounded-xl bg-[#EAF4F2] text-[#0E6B5C] border border-[#CBE5DF] px-3 py-1 text-xs font-bold">
                 <ShieldCheck className="w-3.5 h-3.5" />
-                অ্যাডমিন পোর্টাল
+                {tr('অ্যাডমিন পোর্টাল', 'Admin Portal')}
               </span>
             </div>
 
@@ -162,12 +272,20 @@ export function AdminAuthPage({
 
             <div className="space-y-1">
               <h1 className="heading-bn text-2xl sm:text-[28px] font-bold text-[#1A2421]">
-                {mode === 'reset' ? 'অ্যাডমিন পাসওয়ার্ড রিসেট' : 'অ্যাডমিন পোর্টাল লগইন'}
+                {mode === 'reset'
+                  ? tr('অ্যাডমিন পাসওয়ার্ড রিসেট', 'Admin Password Reset')
+                  : tr('অ্যাডমিন পোর্টাল লগইন', 'Admin Portal Login')}
               </h1>
               <p className="text-xs sm:text-sm text-[#5A6A65] leading-relaxed">
                 {mode === 'reset'
-                  ? 'অ্যাডমিন বা আমন্ত্রিত স্টাফ ইমেইল লিখুন — রিসেট লিংক পাঠানো হবে।'
-                  : 'মালিক ও আমন্ত্রিত অ্যাডমিন স্টাফদের নির্ধারিত পোর্টাল।'}
+                  ? tr(
+                      'অ্যাডমিন বা আমন্ত্রিত স্টাফ ইমেইল লিখুন — রিসেট লিংক পাঠানো হবে।',
+                      'Enter your admin or invited staff email to receive a reset link.'
+                    )
+                  : tr(
+                      'মালিক ও আমন্ত্রিত অ্যাডমিন স্টাফদের নির্ধারিত পোর্টাল।',
+                      'Dedicated portal for the owner and authorized admin staff.'
+                    )}
               </p>
             </div>
           </div>
@@ -185,19 +303,33 @@ export function AdminAuthPage({
             />
             <div className="space-y-1.5">
               <label htmlFor="admin-email" className="block text-sm font-medium text-[#2A3A35]">
-                অ্যাডমিন ইমেইল
+                {tr('অ্যাডমিন ইমেইল', 'Admin Email')} <span className="text-[#B42318]">*</span>
               </label>
               <input
                 id="admin-email"
                 type="email"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (!touched.email) setTouched((t) => ({ ...t, email: true }));
+                }}
+                onBlur={() => setTouched((t) => ({ ...t, email: true }))}
                 placeholder="admin@domain.com"
                 maxLength={160}
                 required
                 autoComplete="email"
-                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white border border-[#D8D1C5] text-[15px] text-[#1A2421] focus:outline-none focus:border-[var(--brand-primary)]"
+                aria-invalid={Boolean(showEmailError)}
+                className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white border text-[15px] text-[#1A2421] focus:outline-none ${
+                  showEmailError
+                    ? 'border-[#C0392B] focus:border-[#C0392B]'
+                    : 'border-[#D8D1C5] focus:border-[var(--brand-primary)]'
+                }`}
               />
+              {showEmailError && (
+                <p className="text-xs text-[#B42318]" data-testid="admin-email-error">
+                  {showEmailError}
+                </p>
+              )}
             </div>
 
             {mode === 'login' && (
@@ -207,14 +339,14 @@ export function AdminAuthPage({
                     htmlFor="admin-password"
                     className="block text-sm font-medium text-[#2A3A35]"
                   >
-                    পাসওয়ার্ড
+                    {tr('পাসওয়ার্ড', 'Password')} <span className="text-[#B42318]">*</span>
                   </label>
                   <button
                     type="button"
                     onClick={() => switchMode('reset')}
                     className="text-xs font-medium brand-text hover:underline cursor-pointer"
                   >
-                    পাসওয়ার্ড ভুলে গেছেন?
+                    {tr('পাসওয়ার্ড ভুলে গেছেন?', 'Forgot password?')}
                   </button>
                 </div>
                 <div className="relative">
@@ -222,26 +354,68 @@ export function AdminAuthPage({
                     id="admin-password"
                     type={showPassword ? 'text' : 'password'}
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="পাসওয়ার্ড লিখুন"
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (!touched.password) setTouched((t) => ({ ...t, password: true }));
+                    }}
+                    onBlur={() => setTouched((t) => ({ ...t, password: true }))}
+                    placeholder={tr('পাসওয়ার্ড লিখুন', 'Enter password')}
                     minLength={6}
                     required
                     autoComplete="current-password"
-                    className="w-full min-h-[44px] pl-3.5 pr-11 py-2.5 rounded-xl bg-white border border-[#D8D1C5] text-[15px] text-[#1A2421] focus:outline-none focus:border-[var(--brand-primary)]"
+                    aria-invalid={Boolean(showPasswordError)}
+                    className={`w-full min-h-[44px] pl-3.5 pr-11 py-2.5 rounded-xl bg-white border text-[15px] text-[#1A2421] focus:outline-none ${
+                      showPasswordError
+                        ? 'border-[#C0392B] focus:border-[#C0392B]'
+                        : 'border-[#D8D1C5] focus:border-[var(--brand-primary)]'
+                    }`}
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword((v) => !v)}
-                    aria-label={showPassword ? 'পাসওয়ার্ড লুকান' : 'পাসওয়ার্ড দেখুন'}
+                    aria-label={
+                      showPassword
+                        ? tr('পাসওয়ার্ড লুকান', 'Hide password')
+                        : tr('পাসওয়ার্ড দেখুন', 'Show password')
+                    }
+                    data-testid="admin-password-toggle"
                     className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#5A6A65] hover:text-[#1A2421] cursor-pointer"
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+                {showPasswordError && (
+                  <p className="text-xs text-[#B42318]" data-testid="admin-password-error">
+                    {showPasswordError}
+                  </p>
+                )}
               </div>
             )}
 
-            {error && (
+            {lockoutNotice && (
+              <div
+                role="alert"
+                data-testid="admin-lockout-alert"
+                className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] px-3.5 py-3 flex items-start gap-2.5 text-sm text-[#7A4F00] leading-relaxed"
+              >
+                <Clock className="w-4 h-4 shrink-0 mt-0.5 text-[#A66E0A]" />
+                <div className="space-y-1">
+                  <p className="font-semibold">
+                    {tr('সাময়িক নিরাপত্তা বিরতি', 'Temporary Security Cooldown')}
+                  </p>
+                  <p className="text-xs sm:text-sm">
+                    {language === 'en' ? lockoutNotice.messageEn : lockoutNotice.messageBn}
+                  </p>
+                  {lockoutNotice.remainingSec > 0 && (
+                    <p className="text-xs font-semibold tabular-nums text-[#A66E0A]">
+                      {formatRemainingWait(lockoutNotice.remainingSec, language)}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {error && !lockoutNotice && (
               <div
                 role="alert"
                 data-testid="admin-auth-error"
@@ -264,15 +438,15 @@ export function AdminAuthPage({
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || !formValidation.valid || isLockedActive}
               data-testid="admin-auth-submit"
-              className="w-full min-h-[46px] px-4 py-2.5 rounded-xl brand-bg text-white font-semibold text-[15px] disabled:opacity-60 transition-colors cursor-pointer"
+              className="w-full min-h-[46px] px-4 py-2.5 rounded-xl brand-bg text-white font-semibold text-[15px] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
               {submitting
-                ? 'অপেক্ষা করুন...'
+                ? tr('অপেক্ষা করুন...', 'Please wait...')
                 : mode === 'reset'
-                  ? 'রিসেট লিংক পাঠান'
-                  : 'অ্যাডমিন লগইন'}
+                  ? tr('রিসেট লিংক পাঠান', 'Send Reset Link')
+                  : tr('অ্যাডমিন লগইন', 'Admin Login')}
             </button>
 
             {mode === 'reset' ? (
@@ -282,7 +456,7 @@ export function AdminAuthPage({
                 className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-sm font-semibold text-[#1A2421] hover:bg-[#F2ECE2] inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <KeyRound className="w-4 h-4" />
-                অ্যাডমিন লগইনে ফিরুন
+                {tr('অ্যাডমিন লগইনে ফিরুন', 'Back to Admin Login')}
               </button>
             ) : (
               <>
@@ -291,17 +465,17 @@ export function AdminAuthPage({
                     <div className="w-full border-t border-[#ECE5DA]" />
                   </div>
                   <div className="relative flex justify-center text-xs">
-                    <span className="bg-white px-2.5 text-[#6B7A75]">অথবা</span>
+                    <span className="bg-white px-2.5 text-[#6B7A75]">{tr('অথবা', 'or')}</span>
                   </div>
                 </div>
 
                 <button
                   type="button"
-                  disabled={submitting}
+                  disabled={submitting || isLockedActive}
                   onClick={handleGoogleAdminLogin}
-                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-[#1A2421] font-semibold text-sm hover:bg-[#F2ECE2] disabled:opacity-60 transition-colors cursor-pointer"
+                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-[#1A2421] font-semibold text-sm hover:bg-[#F2ECE2] disabled:opacity-60 disabled:cursor-not-allowed transition-colors cursor-pointer"
                 >
-                  Google দিয়ে অ্যাডমিন লগইন
+                  {tr('Google দিয়ে অ্যাডমিন লগইন', 'Admin Login with Google')}
                 </button>
               </>
             )}
@@ -314,43 +488,76 @@ export function AdminAuthPage({
 
 interface AdminRejectedScreenProps {
   reasonBn?: string | null;
+  reasonEn?: string | null;
   onGoToMerchantLogin: () => void;
+  onBackToAdminLogin?: () => void;
 }
 
 export function AdminRejectedScreen({
   reasonBn,
+  reasonEn,
   onGoToMerchantLogin,
+  onBackToAdminLogin,
 }: AdminRejectedScreenProps) {
+  const { language, tr } = usePreferences();
+  const defaultBn = 'এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই';
+  const defaultEn = 'This account does not have admin permission.';
+  const activeReason = language === 'en' ? reasonEn || defaultEn : reasonBn || defaultBn;
+  const showDetail =
+    activeReason && activeReason !== defaultBn && activeReason !== defaultEn;
+
   return (
     <div
-      className="min-h-screen flex items-center justify-center px-4 py-10"
+      className="min-h-screen flex flex-col justify-center px-4 py-10"
       style={{
-        background: 'linear-gradient(155deg, var(--brand-hover, #094D42) 0%, var(--brand-primary, #0E6B5C) 100%)',
+        background:
+          'linear-gradient(155deg, var(--brand-hover, #094D42) 0%, var(--brand-primary, #0E6B5C) 100%)',
       }}
       data-testid="admin-rejected-screen"
     >
-      <div className="card-surface max-w-md w-full p-7 sm:p-8 text-center space-y-5 shadow-2xl">
+      <div className="max-w-md w-full mx-auto mb-4 flex justify-end">
+        <QuickThemeLangControls variant="inverted" />
+      </div>
+      <div className="card-surface max-w-md w-full mx-auto p-7 sm:p-8 text-center space-y-5 shadow-2xl">
         <div className="mx-auto w-14 h-14 rounded-2xl bg-[#FDF2F2] border border-[#F5C6C6] flex items-center justify-center text-[#B42318]">
           <ShieldAlert className="w-7 h-7" />
         </div>
 
         <div className="space-y-2">
           <h1 className="heading-bn text-xl sm:text-2xl font-bold text-[#1A2421]">
-            এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই
+            {tr(defaultBn, defaultEn)}
           </h1>
-          {reasonBn && reasonBn !== 'এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই' && (
-            <p className="text-sm text-[#5A6A65] leading-relaxed">{reasonBn}</p>
-          )}
+          <p className="text-sm text-[#5A6A65] leading-relaxed">
+            {showDetail
+              ? activeReason
+              : tr(
+                  'মার্চেন্ট বা সাধারণ অ্যাকাউন্ট দিয়ে অ্যাডমিন পোর্টালে প্রবেশ করা যায় না। কোনো অ্যাডমিন ডেটা লোড করা হয়নি এবং সেশন লগআউট করা হয়েছে।',
+                  'Merchant or standard accounts cannot access the admin portal. No admin data was loaded and this session has been signed out.'
+                )}
+          </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onGoToMerchantLogin}
-          data-testid="rejected-go-merchant-login"
-          className="w-full min-h-[46px] px-4 py-2.5 rounded-xl brand-bg text-white font-semibold text-sm transition-colors cursor-pointer"
-        >
-          মার্চেন্ট লগইনে যান
-        </button>
+        <div className="space-y-2.5">
+          <button
+            type="button"
+            onClick={onGoToMerchantLogin}
+            data-testid="rejected-go-merchant-login"
+            className="w-full min-h-[46px] px-4 py-2.5 rounded-xl brand-bg text-white font-semibold text-sm transition-colors cursor-pointer"
+          >
+            {tr('মার্চেন্ট লগইনে যান', 'Go to Merchant Login')}
+          </button>
+
+          {onBackToAdminLogin && (
+            <button
+              type="button"
+              onClick={onBackToAdminLogin}
+              data-testid="rejected-back-admin-login"
+              className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-sm font-semibold text-[#1A2421] hover:bg-[#F2ECE2] transition-colors cursor-pointer"
+            >
+              {tr('অন্য অ্যাকাউন্ট দিয়ে অ্যাডমিন লগইন', 'Try Another Admin Account')}
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

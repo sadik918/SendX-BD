@@ -24,6 +24,7 @@ import { AdminInviteAcceptPage } from './components/admin/AdminInviteAcceptPage'
 import { AdminPanel } from './components/admin/AdminPanel';
 import { CustomerPanel } from './components/customer/CustomerPanel';
 import { DEFAULT_PUBLIC_SETTINGS, SUPER_ADMIN_EMAILS } from './config/appConfig';
+import { ApiUnavailableError, getFriendlyApiErrorMessage } from './config/apiConfig';
 import { auth } from './lib/firebase';
 import {
   ensureOrBootstrapUserProfile,
@@ -143,7 +144,9 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
   const [verifyState, setVerifyState] = useState<'idle' | 'checking' | 'verified' | 'rejected'>('idle');
   const [portalSession, setPortalSession] = useState<PortalSessionStatus | null>(null);
-  const [adminRejectedReason, setAdminRejectedReason] = useState<string | null>(null);
+  const [adminRejectedReason, setAdminRejectedReason] = useState<{ bn: string; en: string } | null>(
+    null
+  );
   const [adminExternalError, setAdminExternalError] = useState<string | null>(null);
   const [merchantExternalError, setMerchantExternalError] = useState<string | null>(null);
   const [totpChallengePortal, setTotpChallengePortal] = useState<'admin' | 'merchant' | null>(null);
@@ -473,14 +476,20 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
         if (status.sessionRevoked || status.sessionIdleExpired) {
           const revokedMsg = status.sessionIdleExpired
-            ? 'দীর্ঘ সময় নিষ্ক্রিয় থাকায় আপনার সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার লগইন করুন।'
-            : 'আপনার সেশন বাতিল করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।';
+            ? language === 'en'
+              ? 'Your session expired due to inactivity. Please log in again.'
+              : 'দীর্ঘ সময় নিষ্ক্রিয় থাকায় আপনার সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার লগইন করুন।'
+            : language === 'en'
+              ? 'Your session has been revoked. Please log in again.'
+              : 'আপনার সেশন বাতিল করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।';
           if (resolved.portal === 'admin') {
             setAdminExternalError(revokedMsg);
-            void logAdminPortalAuthAttempt({
+            await logAdminPortalAuthAttempt({
               outcome: 'rejected',
               email: firebaseUser.email || undefined,
-              reasonBn: revokedMsg,
+              reasonBn: status.sessionIdleExpired
+                ? 'দীর্ঘ সময় নিষ্ক্রিয় থাকায় সেশনের মেয়াদ শেষ হয়েছে।'
+                : 'সেশন বাতিল করা হয়েছে।',
             });
           } else if (resolved.portal === 'merchant') {
             setMerchantExternalError(revokedMsg);
@@ -491,14 +500,16 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
         if (resolved.portal === 'admin') {
           if (!status.adminAllowed) {
-            const rejectedMsg =
+            const rejectedBn =
               status.adminRejectedReasonBn || 'এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই';
-            setAdminRejectedReason(rejectedMsg);
+            const rejectedEn =
+              status.adminRejectedReasonEn || 'This account does not have admin permission.';
+            setAdminRejectedReason({ bn: rejectedBn, en: rejectedEn });
             setVerifyState('rejected');
-            void logAdminPortalAuthAttempt({
+            await logAdminPortalAuthAttempt({
               outcome: 'rejected',
               email: firebaseUser.email || undefined,
-              reasonBn: rejectedMsg,
+              reasonBn: rejectedBn,
             });
             await logoutAccount();
             return;
@@ -545,10 +556,14 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
         if (resolved.portal === 'merchant') {
           if (!status.merchantAllowed) {
-            setMerchantExternalError(
-              status.merchantRejectedReasonBn ||
-                'এই অ্যাকাউন্ট দিয়ে মার্চেন্ট পোর্টালে প্রবেশ করা যাবে না।'
-            );
+            const merchantMsg =
+              language === 'en'
+                ? status.merchantRejectedReasonEn ||
+                  status.merchantRejectedReasonBn ||
+                  'This account cannot access the merchant portal.'
+                : status.merchantRejectedReasonBn ||
+                  'এই অ্যাকাউন্ট দিয়ে মার্চেন্ট পোর্টালে প্রবেশ করা যাবে না।';
+            setMerchantExternalError(merchantMsg);
             setVerifyState('rejected');
             await logoutAccount();
             return;
@@ -588,14 +603,29 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
         setPortalSession(status);
         setVerifyState('verified');
-      } catch {
+      } catch (err) {
         if (cancelled) return;
+        const isApiDown = err instanceof ApiUnavailableError;
         if (resolved.portal === 'admin') {
-          setAdminRejectedReason('এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই');
+          if (isApiDown) {
+            setAdminExternalError(getFriendlyApiErrorMessage(language));
+            setAdminRejectedReason(null);
+          } else {
+            setAdminRejectedReason({
+              bn: 'এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই',
+              en: 'This account does not have admin permission.',
+            });
+          }
           setVerifyState('rejected');
           await logoutAccount().catch(() => {});
         } else if (resolved.portal === 'merchant') {
-          setMerchantExternalError('সেশন যাচাই করা যায়নি। অনুগ্রহ করে আবার লগইন করুন।');
+          setMerchantExternalError(
+            isApiDown
+              ? getFriendlyApiErrorMessage(language)
+              : language === 'en'
+                ? 'Could not verify your session. Please log in again.'
+                : 'সেশন যাচাই করা যায়নি। অনুগ্রহ করে আবার লগইন করুন।'
+          );
           setVerifyState('rejected');
           await logoutAccount().catch(() => {});
         } else {
@@ -835,10 +865,15 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
       if (adminRejectedReason) {
         return (
           <AdminRejectedScreen
-            reasonBn={adminRejectedReason}
+            reasonBn={adminRejectedReason.bn}
+            reasonEn={adminRejectedReason.en}
             onGoToMerchantLogin={() => {
               setAdminRejectedReason(null);
               navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug));
+            }}
+            onBackToAdminLogin={() => {
+              setAdminRejectedReason(null);
+              setAdminExternalError(null);
             }}
           />
         );
@@ -916,9 +951,14 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
       return (
         <AdminRejectedScreen
           reasonBn="এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই"
+          reasonEn="This account does not have admin permission."
           onGoToMerchantLogin={() => {
             setAdminRejectedReason(null);
             navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug));
+          }}
+          onBackToAdminLogin={() => {
+            setAdminRejectedReason(null);
+            setAdminExternalError(null);
           }}
         />
       );

@@ -7,6 +7,7 @@ import {
 import { AlertCircle, CheckCircle2, Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { auth } from '../../lib/firebase';
 import { BrandWordmark } from '../BrandWordmark';
+import { mapPortalAuthError } from '../MerchantAuthPage';
 import { QuickThemeLangControls } from '../PreferenceControls';
 import {
   acceptStaffInviteApi,
@@ -110,16 +111,7 @@ export const AdminInviteAcceptPage: React.FC<AdminInviteAcceptPageProps> = ({
         onAccepted();
       }, 900);
     } catch (err: unknown) {
-      const code = (err as { code?: string })?.code ?? '';
-      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
-        setErrorMsg('পাসওয়ার্ড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।');
-      } else if (code === 'auth/weak-password') {
-        setErrorMsg('আরেকটু শক্তিশালী পাসওয়ার্ড দিন (কমপক্ষে ৬ অক্ষর)।');
-      } else {
-        setErrorMsg(
-          err instanceof Error ? err.message : 'অ্যাকাউন্ট সক্রিয় করা সম্ভব হয়নি।'
-        );
-      }
+      setErrorMsg(mapPortalAuthError(err));
     } finally {
       setSubmitting(false);
     }

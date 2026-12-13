@@ -6,7 +6,6 @@ export interface AppFirebaseConfig {
   messagingSenderId: string;
   appId: string;
   measurementId?: string;
-  firestoreDatabaseId: string;
 }
 
 export const firebaseConfig: AppFirebaseConfig = {
@@ -17,7 +16,6 @@ export const firebaseConfig: AppFirebaseConfig = {
   messagingSenderId: '323613703920',
   appId: '1:323613703920:web:1017879f28b47c7d338c35',
   measurementId: 'G-N8C2PM13SZ',
-  firestoreDatabaseId: '(default)',
 };
 
 export default firebaseConfig;

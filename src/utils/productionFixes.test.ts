@@ -15,10 +15,16 @@ import {
 import {
   evaluatePasswordStrength,
   isValidEmailAddress,
+  validateAdminAuthForm,
   validateMerchantAuthForm,
   validateOptionalBdPhone,
 } from './authFormRules';
-import { isValidPublicContactValue, resolvePortalFromLocation } from './portalRules';
+import {
+  evaluateServerAdminEligibility,
+  isValidPublicContactValue,
+  resolvePortalFromLocation,
+} from './portalRules';
+import { evaluateLoginLockout } from './prompt11Rules';
 import { DOCS_API_VERSION, DOCS_LAST_UPDATED_ISO, SENDX_API_ENDPOINTS } from './prompt12Rules';
 
 test('apiConfig normalizes API base URLs and builds safe relative/absolute API paths', () => {
@@ -158,3 +164,82 @@ test('developer docs catalog exposes API version, last updated ISO date, and all
     ]
   );
 });
+
+test('validateAdminAuthForm enforces identical validation rules as merchant auth in Bangla and English', () => {
+  const invalidBn = validateAdminAuthForm({
+    mode: 'login',
+    email: 'not-an-email',
+    password: '123',
+    language: 'bn',
+  });
+  assert.equal(invalidBn.valid, false);
+  assert.equal(invalidBn.errors.email, 'সঠিক ইমেইল ঠিকানা লিখুন।');
+  assert.equal(invalidBn.errors.password, 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
+
+  const invalidEn = validateAdminAuthForm({
+    mode: 'login',
+    email: '',
+    password: '',
+    language: 'en',
+  });
+  assert.equal(invalidEn.valid, false);
+  assert.equal(invalidEn.errors.email, 'Please enter your email address.');
+  assert.equal(invalidEn.errors.password, 'Please enter your password.');
+
+  const validReset = validateAdminAuthForm({
+    mode: 'reset',
+    email: 'owner@sendxbd.com',
+    password: '',
+    language: 'bn',
+  });
+  assert.equal(validReset.valid, true);
+  assert.deepEqual(validReset.errors, {});
+
+  const validLogin = validateAdminAuthForm({
+    mode: 'login',
+    email: 'owner@sendxbd.com',
+    password: 'StrongPassword1!',
+    language: 'en',
+  });
+  assert.equal(validLogin.valid, true);
+  assert.deepEqual(validLogin.errors, {});
+});
+
+test('server-side admin eligibility rejects merchant credentials with clear Bangla and English messages', () => {
+  const merchantRes = evaluateServerAdminEligibility({
+    email: 'merchant@shop.com',
+    storedRole: 'customer',
+    superAdminEmails: ['admin@sendxbd.com'],
+  });
+  assert.equal(merchantRes.allowed, false);
+  assert.equal(merchantRes.errorCode, 'NOT_SUPER_ADMIN');
+  assert.equal(merchantRes.messageBn, 'এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই');
+  assert.equal(merchantRes.messageEn, 'This account does not have admin permission.');
+
+  const adminRes = evaluateServerAdminEligibility({
+    email: 'admin@sendxbd.com',
+    storedRole: 'super_admin',
+    superAdminEmails: ['admin@sendxbd.com'],
+  });
+  assert.equal(adminRes.allowed, true);
+  assert.equal(adminRes.messageBn, null);
+  assert.equal(adminRes.messageEn, null);
+});
+
+test('Prompt 11 admin login lockout returns calm bilingual Bangla/English cooldown messages', () => {
+  const now = 1_750_000_000_000;
+  const locked = evaluateLoginLockout({
+    emailGuard: {
+      failedCount: 5,
+      lockedUntilMs: now + 10 * 60_000,
+      lastFailedAtMs: now - 1000,
+    },
+    ipGuard: null,
+    nowMs: now,
+  });
+  assert.equal(locked.allowed, false);
+  assert.equal(locked.retryAfterSec, 600);
+  assert.ok(locked.messageBn && locked.messageBn.includes('১০') === false && locked.messageBn.includes('10 মিনিট'));
+  assert.ok(locked.messageEn && locked.messageEn.includes('10 minute(s)'));
+});
+

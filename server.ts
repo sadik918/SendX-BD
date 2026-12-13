@@ -23,6 +23,8 @@ import {
   runTransaction,
   serverTimestamp,
   setDoc,
+  setLogLevel,
+  terminate,
   Timestamp,
   updateDoc,
   where,
@@ -108,6 +110,8 @@ import firebaseConfig from './src/config/firebaseConfig';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+setLogLevel('silent');
 
 const getBackendService = createBackendServiceGetter(firebaseConfig);
 
@@ -219,6 +223,7 @@ async function evictOldestDeviceSessionIfNeeded(): Promise<void> {
     deviceSessions.delete(oldestKey);
     if (victim) {
       try {
+        await terminate(victim.db).catch(() => {});
         await deleteApp(victim.app);
       } catch {
         // Non-fatal cleanup
@@ -249,10 +254,7 @@ async function getOrCreateDeviceSession(deviceKey: string): Promise<DeviceClient
   const appName = `gw_client_${deviceId}_${crypto.randomBytes(4).toString('hex')}`;
   const devApp = initializeApp(firebaseConfig, appName);
   const devAuth = getAuth(devApp);
-  const devDb =
-    firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
-      ? getFirestore(devApp, firebaseConfig.firestoreDatabaseId)
-      : getFirestore(devApp);
+  const devDb = getFirestore(devApp);
 
   try {
     const cred = await signInWithEmailAndPassword(
@@ -273,6 +275,7 @@ async function getOrCreateDeviceSession(deviceKey: string): Promise<DeviceClient
     return session;
   } catch {
     try {
+      await terminate(devDb).catch(() => {});
       await deleteApp(devApp);
     } catch {
       // Ignore
@@ -1002,10 +1005,7 @@ async function startServer() {
     const appName = `gw_pair_${deviceId}_${crypto.randomBytes(4).toString('hex')}`;
     const devApp = initializeApp(firebaseConfig, appName);
     const devAuth = getAuth(devApp);
-    const devDb =
-      firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
-        ? getFirestore(devApp, firebaseConfig.firestoreDatabaseId)
-        : getFirestore(devApp);
+    const devDb = getFirestore(devApp);
 
     try {
       const cred = await createUserWithEmailAndPassword(
@@ -1076,6 +1076,7 @@ async function startServer() {
     } catch (err) {
       slot.inFlight = false;
       try {
+        await terminate(devDb).catch(() => {});
         await deleteApp(devApp);
       } catch {
         // Ignore cleanup failure

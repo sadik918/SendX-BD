@@ -129,3 +129,36 @@ export function validateMerchantAuthForm(params: {
     errors,
   };
 }
+
+export interface AdminAuthFieldErrors {
+  email?: string;
+  password?: string;
+}
+
+export function validateAdminAuthForm(params: {
+  mode: 'login' | 'reset';
+  email: string;
+  password: string;
+  language: 'bn' | 'en';
+}): { valid: boolean; errors: AdminAuthFieldErrors } {
+  const { mode, email, password, language } = params;
+  const result = validateMerchantAuthForm({
+    mode,
+    name: '',
+    email,
+    password,
+    phone: '',
+    acceptedTerms: true,
+    language,
+  });
+
+  const errors: AdminAuthFieldErrors = {};
+  if (result.errors.email) errors.email = result.errors.email;
+  if (result.errors.password) errors.password = result.errors.password;
+
+  return {
+    valid: Object.keys(errors).length === 0,
+    errors,
+  };
+}
+

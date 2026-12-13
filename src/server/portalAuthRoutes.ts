@@ -168,6 +168,7 @@ export function registerPortalAuthRoutes(params: {
       let staffSessionRevoked = false;
       let adminAllowed = ownerEval.allowed;
       let adminRejectedReasonBn = ownerEval.messageBn;
+      let adminRejectedReasonEn = ownerEval.messageEn;
 
       if (ownerEval.allowed) {
         staffPermissions = createAllStaffPermissions();
@@ -175,20 +176,25 @@ export function registerPortalAuthRoutes(params: {
         if (reqTenantCtx.tenantId) {
           adminAllowed = false;
           adminRejectedReasonBn = 'মূল প্ল্যাটফর্ম মালিক টেন্যান্ট অ্যাডমিনে সরাসরি প্রবেশ করতে পারবেন না।';
+          adminRejectedReasonEn = 'The platform owner cannot enter a tenant admin portal directly.';
         }
       } else if (assignment.isTenantOwner && assignment.tenantId) {
         const tSnap = await getDoc(doc(db, 'tenants', assignment.tenantId));
         if (!tSnap.exists() || tSnap.data().status === 'deleted') {
           adminAllowed = false;
           adminRejectedReasonBn = 'এই প্রোভাইডার অ্যাকাউন্টটি আর সক্রিয় নেই।';
+          adminRejectedReasonEn = 'This provider account is no longer active.';
         } else if (isSessionRevokedByTimestamp(fbUser.authTimeMs, sessionInvalidBeforeMs)) {
           staffSessionRevoked = true;
           adminAllowed = false;
           adminRejectedReasonBn =
             'আপনার সেশন সব ডিভাইস থেকে লগআউট করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।';
+          adminRejectedReasonEn =
+            'Your session was signed out from all devices. Please log in again.';
         } else if (reqTenantCtx.tenantId && reqTenantCtx.tenantId !== assignment.tenantId) {
           adminAllowed = false;
           adminRejectedReasonBn = 'এই পোর্টালের জন্য আপনার অ্যাকাউন্ট অনুমোদিত নয়।';
+          adminRejectedReasonEn = 'Your account is not authorized for this portal.';
         } else {
           isTenantOwner = true;
           adminTenantId = assignment.tenantId;
@@ -197,6 +203,7 @@ export function registerPortalAuthRoutes(params: {
           staffPermissions = createAllStaffPermissions();
           adminAllowed = true;
           adminRejectedReasonBn = null;
+          adminRejectedReasonEn = null;
         }
       } else if (staffSnap.exists()) {
         const sd = staffSnap.data();
@@ -213,10 +220,13 @@ export function registerPortalAuthRoutes(params: {
           adminAllowed = false;
           adminRejectedReasonBn =
             'আপনার সেশন সব ডিভাইস থেকে লগআউট করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।';
+          adminRejectedReasonEn =
+            'Your session was signed out from all devices. Please log in again.';
         } else if (sd.status === 'active' && (!staffEmail || staffEmail === fbUser.email)) {
           if (reqTenantCtx.tenantId && reqTenantCtx.tenantId !== staffTenantId) {
             adminAllowed = false;
             adminRejectedReasonBn = 'এই পোর্টালের জন্য আপনার স্টাফ অ্যাকাউন্ট অনুমোদিত নয়।';
+            adminRejectedReasonEn = 'Your staff account is not authorized for this portal.';
           } else {
             let tenantAlive = true;
             if (staffTenantId) {
@@ -231,6 +241,7 @@ export function registerPortalAuthRoutes(params: {
             if (!tenantAlive) {
               adminAllowed = false;
               adminRejectedReasonBn = 'এই প্রোভাইডার অ্যাকাউন্টটি আর সক্রিয় নেই।';
+              adminRejectedReasonEn = 'This provider account is no longer active.';
             } else {
               isStaff = true;
               adminTenantId = staffTenantId;
@@ -244,6 +255,7 @@ export function registerPortalAuthRoutes(params: {
               staffPermissions = sanitizeStaffPermissions(sd.permissions);
               adminAllowed = true;
               adminRejectedReasonBn = null;
+              adminRejectedReasonEn = null;
 
               void updateDoc(doc(db, 'adminStaff', fbUser.uid), {
                 lastLoginAt: serverTimestamp(),
@@ -254,6 +266,8 @@ export function registerPortalAuthRoutes(params: {
           adminAllowed = false;
           adminRejectedReasonBn =
             'আপনার স্টাফ অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। মালিকের সাথে যোগাযোগ করুন।';
+          adminRejectedReasonEn =
+            'Your staff account has been disabled. Please contact the owner.';
         }
       }
 
@@ -270,11 +284,13 @@ export function registerPortalAuthRoutes(params: {
 
       let merchantAllowed = merchantEval.allowed;
       let merchantRejectedReasonBn = merchantEval.messageBn;
+      let merchantRejectedReasonEn = merchantEval.messageEn;
       if (merchantAllowed && reqTenantCtx.tenantId !== userTenantId) {
         // Customer belongs to a different tenant (or platform vs tenant mismatch)
         if (userSnap.exists()) {
           merchantAllowed = false;
           merchantRejectedReasonBn = 'এই পোর্টালে আপনার গ্রাহক অ্যাকাউন্ট পাওয়া যায়নি।';
+          merchantRejectedReasonEn = 'No customer account was found for you on this portal.';
         }
       }
 
@@ -310,21 +326,24 @@ export function registerPortalAuthRoutes(params: {
 
       const totpRequired = totpEnabled && !sessionTotpVerified;
 
+      // Guarantee zero admin fields leak when adminAllowed is false
+      const safeStaffPermissions = adminAllowed ? staffPermissions : createEmptyStaffPermissions();
+
       res.json({
         ok: true,
         uid: fbUser.uid,
         email: fbUser.email,
-        isSuperAdmin: ownerEval.allowed,
-        isOwner: ownerEval.allowed || isTenantOwner,
-        isTenantOwner,
-        tenantId: adminTenantId ?? userTenantId,
-        tenantSlug: adminTenantSlug ?? reqTenantCtx.tenantSlug,
-        tenantSetupCompleted,
-        isStaff,
-        staffId,
-        staffName,
-        staffRole,
-        staffPermissions,
+        isSuperAdmin: adminAllowed && ownerEval.allowed,
+        isOwner: adminAllowed && (ownerEval.allowed || isTenantOwner),
+        isTenantOwner: adminAllowed && isTenantOwner,
+        tenantId: adminAllowed ? (adminTenantId ?? userTenantId) : userTenantId,
+        tenantSlug: adminAllowed ? (adminTenantSlug ?? reqTenantCtx.tenantSlug) : reqTenantCtx.tenantSlug,
+        tenantSetupCompleted: adminAllowed ? tenantSetupCompleted : true,
+        isStaff: adminAllowed && isStaff,
+        staffId: adminAllowed ? staffId : null,
+        staffName: adminAllowed ? staffName : null,
+        staffRole: adminAllowed ? staffRole : null,
+        staffPermissions: safeStaffPermissions,
         isActive,
         sessionRevoked:
           ownerEval.sessionRevoked ||
@@ -336,9 +355,11 @@ export function registerPortalAuthRoutes(params: {
         totpRequired,
         adminAllowed,
         adminRejectedReasonBn,
+        adminRejectedReasonEn,
         merchantAllowed,
         singleUserBlockedForMerchant: merchantEval.singleUserBlocked,
         merchantRejectedReasonBn,
+        merchantRejectedReasonEn,
         editionMode: edition.mode,
       });
     } catch {

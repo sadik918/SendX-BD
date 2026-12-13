@@ -16,8 +16,37 @@ import {
   type BackupCollectionName,
   type RestoreCollectionPreview,
 } from '../utils/prompt11Rules';
-import { apiFetch } from '../config/apiConfig';
+import { apiFetch, getActiveUiLanguage } from '../config/apiConfig';
 import { getTenantRequestHeaders } from './prompt13Service';
+
+export class LoginLockoutError extends Error {
+  readonly code = 'LOGIN_LOCKED';
+  readonly retryAfterSec: number;
+  readonly lockedUntilMs: number | null;
+  readonly messageBn: string;
+  readonly messageEn: string;
+
+  constructor(params: {
+    messageBn: string;
+    messageEn: string;
+    retryAfterSec?: number;
+    lockedUntilMs?: number | null;
+    language?: 'bn' | 'en';
+  }) {
+    const lang = params.language ?? getActiveUiLanguage();
+    super(lang === 'en' ? params.messageEn : params.messageBn);
+    this.name = 'LoginLockoutError';
+    this.retryAfterSec = Math.max(0, Number(params.retryAfterSec || 0));
+    this.lockedUntilMs = typeof params.lockedUntilMs === 'number' ? params.lockedUntilMs : null;
+    this.messageBn = params.messageBn;
+    this.messageEn = params.messageEn;
+  }
+
+  getLocalizedMessage(language?: 'bn' | 'en'): string {
+    const lang = language ?? getActiveUiLanguage();
+    return lang === 'en' ? this.messageEn : this.messageBn;
+  }
+}
 
 const SESSION_ID_KEY = 'sendx_session_id';
 
@@ -133,20 +162,47 @@ export async function loginPrecheckApi(params: {
   website?: string;
   formLoadedAtMs?: number;
   captchaToken?: string;
+  language?: 'bn' | 'en';
 }): Promise<{ ok: boolean; allowed: boolean; message?: string; messageEn?: string }> {
-  const res = await apiFetch('/api/auth/login-precheck', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
-    body: JSON.stringify(params),
-  });
+  const lang = params.language ?? getActiveUiLanguage();
+  const res = await apiFetch(
+    '/api/auth/login-precheck',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
+      body: JSON.stringify({
+        email: params.email,
+        website: params.website,
+        formLoadedAtMs: params.formLoadedAtMs,
+        captchaToken: params.captchaToken,
+      }),
+    },
+    lang
+  );
   const data = (await res.json()) as {
     ok?: boolean;
     allowed?: boolean;
+    errorCode?: string;
+    retryAfterSec?: number;
+    lockedUntilMs?: number | null;
     message?: string;
     messageEn?: string;
   };
   if (!res.ok || !data.allowed) {
-    throw new Error(data.message || 'অনেকবার চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।');
+    const defaultBn = 'একাধিকবার ব্যর্থ লগইন চেষ্টার কারণে সাময়িকভাবে বিরতি দেওয়া হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।';
+    const defaultEn = 'Too many failed sign-in attempts. Please wait a moment and try again.';
+    const messageBn = data.message || defaultBn;
+    const messageEn = data.messageEn || defaultEn;
+    if (res.status === 429 || data.errorCode === 'LOGIN_LOCKED' || data.errorCode === 'RATE_LIMITED') {
+      throw new LoginLockoutError({
+        messageBn,
+        messageEn,
+        retryAfterSec: data.retryAfterSec,
+        lockedUntilMs: data.lockedUntilMs ?? null,
+        language: lang,
+      });
+    }
+    throw new Error(lang === 'en' ? messageEn : messageBn);
   }
   return { ok: true, allowed: true };
 }
@@ -155,29 +211,51 @@ export async function botCheckApi(params: {
   website?: string;
   formLoadedAtMs?: number;
   captchaToken?: string;
+  language?: 'bn' | 'en';
 }): Promise<void> {
-  const res = await apiFetch('/api/auth/bot-check', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
-    body: JSON.stringify(params),
-  });
-  const data = (await res.json()) as { ok?: boolean; message?: string };
+  const lang = params.language ?? getActiveUiLanguage();
+  const res = await apiFetch(
+    '/api/auth/bot-check',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
+      body: JSON.stringify({
+        website: params.website,
+        formLoadedAtMs: params.formLoadedAtMs,
+        captchaToken: params.captchaToken,
+      }),
+    },
+    lang
+  );
+  const data = (await res.json()) as { ok?: boolean; message?: string; messageEn?: string };
   if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'অনুরোধটি যাচাই করা যায়নি।');
+    const fallbackBn = 'অনুরোধটি যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।';
+    const fallbackEn = 'Could not verify the request. Please try again.';
+    throw new Error(lang === 'en' ? data.messageEn || fallbackEn : data.message || fallbackBn);
   }
 }
 
 export async function recordLoginFailureApi(params: {
   email: string;
   portal: 'merchant' | 'admin';
-}): Promise<{ locked?: boolean; message?: string | null }> {
+}): Promise<{
+  locked?: boolean;
+  retryAfterSec?: number;
+  message?: string | null;
+  messageEn?: string | null;
+}> {
   try {
     const res = await apiFetch('/api/auth/login-record', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
       body: JSON.stringify({ outcome: 'failure', ...params }),
     });
-    const data = (await res.json()) as { locked?: boolean; message?: string | null };
+    const data = (await res.json()) as {
+      locked?: boolean;
+      retryAfterSec?: number;
+      message?: string | null;
+      messageEn?: string | null;
+    };
     return data;
   } catch {
     return {};

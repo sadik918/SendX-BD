@@ -14,6 +14,7 @@ import {
 } from '../services/firestoreService';
 import {
   botCheckApi,
+  LoginLockoutError,
   loginPrecheckApi,
   recordLoginFailureApi,
 } from '../services/prompt11Service';
@@ -54,6 +55,10 @@ export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): stri
 
   if (error instanceof ApiUnavailableError) {
     return getFriendlyApiErrorMessage(lang);
+  }
+
+  if (error instanceof LoginLockoutError) {
+    return error.getLocalizedMessage(lang);
   }
 
   const code = (error as { code?: string })?.code ?? '';
@@ -216,6 +221,7 @@ export function MerchantAuthPage({
         await botCheckApi({
           website: honeypot,
           formLoadedAtMs: formLoadedAtRef.current,
+          language,
         });
         await sendPortalPasswordResetEmail(email, 'merchant');
         setResetSentNotice(
@@ -228,6 +234,7 @@ export function MerchantAuthPage({
         await botCheckApi({
           website: honeypot,
           formLoadedAtMs: formLoadedAtRef.current,
+          language,
         });
         const phoneCheck = validateOptionalBdPhone(phone);
         await registerAccount(name, email, password, phoneCheck.normalized);
@@ -236,6 +243,7 @@ export function MerchantAuthPage({
           email: email.trim(),
           website: honeypot,
           formLoadedAtMs: formLoadedAtRef.current,
+          language,
         });
         try {
           await loginOnlyCredentials(email, password);
@@ -244,8 +252,12 @@ export function MerchantAuthPage({
             email: email.trim(),
             portal: 'merchant',
           });
-          if (rec.locked && rec.message) {
-            setError(rec.message);
+          if (rec.locked && (rec.message || rec.messageEn)) {
+            setError(
+              language === 'en'
+                ? rec.messageEn || rec.message || mapPortalAuthError(loginErr, language)
+                : rec.message || rec.messageEn || mapPortalAuthError(loginErr, language)
+            );
             return;
           }
           throw loginErr;

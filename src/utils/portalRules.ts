@@ -413,6 +413,7 @@ export function evaluateServerAdminEligibility(params: {
   sessionRevoked: boolean;
   errorCode: string | null;
   messageBn: string | null;
+  messageEn: string | null;
 } {
   if (isSessionRevokedByTimestamp(params.tokenAuthTimeMs ?? null, params.sessionInvalidBeforeMs)) {
     return {
@@ -420,6 +421,7 @@ export function evaluateServerAdminEligibility(params: {
       sessionRevoked: true,
       errorCode: 'SESSION_REVOKED',
       messageBn: 'আপনার সেশন সব ডিভাইস থেকে লগআউট করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।',
+      messageEn: 'Your session was signed out from all devices. Please log in again.',
     };
   }
 
@@ -440,6 +442,7 @@ export function evaluateServerAdminEligibility(params: {
       sessionRevoked: false,
       errorCode: 'NOT_SUPER_ADMIN',
       messageBn: 'এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই',
+      messageEn: 'This account does not have admin permission.',
     };
   }
 
@@ -448,6 +451,7 @@ export function evaluateServerAdminEligibility(params: {
     sessionRevoked: false,
     errorCode: null,
     messageBn: null,
+    messageEn: null,
   };
 }
 
@@ -466,6 +470,7 @@ export function evaluateServerMerchantEligibility(params: {
   deactivated: boolean;
   errorCode: string | null;
   messageBn: string | null;
+  messageEn: string | null;
 } {
   if (isSessionRevokedByTimestamp(params.tokenAuthTimeMs ?? null, params.sessionInvalidBeforeMs)) {
     return {
@@ -475,6 +480,7 @@ export function evaluateServerMerchantEligibility(params: {
       deactivated: false,
       errorCode: 'SESSION_REVOKED',
       messageBn: 'আপনার সেশন সব ডিভাইস থেকে লগআউট করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।',
+      messageEn: 'Your session was signed out from all devices. Please log in again.',
     };
   }
 
@@ -486,6 +492,7 @@ export function evaluateServerMerchantEligibility(params: {
       deactivated: true,
       errorCode: 'ACCOUNT_DISABLED',
       messageBn: 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। পুনরায় চালু করতে সাপোর্টে যোগাযোগ করুন।',
+      messageEn: 'Your account has been disabled. Please contact support to reactivate it.',
     };
   }
 
@@ -498,6 +505,7 @@ export function evaluateServerMerchantEligibility(params: {
       deactivated: false,
       errorCode: 'SINGLE_USER_BLOCKED',
       messageBn: 'এই সিস্টেমটি Single-User মোডে চালু আছে — শুধুমাত্র মালিক লগইন করতে পারবেন।',
+      messageEn: 'This system is running in Single-User mode — only the owner can sign in.',
     };
   }
 
@@ -508,5 +516,6 @@ export function evaluateServerMerchantEligibility(params: {
     deactivated: false,
     errorCode: null,
     messageBn: null,
+    messageEn: null,
   };
 }

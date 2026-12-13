@@ -2964,9 +2964,11 @@ export interface PortalSessionStatus {
   totpRequired?: boolean;
   adminAllowed: boolean;
   adminRejectedReasonBn: string | null;
+  adminRejectedReasonEn?: string | null;
   merchantAllowed: boolean;
   singleUserBlockedForMerchant: boolean;
   merchantRejectedReasonBn: string | null;
+  merchantRejectedReasonEn?: string | null;
   editionMode: 'provider' | 'single_user';
 }
 

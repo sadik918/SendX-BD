@@ -212,6 +212,9 @@ export interface ApiEndpointSpec {
   sampleSuccessJson: Record<string, unknown>;
 }
 
+export const DOCS_API_VERSION = 'v1';
+export const DOCS_LAST_UPDATED_ISO = '2026-12-13';
+
 export const SENDX_API_ENDPOINTS: readonly ApiEndpointSpec[] = [
   {
     id: 'send',
@@ -344,6 +347,13 @@ export const SENDX_API_ENDPOINTS: readonly ApiEndpointSpec[] = [
         descBn: 'ডিফল্ট: campaign।',
         descEn: 'Default: campaign.',
       },
+      {
+        name: 'websiteId',
+        type: 'string',
+        required: false,
+        descBn: 'ঐচ্ছিক আপনার যুক্ত ওয়েবসাইটের ID (লগ ফিল্টারিংয়ের জন্য)।',
+        descEn: 'Optional linked website ID for per-site filtering.',
+      },
     ],
     sampleSuccessJson: {
       ok: true,
@@ -390,6 +400,7 @@ export const SENDX_API_ENDPOINTS: readonly ApiEndpointSpec[] = [
         encoding: 'unicode',
         priority: 'high',
         smsType: 'otp',
+        websiteName: null,
         failureReason: null,
         refunded: false,
         createdAt: '2026-04-12T10:00:00.000Z',
@@ -498,6 +509,28 @@ export const SENDX_API_ERROR_CODES: readonly ApiErrorReferenceItem[] = [
     causeEn: 'Too many API requests per minute for this key or IP.',
     fixBn: 'কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন, এবং একসাথে অনেক নম্বর পাঠাতে /api/v1/sms/bulk ব্যবহার করুন।',
     fixEn: 'Back off and retry after a few seconds; use /api/v1/sms/bulk for multiple recipients.',
+  },
+  {
+    anchor: 'err-invalid-message',
+    httpStatus: 400,
+    errorCode: 'INVALID_MESSAGE / MESSAGE_TOO_LONG',
+    titleBn: 'বার্তা খালি বা অনুমোদিত সীমার চেয়ে বড়',
+    titleEn: 'Empty or Overly Long SMS Message',
+    causeBn: 'message ফিল্ড খালি, ১০০০ অক্ষরের বেশি, অথবা ২০ পার্টের সীমা অতিক্রম করেছে।',
+    causeEn: 'Message is empty, exceeds 1000 characters, or spans more than 20 SMS parts.',
+    fixBn: '১ থেকে ১০০০ অক্ষরের মধ্যে সংক্ষিপ্ত ও স্পষ্ট বার্তা পাঠান।',
+    fixEn: 'Keep message body between 1 and 1000 characters (max 20 SMS parts).',
+  },
+  {
+    anchor: 'err-message-not-found',
+    httpStatus: 404,
+    errorCode: 'MESSAGE_NOT_FOUND',
+    titleBn: 'SMS রেকর্ড পাওয়া যায়নি',
+    titleEn: 'SMS Message Not Found',
+    causeBn: 'প্রদত্ত messageId আপনার অ্যাকাউন্টে বা নির্বাচিত মোডে (লাইভ/স্যান্ডবক্স) নেই।',
+    causeEn: 'The messageId does not exist in your account or current mode (live vs sandbox).',
+    fixBn: 'স্যান্ডবক্সের sbm_... ID যাচাই করতে স্যান্ডবক্স কী এবং লাইভ msg_... ID যাচাই করতে লাইভ কী ব্যবহার করুন।',
+    fixEn: 'Query sandbox sbm_... IDs with a sandbox key and live msg_... IDs with a live key.',
   },
   {
     anchor: 'err-sandbox-disabled',

@@ -171,6 +171,10 @@ html[data-theme="dark"] .bg-\[\#FAF6F0\]\/90 {
   background-color: #0F1F1C !important;
 }
 
+html[data-theme="dark"] .bg-\[\#FAF6F0\]\/80,
+html[data-theme="dark"] .bg-\[\#FAF6F0\]\/70,
+html[data-theme="dark"] .bg-\[\#FAF6F0\]\/60,
+html[data-theme="dark"] .bg-\[\#FAF6F0\]\/50,
 html[data-theme="dark"] .bg-\[\#FAF8F4\],
 html[data-theme="dark"] .bg-\[\#F7F3EC\],
 html[data-theme="dark"] .bg-\[\#F9F6F0\],
@@ -228,16 +232,24 @@ html[data-theme="dark"] .text-\[\#122622\],
 html[data-theme="dark"] .text-\[\#1A2421\],
 html[data-theme="dark"] .text-\[\#1F2E2A\],
 html[data-theme="dark"] .text-\[\#22332F\],
-html[data-theme="dark"] .text-\[\#2E423E\] {
+html[data-theme="dark"] .text-\[\#2E423E\],
+html[data-theme="dark"] .text-\[\#2A3A35\],
+html[data-theme="dark"] .text-\[\#21453D\] {
   color: #F2EFE9 !important;
 }
 
 html[data-theme="dark"] .text-\[\#3B4F4A\],
+html[data-theme="dark"] .text-\[\#3B4B46\],
 html[data-theme="dark"] .text-\[\#4A5C57\],
+html[data-theme="dark"] .text-\[\#4A5A55\],
+html[data-theme="dark"] .text-\[\#4E5E59\],
 html[data-theme="dark"] .text-\[\#5A6A65\],
+html[data-theme="dark"] .text-\[\#5F6F6A\],
 html[data-theme="dark"] .text-\[\#6A7974\],
-html[data-theme="dark"] .text-\[\#7A8984\] {
-  color: #B9C4BF !important;
+html[data-theme="dark"] .text-\[\#6B7A75\],
+html[data-theme="dark"] .text-\[\#7A8984\],
+html[data-theme="dark"] .text-\[\#7A8782\] {
+  color: #C2CEC9 !important;
 }
 
 html[data-theme="dark"] .text-\[\#0E6B5C\],
@@ -262,9 +274,11 @@ html[data-theme="dark"] .text-\[\#8A5A06\] {
 
 /* Borders */
 html[data-theme="dark"] .border-\[\#ECE5DA\],
+html[data-theme="dark"] .border-\[\#ECE5DA\]\/70,
 html[data-theme="dark"] .border-\[\#E8E2D9\],
 html[data-theme="dark"] .border-\[\#D8D1C5\],
 html[data-theme="dark"] .border-\[\#F0EAE0\],
+html[data-theme="dark"] .border-\[\#F0EAE1\],
 html[data-theme="dark"] .border-\[\#E2DBD0\],
 html[data-theme="dark"] .border-\[\#DDD5C8\] {
   border-color: #2C423C !important;
@@ -291,6 +305,7 @@ html[data-theme="dark"] .border-red-200 {
 }
 
 html[data-theme="dark"] .divide-\[\#F0EAE0\] > :not([hidden]) ~ :not([hidden]),
+html[data-theme="dark"] .divide-\[\#F0EAE1\] > :not([hidden]) ~ :not([hidden]),
 html[data-theme="dark"] .divide-\[\#ECE5DA\] > :not([hidden]) ~ :not([hidden]) {
   border-color: #2C423C !important;
 }

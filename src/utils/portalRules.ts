@@ -2,7 +2,15 @@
 // Pure Portal Routing, Deep-Link & Access Control Rules (Prompt 07)
 // =============================================================================
 
-export type PortalContext = 'public' | 'merchant' | 'admin' | 'recharge' | 'status' | 'docs' | 'setup';
+export type PortalContext =
+  | 'public'
+  | 'merchant'
+  | 'admin'
+  | 'recharge'
+  | 'status'
+  | 'docs'
+  | 'setup'
+  | 'not_found';
 
 export const MERCHANT_TABS = [
   'dashboard',
@@ -328,8 +336,10 @@ export function resolvePortalFromLocation(
           ? 'refund'
           : null;
 
+  const isKnownPublicRoot = lower === '/' || lower === '' || legalDoc !== null;
+
   return {
-    portal: 'public',
+    portal: isKnownPublicRoot ? 'public' : 'not_found',
     tenantSlug,
     setupToken: null,
     merchantTab: 'dashboard',
@@ -341,6 +351,22 @@ export function resolvePortalFromLocation(
     authMode: 'login',
     paymentReturnRef: null,
   };
+}
+
+/**
+ * Returns true only when a public contact line (phone, email, or address)
+ * has a real, non-placeholder value suitable for public display.
+ */
+export function isValidPublicContactValue(raw: string | null | undefined): boolean {
+  if (!raw || typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (/^[-—–._\s]+$/.test(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('xxx')) return false;
+  if (lower.includes('example.com') || lower.includes('your-domain')) return false;
+  if (/^\+?880\s*1[0-9]?\s*0{6,}$/.test(trimmed.replace(/-/g, ''))) return false;
+  return true;
 }
 
 // =============================================================================

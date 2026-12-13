@@ -8,6 +8,7 @@ import {
   MapPin,
   Menu,
   Phone,
+  RefreshCw,
   Send,
   ShoppingBag,
   Smartphone,
@@ -20,7 +21,8 @@ import type {
   PublicSiteContent,
   UserProfile,
 } from '../types/models';
-import { buildTenantPrefixedPath } from '../utils/portalRules';
+import { buildTenantPrefixedPath, isValidPublicContactValue } from '../utils/portalRules';
+import { DEFAULT_PUBLIC_SITE_CONTENT } from '../utils/prompt05Rules';
 import { formatNumber } from '../utils/smsUtils';
 import { useBrand } from './BrandContext';
 import { BrandWordmark } from './BrandWordmark';
@@ -30,10 +32,48 @@ import { usePreferences } from './PreferencesContext';
 
 export type LegalDocType = 'terms' | 'privacy' | 'refund';
 
+const DEFAULT_FAQ_TRANSLATIONS_EN: Record<string, { question: string; answer: string }> = {
+  faq_how_it_works: {
+    question: 'How does this SMS gateway work?',
+    answer:
+      'Your website sends an SMS request to our server using your API Key. The message enters the queue as pending and is sent directly through the real SIM card inside your gateway phone.',
+  },
+  faq_sender_id: {
+    question: 'Which number sends the SMS, and is brand masking supported?',
+    answer:
+      'All SMS messages are sent from standard Bangladeshi SIM numbers inside the gateway phone. There is no brand-name masking or fake sender ID.',
+  },
+  faq_speed: {
+    question: 'How fast are SMS messages delivered?',
+    answer:
+      'When a gateway phone is online, queued messages usually start sending within seconds. OTPs and urgent alerts automatically take priority ahead of bulk campaigns.',
+  },
+  faq_recharge: {
+    question: 'How do I recharge when my balance runs low?',
+    answer:
+      'You can purchase a plan or custom top-up anytime from Plans & Recharge inside your dashboard or via your website recharge link. Credits are added automatically once payment is verified.',
+  },
+  faq_refund: {
+    question: 'Are credits refunded if an SMS fails?',
+    answer:
+      'Yes. If a gateway phone reports an SMS as failed or if a stuck message expires without sending, the deducted SMS parts are automatically refunded back to your wallet.',
+  },
+};
+
+const DEFAULT_LEGAL_TEXT_EN: Record<LegalDocType, string> = {
+  terms:
+    '1. This platform may only be used for legitimate business notifications, order updates, OTP verification, and consented promotional messages.\n\n2. Accounts sending fraudulent, spam, or unlawful messages under Bangladeshi law may be suspended.\n\n3. All SMS messages are sent from standard SIM numbers on connected gateway phones; no brand masking or unrealistic delivery guarantees are implied.\n\n4. Customers are responsible for keeping their API Key, Webhook Secret, and account password secure.',
+  privacy:
+    '1. We store only the information needed to operate the service (name, email, recipient numbers, message logs, and transaction records).\n\n2. API Keys, Webhook Secrets, and device keys are stored hashed or server-encrypted and are never displayed again in plaintext.\n\n3. Your contacts and SMS history stay strictly isolated to your account and are never sold or shared with other customers.\n\n4. You can export your contacts, SMS history, and ledger records from the panel at any time.',
+  refund:
+    '1. If an SMS fails on the gateway phone or expires without sending, the deducted SMS parts are automatically returned to your wallet balance.\n\n2. Paid plan credits follow the purchased plan terms. If an accidental overpayment or mismatch occurs, support will review and adjust it.\n\n3. For billing or refund assistance, reach out via the support contact listed in the footer or your merchant Support tab.',
+};
+
 interface LandingPageProps {
   plans: PlanRecord[];
   plansLoading: boolean;
   plansError?: 'permission-denied' | 'unavailable' | null;
+  onRetryPlans?: () => void;
   publicSettings: PublicSettings;
   publicSiteContent: PublicSiteContent;
   maintenance?: MaintenanceSettings | null;
@@ -49,6 +89,7 @@ export function LandingPage({
   plans,
   plansLoading,
   plansError = null,
+  onRetryPlans,
   publicSettings,
   publicSiteContent,
   maintenance = null,
@@ -96,50 +137,113 @@ export function LandingPage({
   };
 
   const isSingleUser = edition.mode === 'single_user';
-  const contactPhone = branding.supportPhone || publicSettings.contactPhone;
-  const contactEmail = branding.supportEmail || publicSettings.contactEmail;
+  const rawContactPhone = branding.supportPhone || publicSettings.contactPhone;
+  const rawContactEmail = branding.supportEmail || publicSettings.contactEmail;
+  const rawContactAddress = publicSettings.contactAddress;
+
+  const validPhone = isValidPublicContactValue(rawContactPhone) ? rawContactPhone.trim() : null;
+  const validEmail = isValidPublicContactValue(rawContactEmail) ? rawContactEmail.trim() : null;
+  const validAddress = isValidPublicContactValue(rawContactAddress)
+    ? rawContactAddress.trim()
+    : null;
+  const hasAnyValidContact = Boolean(validPhone || validEmail || validAddress);
 
   const steps = isSingleUser
     ? [
         {
           num: '01',
-          title: 'গেটওয়ে ফোন যুক্ত করুন',
-          desc: 'সেটআপ প্যানেল থেকে আপনার অ্যান্ড্রয়েড গেটওয়ে ফোন ও SIM যুক্ত করুন।',
+          title: tr('গেটওয়ে ফোন যুক্ত করুন', 'Connect Gateway Phone'),
+          desc: tr(
+            'সেটআপ প্যানেল থেকে আপনার অ্যান্ড্রয়েড গেটওয়ে ফোন ও SIM যুক্ত করুন।',
+            'Pair your Android gateway phone and active SIM from the setup panel.'
+          ),
           icon: Smartphone,
         },
         {
           num: '02',
-          title: 'API Key নিন',
-          desc: 'প্যানেল থেকে আপনার নিজস্ব ওয়েবসাইটের জন্য নিরাপদ API Key তৈরি করুন।',
+          title: tr('API Key নিন', 'Get Your API Key'),
+          desc: tr(
+            'প্যানেল থেকে আপনার নিজস্ব ওয়েবসাইটের জন্য নিরাপদ API Key তৈরি করুন।',
+            'Generate a secure API Key from the dashboard for your website.'
+          ),
           icon: KeyRound,
         },
         {
           num: '03',
-          title: 'ওয়েবসাইট থেকে SMS পাঠান',
-          desc: 'অর্ডার কনফার্মেশন ও OTP বার্তা সরাসরি গ্রাহকের ফোনে পাঠান।',
+          title: tr('ওয়েবসাইট থেকে SMS পাঠান', 'Send SMS from Your Site'),
+          desc: tr(
+            'অর্ডার কনফার্মেশন ও OTP বার্তা সরাসরি গ্রাহকের ফোনে পাঠান।',
+            'Deliver order confirmations and OTP codes straight to customer phones.'
+          ),
           icon: Send,
         },
       ]
     : [
         {
           num: '01',
-          title: 'প্ল্যান কিনুন',
-          desc: 'আপনার ব্যবসার চাহিদা অনুযায়ী পছন্দের SMS প্ল্যান বেছে নিন।',
+          title: tr('প্ল্যান কিনুন', 'Choose a Plan'),
+          desc: tr(
+            'আপনার ব্যবসার চাহিদা অনুযায়ী পছন্দের SMS প্ল্যান বেছে নিন।',
+            'Pick an SMS package that fits your business volume.'
+          ),
           icon: ShoppingBag,
         },
         {
           num: '02',
-          title: 'API Key নিন',
-          desc: 'ড্যাশবোর্ড থেকে আপনার অ্যাকাউন্টের নিরাপদ API Key তৈরি করুন।',
+          title: tr('API Key নিন', 'Get Your API Key'),
+          desc: tr(
+            'ড্যাশবোর্ড থেকে আপনার অ্যাকাউন্টের নিরাপদ API Key তৈরি করুন।',
+            'Create a secure API Key for your account inside the dashboard.'
+          ),
           icon: KeyRound,
         },
         {
           num: '03',
-          title: 'ওয়েবসাইট থেকে SMS পাঠান',
-          desc: 'অর্ডার কনফার্মেশন ও OTP বার্তা সরাসরি গ্রাহকের ফোনে পাঠান।',
+          title: tr('ওয়েবসাইট থেকে SMS পাঠান', 'Send SMS from Your Site'),
+          desc: tr(
+            'অর্ডার কনফার্মেশন ও OTP বার্তা সরাসরি গ্রাহকের ফোনে পাঠান।',
+            'Send order confirmations and OTP codes directly to customer phones.'
+          ),
           icon: Send,
         },
       ];
+
+  const resolveFaqText = (faq: { id: string; question: string; answer: string }) => {
+    if (language === 'en') {
+      const defItem = DEFAULT_PUBLIC_SITE_CONTENT.faqs.find((f) => f.id === faq.id);
+      const enItem = DEFAULT_FAQ_TRANSLATIONS_EN[faq.id];
+      if (enItem && defItem) {
+        const questionUnchanged = faq.question.trim() === defItem.question.trim();
+        const answerUnchanged = faq.answer.trim() === defItem.answer.trim();
+        return {
+          question: questionUnchanged ? enItem.question : faq.question,
+          answer: answerUnchanged ? enItem.answer : faq.answer,
+        };
+      }
+    }
+    return { question: faq.question, answer: faq.answer };
+  };
+
+  const resolveLegalBody = (docType: LegalDocType): string => {
+    const raw =
+      docType === 'terms'
+        ? publicSiteContent.termsText
+        : docType === 'privacy'
+          ? publicSiteContent.privacyText
+          : publicSiteContent.refundText;
+    if (language === 'en') {
+      const defRaw =
+        docType === 'terms'
+          ? DEFAULT_PUBLIC_SITE_CONTENT.termsText
+          : docType === 'privacy'
+            ? DEFAULT_PUBLIC_SITE_CONTENT.privacyText
+            : DEFAULT_PUBLIC_SITE_CONTENT.refundText;
+      if (raw.trim() === defRaw.trim()) {
+        return DEFAULT_LEGAL_TEXT_EN[docType];
+      }
+    }
+    return raw;
+  };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF6F0] text-[#1A2421]">
@@ -149,21 +253,36 @@ export function LandingPage({
       {/* Header — Strict 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 bg-[#FAF6F0]/95 backdrop-blur-md border-b border-[#E8E2D9]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
-          <a href="#top" className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] rounded-lg">
+          <a
+            href="#top"
+            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] rounded-lg"
+          >
             <BrandWordmark size="lg" />
           </a>
 
-          <nav aria-label="প্রধান নেভিগেশন" className="hidden md:flex items-center gap-7 text-[15px] font-medium text-[#3B4B46]">
+          <nav
+            aria-label={tr('প্রধান নেভিগেশন', 'Main navigation')}
+            className="hidden md:flex items-center gap-7 text-[15px] font-medium text-[#3B4B46]"
+          >
             {!isSingleUser && (
-              <a href="#plans" className="hover:text-[var(--brand-primary)] transition-colors whitespace-nowrap shrink-0">
-                প্ল্যান
+              <a
+                href="#plans"
+                className="hover:text-[var(--brand-primary)] transition-colors whitespace-nowrap shrink-0"
+              >
+                {tr('প্ল্যান', 'Plans')}
               </a>
             )}
-            <a href="#how-it-works" className="hover:text-[var(--brand-primary)] transition-colors whitespace-nowrap shrink-0">
-              কীভাবে কাজ করে
+            <a
+              href="#how-it-works"
+              className="hover:text-[var(--brand-primary)] transition-colors whitespace-nowrap shrink-0"
+            >
+              {tr('কীভাবে কাজ করে', 'How It Works')}
             </a>
-            <a href="#faq" className="hover:text-[var(--brand-primary)] transition-colors whitespace-nowrap shrink-0">
-              জিজ্ঞাসা
+            <a
+              href="#faq"
+              className="hover:text-[var(--brand-primary)] transition-colors whitespace-nowrap shrink-0"
+            >
+              {tr('জিজ্ঞাসা', 'FAQ')}
             </a>
             <a
               href={docsHref}
@@ -184,7 +303,7 @@ export function LandingPage({
                 onClick={() => onOpenAuth('login')}
                 className="hover:text-[var(--brand-primary)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                লগইন
+                {tr('লগইন', 'Login')}
               </button>
             )}
           </nav>
@@ -197,7 +316,7 @@ export function LandingPage({
                 onClick={onEnterPanel}
                 className="min-h-[42px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                ড্যাশবোর্ড
+                {tr('ড্যাশবোর্ড', 'Dashboard')}
               </button>
             ) : isSingleUser ? (
               <button
@@ -205,7 +324,7 @@ export function LandingPage({
                 onClick={() => onOpenAuth('login')}
                 className="min-h-[42px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                লগইন
+                {tr('লগইন', 'Login')}
               </button>
             ) : (
               <button
@@ -213,14 +332,18 @@ export function LandingPage({
                 onClick={() => onOpenAuth('register')}
                 className="min-h-[42px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                শুরু করুন
+                {tr('শুরু করুন', 'Get Started')}
               </button>
             )}
 
             <button
               type="button"
               onClick={() => setMobileMenuOpen((v) => !v)}
-              aria-label={mobileMenuOpen ? 'মেনু বন্ধ করুন' : 'মেনু খুলুন'}
+              aria-label={
+                mobileMenuOpen
+                  ? tr('মেনু বন্ধ করুন', 'Close menu')
+                  : tr('মেনু খুলুন', 'Open menu')
+              }
               aria-expanded={mobileMenuOpen}
               className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#1A2421] hover:bg-white transition-colors cursor-pointer"
             >
@@ -238,7 +361,7 @@ export function LandingPage({
                 onClick={() => setMobileMenuOpen(false)}
                 className="block min-h-[44px] px-3 py-2.5 rounded-xl text-[15px] font-medium text-[#1A2421] hover:bg-[#FAF6F0]"
               >
-                প্ল্যান
+                {tr('প্ল্যান', 'Plans')}
               </a>
             )}
             <a
@@ -246,14 +369,14 @@ export function LandingPage({
               onClick={() => setMobileMenuOpen(false)}
               className="block min-h-[44px] px-3 py-2.5 rounded-xl text-[15px] font-medium text-[#1A2421] hover:bg-[#FAF6F0]"
             >
-              কীভাবে কাজ করে
+              {tr('কীভাবে কাজ করে', 'How It Works')}
             </a>
             <a
               href="#faq"
               onClick={() => setMobileMenuOpen(false)}
               className="block min-h-[44px] px-3 py-2.5 rounded-xl text-[15px] font-medium text-[#1A2421] hover:bg-[#FAF6F0]"
             >
-              জিজ্ঞাসা
+              {tr('জিজ্ঞাসা', 'FAQ')}
             </a>
             <a
               href={docsHref}
@@ -277,7 +400,7 @@ export function LandingPage({
                 }}
                 className="w-full text-left min-h-[44px] px-3 py-2.5 rounded-xl text-[15px] font-medium brand-text hover:bg-[#FAF6F0] cursor-pointer"
               >
-                লগইন
+                {tr('লগইন', 'Login')}
               </button>
             )}
           </div>
@@ -308,18 +431,28 @@ export function LandingPage({
                 : maintenance.plannedBannerBn || maintenance.plannedBannerEn}
             </div>
           )}
+
         {/* Hero Section */}
         <section id="top" className="max-w-6xl mx-auto px-4 sm:px-6 pt-10 pb-16 sm:pt-16 sm:pb-24">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
             <div className="lg:col-span-7 space-y-6">
               <h1 className="text-[32px] sm:text-[44px] lg:text-[50px] font-bold leading-[1.22] text-[#122622]">
-                আপনার ওয়েবসাইট থেকেই গ্রাহকের ফোনে SMS পাঠান
+                {tr(
+                  'আপনার ওয়েবসাইট থেকেই গ্রাহকের ফোনে SMS পাঠান',
+                  'Send SMS to Customer Phones Directly from Your Website'
+                )}
               </h1>
 
               <p className="text-base sm:text-lg text-[#4A5A55] max-w-xl leading-relaxed">
                 {isSingleUser
-                  ? 'নিজস্ব ওয়েবসাইট ও ব্যবসার জন্য সরাসরি SIM-ভিত্তিক Bulk SMS এবং OTP API গেটওয়ে।'
-                  : 'বাংলাদেশের ই-কমার্স ও ব্যবসার জন্য সহজ Bulk SMS এবং OTP API গেটওয়ে।'}
+                  ? tr(
+                      'নিজস্ব ওয়েবসাইট ও ব্যবসার জন্য সরাসরি SIM-ভিত্তিক Bulk SMS এবং OTP API গেটওয়ে।',
+                      'Direct SIM-based Bulk SMS and OTP API gateway for your own website and business.'
+                    )
+                  : tr(
+                      'বাংলাদেশের ই-কমার্স ও ব্যবসার জন্য সহজ Bulk SMS এবং OTP API গেটওয়ে।',
+                      'Simple Bulk SMS and OTP API gateway built for Bangladeshi e-commerce and businesses.'
+                    )}
               </p>
 
               <div className="flex flex-wrap items-center gap-3 pt-2">
@@ -329,7 +462,7 @@ export function LandingPage({
                     onClick={() => (currentUser ? onEnterPanel() : onOpenAuth('login'))}
                     className="min-h-[48px] px-6 py-3 rounded-xl brand-bg text-white font-semibold text-[15px] inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
                   >
-                    {currentUser ? 'প্যানেলে যান' : 'লগইন'}
+                    {currentUser ? tr('প্যানেলে যান', 'Open Panel') : tr('লগইন', 'Login')}
                     <ArrowRight className="w-4 h-4" />
                   </button>
                 ) : (
@@ -338,7 +471,7 @@ export function LandingPage({
                       href="#plans"
                       className="min-h-[48px] px-6 py-3 rounded-xl brand-bg text-white font-semibold text-[15px] inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
                     >
-                      প্ল্যান দেখুন
+                      {tr('প্ল্যান দেখুন', 'View Plans')}
                       <ArrowRight className="w-4 h-4" />
                     </a>
                     <button
@@ -346,7 +479,7 @@ export function LandingPage({
                       onClick={() => (currentUser ? onEnterPanel() : onOpenAuth('register'))}
                       className="min-h-[48px] px-6 py-3 rounded-xl bg-white brand-text border border-[var(--brand-primary)]/25 font-semibold text-[15px] inline-flex items-center justify-center hover:bg-[var(--brand-soft)] transition-colors whitespace-nowrap cursor-pointer"
                     >
-                      {currentUser ? 'প্যানেলে যান' : 'অ্যাকাউন্ট খুলুন'}
+                      {currentUser ? tr('প্যানেলে যান', 'Open Panel') : tr('অ্যাকাউন্ট খুলুন', 'Create Account')}
                     </button>
                   </>
                 )}
@@ -357,8 +490,12 @@ export function LandingPage({
             <div className="lg:col-span-5 flex justify-center lg:justify-end">
               <div className="w-full max-w-[340px] card-surface p-5 border border-[#ECE5DA]">
                 <div className="flex items-center justify-between pb-3 mb-4 border-b border-[#F0EAE1]">
-                  <span className="text-xs font-semibold brand-text">SMS প্রিভিউ</span>
-                  <span className="text-xs text-[#6B7A75]">নমুনা প্রদর্শনী</span>
+                  <span className="text-xs font-semibold brand-text">
+                    {tr('SMS প্রিভিউ', 'SMS Preview')}
+                  </span>
+                  <span className="text-xs text-[#6B7A75]">
+                    {tr('নমুনা প্রদর্শনী', 'Sample Preview')}
+                  </span>
                 </div>
 
                 {/* Inner Phone Screen Frame */}
@@ -370,14 +507,19 @@ export function LandingPage({
                   </div>
 
                   <div className="text-center text-[11px] text-[#7A8782] pt-1">
-                    আজ · নমুনা অর্ডার বার্তা
+                    {tr('আজ · নমুনা অর্ডার বার্তা', 'Today · Sample Order Message')}
                   </div>
 
                   {/* Sample Order Confirmation Bubble */}
                   <div className="bg-white rounded-2xl rounded-tl-sm p-3.5 shadow-[0_1px_6px_rgba(14,107,92,0.06)] border border-[#EFEAE2] space-y-1.5">
-                    <div className="text-xs font-semibold brand-text tabular-nums">+880 18XX-XXXXXX</div>
+                    <div className="text-xs font-semibold brand-text tabular-nums">
+                      {tr('গেটওয়ে SIM নম্বর', 'Gateway SIM Number')}
+                    </div>
                     <p className="text-[13.5px] leading-relaxed text-[#1A2421]">
-                      ধন্যবাদ! আপনার অর্ডার #BD-1042 নিশ্চিত হয়েছে। ডেলিভারির আগে কুরিয়ার কল করবে।
+                      {tr(
+                        'ধন্যবাদ! আপনার অর্ডার #BD-1042 নিশ্চিত হয়েছে। ডেলিভারির আগে কুরিয়ার কল করবে।',
+                        'Thank you! Your order #BD-1042 is confirmed. The courier will call before delivery.'
+                      )}
                     </p>
                     <div className="text-[11px] text-[#7A8782] text-right tabular-nums">
                       10:15 AM
@@ -386,9 +528,23 @@ export function LandingPage({
 
                   {/* Sample OTP Bubble */}
                   <div className="bg-white rounded-2xl rounded-tl-sm p-3.5 shadow-[0_1px_6px_rgba(14,107,92,0.06)] border border-[#EFEAE2] space-y-1.5">
-                    <div className="text-xs font-semibold text-[#A66E0A]">লগইন OTP</div>
+                    <div className="text-xs font-semibold text-[#A66E0A]">
+                      {tr('লগইন OTP', 'Login OTP')}
+                    </div>
                     <p className="text-[13.5px] leading-relaxed text-[#1A2421]">
-                      আপনার যাচাইকরণ কোড: <span className="font-mono font-bold tracking-wider brand-text">482910</span>। কোডটি কারো সাথে শেয়ার করবেন না।
+                      {language === 'en' ? (
+                        <>
+                          Your verification code:{' '}
+                          <span className="font-mono font-bold tracking-wider brand-text">482910</span>.
+                          Do not share this code with anyone.
+                        </>
+                      ) : (
+                        <>
+                          আপনার যাচাইকরণ কোড:{' '}
+                          <span className="font-mono font-bold tracking-wider brand-text">482910</span>।
+                          কোডটি কারো সাথে শেয়ার করবেন না।
+                        </>
+                      )}
                     </p>
                     <div className="text-[11px] text-[#7A8782] text-right tabular-nums">
                       10:16 AM
@@ -403,7 +559,9 @@ export function LandingPage({
         {/* How It Works — 3 Steps */}
         <section id="how-it-works" className="py-14 sm:py-20 bg-white border-y border-[#ECE5DA]">
           <div className="max-w-6xl mx-auto px-4 sm:px-6 space-y-10">
-            <h2 className="text-2xl sm:text-3xl font-bold text-[#122622]">কীভাবে কাজ করে</h2>
+            <h2 className="text-2xl sm:text-3xl font-bold text-[#122622]">
+              {tr('কীভাবে কাজ করে', 'How It Works')}
+            </h2>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               {steps.map((step) => {
@@ -434,7 +592,9 @@ export function LandingPage({
         {!isSingleUser && (
           <section id="plans" className="py-14 sm:py-20">
             <div className="max-w-6xl mx-auto px-4 sm:px-6 space-y-10">
-              <h2 className="text-2xl sm:text-3xl font-bold text-[#122622]">প্ল্যান সমূহ</h2>
+              <h2 className="text-2xl sm:text-3xl font-bold text-[#122622]">
+                {tr('প্ল্যান সমূহ', 'SMS Plans')}
+              </h2>
 
               {plansLoading ? (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -450,34 +610,36 @@ export function LandingPage({
                     </div>
                   ))}
                 </div>
-              ) : plansError === 'permission-denied' ? (
-                <div className="card-surface p-8 text-center space-y-2 border border-amber-300/70">
-                  <p className="text-base font-semibold text-[#122622]">
+              ) : plansError ? (
+                <div
+                  className="card-surface p-8 text-center space-y-4 border border-[#ECE5DA]"
+                  data-testid="plans-unavailable-state"
+                >
+                  <p className="text-base font-medium text-[#122622]">
                     {tr(
-                      'ডাটাবেজ অনুমতির কারণে প্ল্যান লোড করা যায়নি',
-                      'Plans could not load due to database permissions'
-                    )}
-                  </p>
-                  <p className="text-sm text-[#4E5E59]">
-                    {tr(
-                      'অ্যাডমিন অনুগ্রহ করে Firebase Console থেকে firestore.rules প্রকাশ করুন।',
-                      'Admin: please publish firestore.rules in your Firebase Console.'
-                    )}
-                  </p>
-                </div>
-              ) : plansError === 'unavailable' ? (
-                <div className="card-surface p-8 text-center">
-                  <p className="text-base text-[#4E5E59]">
-                    {tr(
-                      'এই মুহূর্তে প্ল্যানের তথ্য আনা যায়নি। কিছুক্ষণ পর আবার চেষ্টা করুন।',
+                      'এই মুহূর্তে প্ল্যানের তালিকা লোড করা যায়নি। একটু পরে আবার চেষ্টা করুন।',
                       'Could not load plans right now. Please try again shortly.'
                     )}
                   </p>
+                  {onRetryPlans && (
+                    <button
+                      type="button"
+                      onClick={onRetryPlans}
+                      data-testid="plans-retry-btn"
+                      className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      {tr('আবার চেষ্টা করুন', 'Retry')}
+                    </button>
+                  )}
                 </div>
               ) : plans.length === 0 ? (
                 <div className="card-surface p-8 text-center">
                   <p className="text-base text-[#4E5E59]">
-                    এখনও কোনো প্ল্যান যুক্ত করা হয়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার দেখুন।
+                    {tr(
+                      'এখনও কোনো প্ল্যান যুক্ত করা হয়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার দেখুন।',
+                      'No plans have been published yet. Please check back shortly.'
+                    )}
                   </p>
                 </div>
               ) : (
@@ -495,10 +657,12 @@ export function LandingPage({
                       >
                         <div className="space-y-5">
                           <div className="flex items-center justify-between gap-2">
-                            <h3 data-no-translate="true" className="text-xl font-bold text-[#122622]">{plan.name}</h3>
+                            <h3 data-no-translate="true" className="text-xl font-bold text-[#122622]">
+                              {plan.name}
+                            </h3>
                             {plan.isPopular && (
                               <span className="text-xs font-bold text-[#A66E0A] tracking-wide">
-                                জনপ্রিয়
+                                {tr('জনপ্রিয়', 'Popular')}
                               </span>
                             )}
                           </div>
@@ -508,22 +672,36 @@ export function LandingPage({
                               ৳{formatNumber(plan.priceBdt)}
                             </div>
                             <div className="text-sm font-medium text-[#4E5E59] tabular-nums">
-                              {formatNumber(plan.smsCount)} SMS · প্রতি SMS ৳{perSmsCost}
+                              {formatNumber(plan.smsCount)} SMS ·{' '}
+                              {tr(`প্রতি SMS ৳${perSmsCost}`, `৳${perSmsCost} per SMS`)}
                             </div>
                           </div>
 
                           <ul className="space-y-2.5 pt-3 border-t border-[#F0EAE1] text-sm text-[#3B4B46]">
                             <li className="flex items-center gap-2.5">
                               <Check className="w-4 h-4 brand-text shrink-0" />
-                              <span className="tabular-nums">{formatNumber(plan.smsCount)} SMS ব্যালেন্স</span>
+                              <span className="tabular-nums">
+                                {formatNumber(plan.smsCount)}{' '}
+                                {tr('SMS ব্যালেন্স', 'SMS credits')}
+                              </span>
                             </li>
                             <li className="flex items-center gap-2.5">
                               <Check className="w-4 h-4 brand-text shrink-0" />
-                              <span>নিজস্ব API Key ও ওয়েবসাইট সংযোগ</span>
+                              <span>
+                                {tr(
+                                  'নিজস্ব API Key ও ওয়েবসাইট সংযোগ',
+                                  'Dedicated API Key & website integration'
+                                )}
+                              </span>
                             </li>
                             <li className="flex items-center gap-2.5">
                               <Check className="w-4 h-4 brand-text shrink-0" />
-                              <span>বাংলা ও ইংরেজি SMS সাপোর্ট</span>
+                              <span>
+                                {tr(
+                                  'বাংলা ও ইংরেজি SMS সাপোর্ট',
+                                  'Bangla & English SMS support'
+                                )}
+                              </span>
                             </li>
                           </ul>
                         </div>
@@ -537,7 +715,7 @@ export function LandingPage({
                               : 'bg-[#FAF6F0] brand-text hover:bg-[var(--brand-soft)] border border-[var(--brand-primary)]/20'
                           }`}
                         >
-                          প্ল্যান নির্বাচন করুন
+                          {tr('প্ল্যান নির্বাচন করুন', 'Select Plan')}
                         </button>
                       </div>
                     );
@@ -552,11 +730,14 @@ export function LandingPage({
         {publicSiteContent.faqs.length > 0 && (
           <section id="faq" className="py-14 sm:py-20 bg-white border-t border-[#ECE5DA]">
             <div className="max-w-4xl mx-auto px-4 sm:px-6 space-y-8">
-              <h2 className="text-2xl sm:text-3xl font-bold text-[#122622]">সাধারণ জিজ্ঞাসা</h2>
+              <h2 className="text-2xl sm:text-3xl font-bold text-[#122622]">
+                {tr('সাধারণ জিজ্ঞাসা', 'Frequently Asked Questions')}
+              </h2>
 
               <div className="space-y-3">
                 {publicSiteContent.faqs.map((faq) => {
                   const isOpen = openFaqId === faq.id;
+                  const text = resolveFaqText(faq);
                   return (
                     <div
                       key={faq.id}
@@ -569,7 +750,7 @@ export function LandingPage({
                         data-testid={`faq-toggle-${faq.id}`}
                         className="w-full min-h-[54px] px-5 py-4 text-left flex items-center justify-between gap-4 font-bold text-base text-[#122622] cursor-pointer hover:bg-[#FAF6F0]"
                       >
-                        <span data-no-translate="true">{faq.question}</span>
+                        <span>{text.question}</span>
                         <ChevronDown
                           className={`w-5 h-5 brand-text shrink-0 transition-transform ${
                             isOpen ? 'rotate-180' : ''
@@ -579,10 +760,9 @@ export function LandingPage({
                       {isOpen && (
                         <div
                           data-testid={`faq-answer-${faq.id}`}
-                          data-no-translate="true"
-                          className="px-5 pb-4 pt-1 text-sm text-[#3B4B46] leading-relaxed border-t border-[#ECE5DA]/70 bg-white"
+                          className="px-5 pb-4 pt-3 text-sm text-[#3B4B46] leading-relaxed border-t border-[#ECE5DA]/70 bg-white"
                         >
-                          {faq.answer}
+                          {text.answer}
                         </div>
                       )}
                     </div>
@@ -600,10 +780,16 @@ export function LandingPage({
           <div className="space-y-2.5 max-w-md">
             <BrandWordmark size="md" />
             <p className="text-sm text-[#4E5E59] leading-relaxed">
-              বাংলাদেশের ব্যবসার জন্য নির্ভরযোগ্য ওয়েবসাইট Bulk SMS ও OTP গেটওয়ে প্ল্যাটফর্ম।
+              {tr(
+                'বাংলাদেশের ব্যবসার জন্য নির্ভরযোগ্য ওয়েবসাইট Bulk SMS ও OTP গেটওয়ে প্ল্যাটফর্ম।',
+                'Reliable website Bulk SMS and OTP gateway platform built for businesses in Bangladesh.'
+              )}
             </p>
             <p className="text-xs text-[#6B7A75] leading-relaxed">
-              সব SMS গেটওয়ে ফোনের সাধারণ SIM নম্বর থেকে পাঠানো হয় — কোনো ব্র্যান্ড-নেম মাস্কিং নেই।
+              {tr(
+                'সব SMS গেটওয়ে ফোনের সাধারণ SIM নম্বর থেকে পাঠানো হয় — কোনো ব্র্যান্ড-নেম মাস্কিং নেই।',
+                'All SMS messages are sent from standard gateway phone SIM numbers — no brand-name masking.'
+              )}
             </p>
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-2 text-xs font-semibold brand-text">
               <button
@@ -612,7 +798,7 @@ export function LandingPage({
                 data-testid="footer-link-terms"
                 className="hover:underline cursor-pointer"
               >
-                শর্তাবলী
+                {tr('শর্তাবলী', 'Terms')}
               </button>
               <button
                 type="button"
@@ -620,7 +806,7 @@ export function LandingPage({
                 data-testid="footer-link-privacy"
                 className="hover:underline cursor-pointer"
               >
-                গোপনীয়তা নীতি
+                {tr('গোপনীয়তা নীতি', 'Privacy Policy')}
               </button>
               <button
                 type="button"
@@ -628,7 +814,7 @@ export function LandingPage({
                 data-testid="footer-link-refund"
                 className="hover:underline cursor-pointer"
               >
-                রিফান্ড নীতি
+                {tr('রিফান্ড নীতি', 'Refund Policy')}
               </button>
               <a
                 href={statusHref}
@@ -659,21 +845,31 @@ export function LandingPage({
             </div>
           </div>
 
-          <div className="space-y-2 text-sm text-[#3B4B46]">
-            <div className="font-semibold text-[#122622]">যোগাযোগ</div>
-            <div className="flex items-center gap-2 tabular-nums">
-              <Phone className="w-4 h-4 brand-text shrink-0" />
-              <span data-no-translate="true">{contactPhone || '—'}</span>
+          {hasAnyValidContact && (
+            <div className="space-y-2 text-sm text-[#3B4B46]" data-testid="footer-contact-block">
+              <div className="font-semibold text-[#122622]">
+                {tr('যোগাযোগ', 'Contact')}
+              </div>
+              {validPhone && (
+                <div className="flex items-center gap-2 tabular-nums">
+                  <Phone className="w-4 h-4 brand-text shrink-0" />
+                  <span data-no-translate="true">{validPhone}</span>
+                </div>
+              )}
+              {validEmail && (
+                <div className="flex items-center gap-2">
+                  <Mail className="w-4 h-4 brand-text shrink-0" />
+                  <span data-no-translate="true">{validEmail}</span>
+                </div>
+              )}
+              {validAddress && (
+                <div className="flex items-center gap-2">
+                  <MapPin className="w-4 h-4 brand-text shrink-0" />
+                  <span>{validAddress}</span>
+                </div>
+              )}
             </div>
-            <div className="flex items-center gap-2">
-              <Mail className="w-4 h-4 brand-text shrink-0" />
-              <span data-no-translate="true">{contactEmail || '—'}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <MapPin className="w-4 h-4 brand-text shrink-0" />
-              <span data-no-translate="true">{publicSettings.contactAddress || '—'}</span>
-            </div>
-          </div>
+          )}
         </div>
       </footer>
 
@@ -682,10 +878,10 @@ export function LandingPage({
         open={Boolean(activeLegalDoc)}
         title={
           activeLegalDoc === 'terms'
-            ? 'ব্যবহারের শর্তাবলী'
+            ? tr('ব্যবহারের শর্তাবলী', 'Terms of Service')
             : activeLegalDoc === 'privacy'
-              ? 'গোপনীয়তা নীতি'
-              : 'রিফান্ড ও ফেরত নীতি'
+              ? tr('গোপনীয়তা নীতি', 'Privacy Policy')
+              : tr('রিফান্ড ও ফেরত নীতি', 'Refund Policy')
         }
         onClose={closeLegalModal}
         maxWidthClass="max-w-2xl"
@@ -695,9 +891,9 @@ export function LandingPage({
             <div className="flex flex-wrap gap-2 border-b border-[#F0EAE1] pb-3">
               {(
                 [
-                  { id: 'terms', label: 'শর্তাবলী' },
-                  { id: 'privacy', label: 'গোপনীয়তা নীতি' },
-                  { id: 'refund', label: 'রিফান্ড নীতি' },
+                  { id: 'terms', label: tr('শর্তাবলী', 'Terms') },
+                  { id: 'privacy', label: tr('গোপনীয়তা নীতি', 'Privacy Policy') },
+                  { id: 'refund', label: tr('রিফান্ড নীতি', 'Refund Policy') },
                 ] as const
               ).map((tab) => (
                 <button
@@ -717,14 +913,9 @@ export function LandingPage({
 
             <div
               data-testid="legal-modal-content"
-              data-no-translate="true"
               className="whitespace-pre-line text-sm text-[#2A3A35] leading-relaxed max-h-[60vh] overflow-y-auto pr-1"
             >
-              {activeLegalDoc === 'terms'
-                ? publicSiteContent.termsText
-                : activeLegalDoc === 'privacy'
-                  ? publicSiteContent.privacyText
-                  : publicSiteContent.refundText}
+              {resolveLegalBody(activeLegalDoc)}
             </div>
 
             <div className="flex justify-end pt-2">
@@ -733,7 +924,7 @@ export function LandingPage({
                 onClick={closeLegalModal}
                 className="min-h-[42px] px-5 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] cursor-pointer"
               >
-                বন্ধ করুন
+                {tr('বন্ধ করুন', 'Close')}
               </button>
             </div>
           </div>

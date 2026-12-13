@@ -15,6 +15,10 @@ import {
   Webhook,
 } from 'lucide-react';
 import {
+  getPublicApiBaseUrl,
+  isStaticHostingWithoutApiBase,
+} from '../config/apiConfig';
+import {
   fetchPublicDeveloperDocsApi,
   subscribeDeveloperDocsCms,
   type PublicDeveloperDocsPayload,
@@ -25,10 +29,13 @@ import {
   buildPlatformIntegrationGuides,
   buildWebhookVerifySnippet,
   DEFAULT_DEVELOPER_DOCS_CMS,
+  DOCS_API_VERSION,
+  DOCS_LAST_UPDATED_ISO,
   SANDBOX_TEST_NUMBERS,
   SENDX_API_ENDPOINTS,
   SENDX_API_ERROR_CODES,
   type GuideCodeLanguage,
+  type PlaygroundEndpointId,
 } from '../utils/prompt12Rules';
 import { formatNumber } from '../utils/smsUtils';
 import { useBrand } from './BrandContext';
@@ -42,6 +49,7 @@ interface DeveloperDocsPageProps {
   onNavigateHome?: () => void;
   onOpenPortal?: (mode: 'login' | 'register') => void;
   onOpenPlayground?: () => void;
+  onTryInSandbox?: (endpointId: PlaygroundEndpointId) => void;
 }
 
 const LANG_OPTIONS: ReadonlyArray<{ id: GuideCodeLanguage; label: string }> = [
@@ -58,6 +66,7 @@ export function DeveloperDocsPage({
   onNavigateHome,
   onOpenPortal,
   onOpenPlayground,
+  onTryInSandbox,
 }: DeveloperDocsPageProps) {
   const { branding, tenantId } = useBrand();
   const { language, tr } = usePreferences();
@@ -107,9 +116,22 @@ export function DeveloperDocsPage({
   }, [initialAnchor]);
 
   const baseUrl = useMemo(() => {
-    if (docsData?.baseUrl) return docsData.baseUrl;
-    return typeof window !== 'undefined' ? window.location.origin : 'https://your-domain.com';
+    const resolved = getPublicApiBaseUrl(docsData?.baseUrl);
+    return resolved || 'https://your-api-host.example';
   }, [docsData?.baseUrl]);
+
+  const staticWithoutApi = useMemo(() => isStaticHostingWithoutApiBase(), []);
+
+  const lastUpdatedLabel = useMemo(() => {
+    try {
+      return new Date(`${DOCS_LAST_UPDATED_ISO}T00:00:00Z`).toLocaleDateString(
+        language === 'en' ? 'en-US' : 'bn-BD',
+        { year: 'numeric', month: 'long', day: 'numeric' }
+      );
+    } catch {
+      return DOCS_LAST_UPDATED_ISO;
+    }
+  }, [language]);
 
   const endpoints = docsData?.endpoints ?? SENDX_API_ENDPOINTS;
   const errors = docsData?.errors ?? SENDX_API_ERROR_CODES;
@@ -204,9 +226,15 @@ export function DeveloperDocsPage({
       <div className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1.5 max-w-2xl">
-            <div className="inline-flex items-center gap-2 text-xs font-bold brand-text">
+            <div className="inline-flex flex-wrap items-center gap-2 text-xs font-bold brand-text">
               <BookOpen className="w-4 h-4" />
               <span>{tr('ডেভেলপার API ও ইন্টিগ্রেশন গাইড', 'Developer API & Integration Guide')}</span>
+              <span className="text-[#5A6A65] font-mono font-semibold" data-testid="docs-api-version">
+                · API {DOCS_API_VERSION}
+              </span>
+              <span className="text-[#5A6A65] font-medium" data-testid="docs-last-updated">
+                · {tr('শেষ আপডেট:', 'Last updated:')} {lastUpdatedLabel}
+              </span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
               {language === 'en'
@@ -253,21 +281,33 @@ export function DeveloperDocsPage({
 
         {/* Base URL & Honest Notice */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-          <div className="rounded-xl bg-[#FAF6F0] border border-[#E5DED3] px-4 py-3 flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="text-[11px] font-semibold text-[#5A6A65]">Base URL</div>
-              <div className="font-mono text-xs sm:text-sm font-bold text-[#122622] truncate" data-no-translate="true">
-                {baseUrl}
+          <div className="rounded-xl bg-[#FAF6F0] border border-[#E5DED3] px-4 py-3 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-semibold text-[#5A6A65]">
+                  Base URL ({tr('লাইভ চেক:', 'Health check:')} <code className="font-mono">GET /api/v1/health</code>)
+                </div>
+                <div className="font-mono text-xs sm:text-sm font-bold text-[#122622] truncate" data-no-translate="true">
+                  {baseUrl}
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={() => void handleCopy('base-url', baseUrl)}
+                className="no-print min-h-[34px] px-2.5 rounded-lg border border-[#D8D1C5] bg-white text-xs font-semibold text-[#122622] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                {copiedId === 'base-url' ? <Check className="w-3.5 h-3.5 brand-text" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedId === 'base-url' ? tr('কপি', 'Copied') : tr('কপি', 'Copy')}
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => void handleCopy('base-url', baseUrl)}
-              className="no-print min-h-[34px] px-2.5 rounded-lg border border-[#D8D1C5] bg-white text-xs font-semibold text-[#122622] inline-flex items-center gap-1 shrink-0 cursor-pointer"
-            >
-              {copiedId === 'base-url' ? <Check className="w-3.5 h-3.5 brand-text" /> : <Copy className="w-3.5 h-3.5" />}
-              {copiedId === 'base-url' ? tr('কপি', 'Copied') : tr('কপি', 'Copy')}
-            </button>
+            {staticWithoutApi && (
+              <p className="text-[11px] text-[#8A5A06] leading-relaxed">
+                {tr(
+                  'নোট: এই স্ট্যাটিক হোস্টে আলাদা API সার্ভার কনফিগার করা না থাকলে ডেপ্লয় করা API সার্ভারের URL (VITE_API_BASE_URL) ব্যবহার করুন।',
+                  'Note: Set VITE_API_BASE_URL to your deployed Node API host when serving the frontend from static Firebase Hosting.'
+                )}
+              </p>
+            )}
           </div>
 
           <div className="rounded-xl bg-[#EEF6F4] border border-[#C6DFD9] px-4 py-3 flex items-start gap-2.5 text-xs text-[#21453D]">
@@ -456,9 +496,35 @@ export function DeveloperDocsPage({
                     {ep.path}
                   </code>
                 </div>
-                <span className="text-xs font-bold text-[#4E5E59]">
-                  {language === 'en' ? ep.titleEn : ep.titleBn}
-                </span>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="text-xs font-bold text-[#4E5E59]">
+                    {language === 'en' ? ep.titleEn : ep.titleBn}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid={`docs-try-sandbox-${ep.id}`}
+                    onClick={() => {
+                      if (onTryInSandbox) {
+                        onTryInSandbox(ep.id);
+                      } else if (onOpenPlayground) {
+                        try {
+                          const url = new URL(window.location.href);
+                          url.searchParams.set('endpoint', ep.id);
+                          window.history.replaceState({}, '', url.pathname + url.search);
+                        } catch {
+                          // ignore
+                        }
+                        onOpenPlayground();
+                      } else if (onOpenPortal) {
+                        onOpenPortal('login');
+                      }
+                    }}
+                    className="no-print min-h-[34px] px-3 py-1 rounded-lg border border-[var(--brand-primary)]/35 bg-[#EEF6F4] brand-text hover:bg-[var(--brand-soft)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    {tr('স্যান্ডবক্সে ট্রাই করুন', 'Try in Sandbox')}
+                  </button>
+                </div>
               </div>
 
               <p className="text-sm text-[#3B4B46] leading-relaxed">

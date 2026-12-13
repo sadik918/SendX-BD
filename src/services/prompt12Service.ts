@@ -25,6 +25,7 @@ import {
   type PlaygroundEndpointId,
   type SandboxTestNumberRule,
 } from '../utils/prompt12Rules';
+import { apiFetch, getPublicApiBaseUrl } from '../config/apiConfig';
 import { getStoredSessionId } from './prompt11Service';
 import { getTenantRequestHeaders } from './prompt13Service';
 
@@ -184,7 +185,7 @@ export async function generateOrReplaceSandboxKeyApi(): Promise<{
   message: string;
 }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/customer/sandbox-key', {
+  const res = await apiFetch('/api/customer/sandbox-key', {
     method: 'POST',
     headers,
     body: JSON.stringify({}),
@@ -216,7 +217,7 @@ export async function resendCustomerWebhookLogApi(logId: string): Promise<{
   messageBn: string;
 }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/customer/webhook/logs/${encodeURIComponent(logId)}/resend`, {
+  const res = await apiFetch(`/api/customer/webhook/logs/${encodeURIComponent(logId)}/resend`, {
     method: 'POST',
     headers,
     body: JSON.stringify({}),
@@ -271,7 +272,7 @@ export async function executePlaygroundRequestApi(payload: {
   payload: Record<string, unknown>;
 }): Promise<PlaygroundExecuteResponse> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/customer/playground/execute', {
+  const res = await apiFetch('/api/customer/playground/execute', {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
@@ -304,7 +305,7 @@ export interface PublicDeveloperDocsPayload {
 }
 
 export async function fetchPublicDeveloperDocsApi(): Promise<PublicDeveloperDocsPayload> {
-  const res = await fetch('/api/public/developer-docs', {
+  const res = await apiFetch('/api/public/developer-docs', {
     headers: { ...getTenantRequestHeaders() },
   });
   const data = (await res.json()) as Partial<PublicDeveloperDocsPayload> & {
@@ -315,7 +316,7 @@ export async function fetchPublicDeveloperDocsApi(): Promise<PublicDeveloperDocs
     throw new Error(data.message || 'ডেভেলপার ডকুমেন্টেশন লোড করা যায়নি।');
   }
   return {
-    baseUrl: data.baseUrl || (typeof window !== 'undefined' ? window.location.origin : ''),
+    baseUrl: getPublicApiBaseUrl(data.baseUrl),
     endpoints: data.endpoints,
     errors: data.errors || [],
     testNumbers: data.testNumbers || [],
@@ -334,7 +335,7 @@ export async function saveAdminDeveloperDocsApi(payload: {
   faqs: DeveloperFaqItem[];
 }): Promise<{ cms: Omit<DeveloperDocsCmsConfig, 'updatedAt'>; message: string }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/admin/developer-docs', {
+  const res = await apiFetch('/api/admin/developer-docs', {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
@@ -361,7 +362,7 @@ export async function fetchAdminSandboxWebhooksSummaryApi(): Promise<
   Record<string, CustomerSandboxAdminSummary>
 > {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/admin/sandbox-webhooks/summary', { headers });
+  const res = await apiFetch('/api/admin/sandbox-webhooks/summary', { headers });
   const data = (await res.json()) as {
     ok?: boolean;
     items?: CustomerSandboxAdminSummary[];
@@ -383,7 +384,7 @@ export async function adminToggleCustomerSandboxApi(
   reason: string
 ): Promise<{ sandboxDisabledByAdmin: boolean; message: string }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/admin/customers/${encodeURIComponent(uid)}/sandbox-toggle`, {
+  const res = await apiFetch(`/api/admin/customers/${encodeURIComponent(uid)}/sandbox-toggle`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ disabled, reason }),
@@ -408,7 +409,7 @@ export async function adminToggleCustomerWebhookApi(
   reason: string
 ): Promise<{ webhooksPaused: boolean; message: string }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/admin/customers/${encodeURIComponent(uid)}/webhook-toggle`, {
+  const res = await apiFetch(`/api/admin/customers/${encodeURIComponent(uid)}/webhook-toggle`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ paused, reason }),

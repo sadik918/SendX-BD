@@ -12,6 +12,7 @@ import { DeveloperDocsPage } from './components/DeveloperDocsPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LandingPage } from './components/LandingPage';
 import { MerchantAuthPage } from './components/MerchantAuthPage';
+import { NotFoundPage } from './components/NotFoundPage';
 import { OfflineProvider } from './components/OfflineContext';
 import { PreferencesProvider, usePreferences } from './components/PreferencesContext';
 import { PublicRechargePage } from './components/PublicRechargePage';
@@ -27,6 +28,7 @@ import { auth } from './lib/firebase';
 import {
   ensureOrBootstrapUserProfile,
   fetchPortalSessionStatus,
+  fetchPublicPlansApi,
   logAdminPortalAuthAttempt,
   logoutAccount,
   subscribeBrandingSettings,
@@ -152,6 +154,12 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
   const [plans, setPlans] = useState<PlanRecord[]>([]);
   const [plansLoading, setPlansLoading] = useState(true);
   const [plansError, setPlansError] = useState<'permission-denied' | 'unavailable' | null>(null);
+  const [plansRetryTick, setPlansRetryTick] = useState(0);
+  const handleRetryPlans = useCallback(() => {
+    setPlansLoading(true);
+    setPlansError(null);
+    setPlansRetryTick((n) => n + 1);
+  }, []);
   const [publicSettings, setPublicSettings] = useState<PublicSettings>({
     ...DEFAULT_PUBLIC_SETTINGS,
   });
@@ -313,28 +321,32 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
   // Public plans + scoped settings subscriptions (platform reads settings/*, tenant admins live-read tenantSettings/*)
   useEffect(() => {
     if (tenantCtxLoading || tenantCtx?.notFoundSlug) return;
+    let cancelled = false;
 
     const unsubs: Array<() => void> = [];
     unsubs.push(
       subscribePlans(
         (items) => {
+          if (cancelled) return;
           setPlans(items);
           setPlansError(null);
           setPlansLoading(false);
         },
-        (err) => {
-          const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-          const code =
-            typeof err === 'object' && err && 'code' in err
-              ? String((err as { code?: unknown }).code ?? '').toLowerCase()
-              : '';
-          setPlans([]);
-          setPlansError(
-            code.includes('permission-denied') || msg.includes('missing or insufficient permissions')
-              ? 'permission-denied'
-              : 'unavailable'
-          );
-          setPlansLoading(false);
+        () => {
+          // Resilient fallback to /api/public/plans when Firestore direct read is unavailable
+          void fetchPublicPlansApi()
+            .then((apiPlans) => {
+              if (cancelled) return;
+              setPlans(apiPlans);
+              setPlansError(null);
+              setPlansLoading(false);
+            })
+            .catch(() => {
+              if (cancelled) return;
+              setPlans([]);
+              setPlansError('unavailable');
+              setPlansLoading(false);
+            });
         },
         resolvedTenantId
       )
@@ -356,6 +368,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
     }
 
     return () => {
+      cancelled = true;
       for (const unsub of unsubs) {
         try {
           unsub();
@@ -370,6 +383,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
     resolvedTenantId,
     portalSession?.adminAllowed,
     portalSession?.tenantId,
+    plansRetryTick,
   ]);
 
   // Reset auth-scoped state on sign-out
@@ -746,6 +760,25 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
               navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug));
             }
           }}
+          onTryInSandbox={(endpointId) => {
+            navigateTo(
+              buildTenantPrefixedPath(
+                `/login/playground?endpoint=${encodeURIComponent(endpointId)}`,
+                urlTenantSlug
+              )
+            );
+          }}
+        />
+      );
+    }
+
+    if (resolved.portal === 'not_found') {
+      return (
+        <NotFoundPage
+          pathname={locationState.pathname}
+          onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
+          onNavigateDocs={() => navigateTo(buildTenantPrefixedPath('/docs', urlTenantSlug))}
+          onNavigateStatus={() => navigateTo(buildTenantPrefixedPath('/status', urlTenantSlug))}
         />
       );
     }
@@ -899,6 +932,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             initialMode={resolved.authMode}
             externalError={merchantExternalError}
             registrationBlockedReason={registrationBlockedReason}
+            publicSiteContent={publicSiteContent}
             onClearExternalError={() => setMerchantExternalError(null)}
             onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
             onSyncModeUrl={(mode) => {
@@ -960,6 +994,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
           initialMode="login"
           externalError={merchantExternalError}
           registrationBlockedReason={registrationBlockedReason}
+          publicSiteContent={publicSiteContent}
           onClearExternalError={() => setMerchantExternalError(null)}
           onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
           onSyncModeUrl={(mode) =>
@@ -978,6 +1013,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         plans={plans}
         plansLoading={plansLoading}
         plansError={plansError}
+        onRetryPlans={handleRetryPlans}
         publicSettings={publicSettings}
         publicSiteContent={publicSiteContent}
         maintenance={maintenance}

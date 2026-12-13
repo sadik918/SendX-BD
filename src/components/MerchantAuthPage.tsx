@@ -1,5 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, CheckCircle2, Eye, EyeOff, Info, KeyRound } from 'lucide-react';
+import {
+  ApiUnavailableError,
+  getActiveUiLanguage,
+  getFriendlyApiErrorMessage,
+  isLikelyRawParseOrNetworkError,
+} from '../config/apiConfig';
 import {
   loginGoogleOnly,
   loginOnlyCredentials,
@@ -11,67 +17,113 @@ import {
   loginPrecheckApi,
   recordLoginFailureApi,
 } from '../services/prompt11Service';
+import type { PublicSiteContent } from '../types/models';
+import {
+  evaluatePasswordStrength,
+  validateMerchantAuthForm,
+  validateOptionalBdPhone,
+} from '../utils/authFormRules';
+import { DEFAULT_PUBLIC_SITE_CONTENT } from '../utils/prompt05Rules';
 import { useBrand } from './BrandContext';
 import { BrandWordmark } from './BrandWordmark';
+import { Modal } from './Modal';
 import { OfflineBanner } from './OfflineContext';
 import { QuickThemeLangControls } from './PreferenceControls';
+import { usePreferences } from './PreferencesContext';
 
 interface MerchantAuthPageProps {
   initialMode: 'login' | 'register' | 'reset';
   externalError?: string | null;
   registrationBlockedReason?: string | null;
+  publicSiteContent?: PublicSiteContent;
   onClearExternalError?: () => void;
   onNavigateHome: () => void;
   onSyncModeUrl: (mode: 'login' | 'register' | 'reset') => void;
 }
 
-export function mapPortalAuthError(error: unknown): string {
+const DEFAULT_AUTH_LEGAL_EN: Record<'terms' | 'privacy', string> = {
+  terms:
+    '1. This platform may only be used for legitimate business notifications, order updates, OTP verification, and consented promotional messages.\n\n2. Accounts sending fraudulent, spam, or unlawful messages under Bangladeshi law may be suspended.\n\n3. All SMS messages are sent from standard SIM numbers on connected gateway phones; no brand masking or unrealistic delivery guarantees are implied.\n\n4. Customers are responsible for keeping their API Key, Webhook Secret, and account password secure.',
+  privacy:
+    '1. We store only the information needed to operate the service (name, email, optional phone, recipient numbers, message logs, and transaction records).\n\n2. API Keys, Webhook Secrets, and device keys are stored hashed or server-encrypted and are never displayed again in plaintext.\n\n3. Your contacts and SMS history stay strictly isolated to your account and are never sold or shared with other customers.\n\n4. You can export your contacts, SMS history, and ledger records from the panel at any time.',
+};
+
+export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): string {
+  const lang = language ?? getActiveUiLanguage();
+  const isEn = lang === 'en';
+
+  if (error instanceof ApiUnavailableError) {
+    return getFriendlyApiErrorMessage(lang);
+  }
+
   const code = (error as { code?: string })?.code ?? '';
   const msg = error instanceof Error ? error.message : '';
 
   if (code === 'auth/email-already-in-use') {
-    return 'এই ইমেইল দিয়ে আগেই একটি অ্যাকাউন্ট খোলা আছে। অনুগ্রহ করে লগইন করুন।';
+    return isEn
+      ? 'An account already exists with this email. Please log in instead.'
+      : 'এই ইমেইল দিয়ে আগেই একটি অ্যাকাউন্ট খোলা আছে। অনুগ্রহ করে লগইন করুন।';
   }
   if (
     code === 'auth/invalid-credential' ||
     code === 'auth/wrong-password' ||
     code === 'auth/user-not-found'
   ) {
-    return 'ইমেইল বা পাসওয়ার্ড সঠিক নয়।';
+    return isEn ? 'Incorrect email or password.' : 'ইমেইল বা পাসওয়ার্ড সঠিক নয়।';
   }
   if (code === 'auth/user-disabled') {
-    return 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। পুনরায় চালু করতে সাপোর্টে যোগাযোগ করুন।';
+    return isEn
+      ? 'Your account has been disabled. Please contact support to reactivate it.'
+      : 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। পুনরায় চালু করতে সাপোর্টে যোগাযোগ করুন।';
   }
   if (code === 'auth/invalid-email') {
-    return 'সঠিক ইমেইল ঠিকানা লিখুন।';
+    return isEn ? 'Please enter a valid email address.' : 'সঠিক ইমেইল ঠিকানা লিখুন।';
   }
   if (code === 'auth/weak-password') {
-    return 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।';
+    return isEn
+      ? 'Password must be at least 6 characters.'
+      : 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।';
   }
   if (code === 'auth/too-many-requests') {
-    return 'অনেকবার চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।';
+    return isEn
+      ? 'Too many attempts. Please wait a moment and try again.'
+      : 'অনেকবার চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।';
   }
   if (code === 'auth/popup-closed-by-user') {
-    return 'Google লগইন সম্পূর্ণ হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।';
+    return isEn
+      ? 'Google sign-in was cancelled. Please try again.'
+      : 'Google লগইন সম্পূর্ণ হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।';
+  }
+  if (code === 'auth/network-request-failed') {
+    return getFriendlyApiErrorMessage(lang);
   }
   if (code === 'auth/operation-not-allowed') {
-    return 'Firebase Authentication-এ এই লগইন পদ্ধতি চালু করা হয়নি।';
+    return isEn
+      ? 'This sign-in method is not enabled in Firebase Authentication.'
+      : 'Firebase Authentication-এ এই লগইন পদ্ধতি চালু করা হয়নি।';
+  }
+  if (isLikelyRawParseOrNetworkError(msg)) {
+    return getFriendlyApiErrorMessage(lang);
   }
   if (msg && !msg.includes('Firebase:')) {
     return msg;
   }
-  return 'লগইন সম্পন্ন হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।';
+  return isEn
+    ? 'Could not complete sign-in. Please try again.'
+    : 'লগইন সম্পন্ন হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।';
 }
 
 export function MerchantAuthPage({
   initialMode,
   externalError = null,
   registrationBlockedReason = null,
+  publicSiteContent,
   onClearExternalError,
   onNavigateHome,
   onSyncModeUrl,
 }: MerchantAuthPageProps) {
   const { edition } = useBrand();
+  const { language, tr } = usePreferences();
   const isSingleUser = edition.mode === 'single_user';
   const registrationDisabled = isSingleUser || Boolean(registrationBlockedReason);
 
@@ -80,13 +132,30 @@ export function MerchantAuthPage({
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>(normalizedInitial);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [honeypot, setHoneypot] = useState('');
   const formLoadedAtRef = useRef<number>(Date.now());
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(externalError);
   const [resetSentNotice, setResetSentNotice] = useState<string | null>(null);
+  const [attemptedSubmit, setAttemptedSubmit] = useState(false);
+  const [touched, setTouched] = useState<{
+    name: boolean;
+    email: boolean;
+    phone: boolean;
+    password: boolean;
+    terms: boolean;
+  }>({
+    name: false,
+    email: false,
+    phone: false,
+    password: false,
+    terms: false,
+  });
+  const [legalViewerDoc, setLegalViewerDoc] = useState<'terms' | 'privacy' | null>(null);
 
   useEffect(() => {
     setMode(registrationDisabled && initialMode === 'register' ? 'login' : initialMode);
@@ -101,11 +170,29 @@ export function MerchantAuthPage({
   const effectiveMode: 'login' | 'register' | 'reset' =
     registrationDisabled && mode === 'register' ? 'login' : mode;
 
+  const formValidation = useMemo(
+    () =>
+      validateMerchantAuthForm({
+        mode: effectiveMode,
+        name,
+        email,
+        password,
+        phone,
+        acceptedTerms,
+        language,
+      }),
+    [effectiveMode, name, email, password, phone, acceptedTerms, language]
+  );
+
+  const passwordStrength = useMemo(() => evaluatePasswordStrength(password), [password]);
+
   const switchMode = (next: 'login' | 'register' | 'reset') => {
     const safeNext = registrationDisabled && next === 'register' ? 'login' : next;
     setMode(safeNext);
     setError(null);
     setResetSentNotice(null);
+    setAttemptedSubmit(false);
+    setTouched({ name: false, email: false, phone: false, password: false, terms: false });
     formLoadedAtRef.current = Date.now();
     onClearExternalError?.();
     onSyncModeUrl(safeNext);
@@ -113,9 +200,15 @@ export function MerchantAuthPage({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAttemptedSubmit(true);
     setError(null);
     setResetSentNotice(null);
     onClearExternalError?.();
+
+    if (!formValidation.valid) {
+      return;
+    }
+
     setSubmitting(true);
 
     try {
@@ -126,14 +219,18 @@ export function MerchantAuthPage({
         });
         await sendPortalPasswordResetEmail(email, 'merchant');
         setResetSentNotice(
-          'এই ইমেইলে অ্যাকাউন্ট থাকলে পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে। রিসেটের পর /login পেজে ফিরে আসুন।'
+          tr(
+            'এই ইমেইলে অ্যাকাউন্ট থাকলে পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে। রিসেটের পর /login পেজে ফিরে আসুন।',
+            'If an account exists for this email, a password reset link has been sent. Return to /login after resetting.'
+          )
         );
       } else if (effectiveMode === 'register') {
         await botCheckApi({
           website: honeypot,
           formLoadedAtMs: formLoadedAtRef.current,
         });
-        await registerAccount(name, email, password);
+        const phoneCheck = validateOptionalBdPhone(phone);
+        await registerAccount(name, email, password, phoneCheck.normalized);
       } else {
         await loginPrecheckApi({
           email: email.trim(),
@@ -155,7 +252,7 @@ export function MerchantAuthPage({
         }
       }
     } catch (err) {
-      setError(mapPortalAuthError(err));
+      setError(mapPortalAuthError(err, language));
     } finally {
       setSubmitting(false);
     }
@@ -169,11 +266,48 @@ export function MerchantAuthPage({
     try {
       await loginGoogleOnly();
     } catch (err) {
-      setError(mapPortalAuthError(err));
+      setError(mapPortalAuthError(err, language));
     } finally {
       setSubmitting(false);
     }
   };
+
+  const resolveLegalText = (docType: 'terms' | 'privacy'): string => {
+    const raw =
+      docType === 'terms'
+        ? publicSiteContent?.termsText || DEFAULT_PUBLIC_SITE_CONTENT.termsText
+        : publicSiteContent?.privacyText || DEFAULT_PUBLIC_SITE_CONTENT.privacyText;
+    if (language === 'en') {
+      const defRaw =
+        docType === 'terms'
+          ? DEFAULT_PUBLIC_SITE_CONTENT.termsText
+          : DEFAULT_PUBLIC_SITE_CONTENT.privacyText;
+      if (raw.trim() === defRaw.trim()) {
+        return DEFAULT_AUTH_LEGAL_EN[docType];
+      }
+    }
+    return raw;
+  };
+
+  const showNameError = (touched.name || attemptedSubmit) && formValidation.errors.name;
+  const showEmailError = (touched.email || attemptedSubmit) && formValidation.errors.email;
+  const showPhoneError = (touched.phone || attemptedSubmit) && formValidation.errors.phone;
+  const showPasswordError = (touched.password || attemptedSubmit) && formValidation.errors.password;
+  const showTermsError = (touched.terms || attemptedSubmit) && formValidation.errors.terms;
+
+  const strengthColorClass =
+    passwordStrength.level === 'strong'
+      ? 'bg-[#0E6B5C]'
+      : passwordStrength.level === 'medium'
+        ? 'bg-[#E9A426]'
+        : 'bg-[#C0392B]';
+
+  const strengthTextClass =
+    passwordStrength.level === 'strong'
+      ? 'text-[#0E6B5C]'
+      : passwordStrength.level === 'medium'
+        ? 'text-[#A66E0A]'
+        : 'text-[#B42318]';
 
   return (
     <div
@@ -187,7 +321,7 @@ export function MerchantAuthPage({
           className="inline-flex items-center gap-1.5 text-sm font-medium text-[#4A5A55] hover:text-[#1A2421] min-h-[44px] px-2 -ml-2 rounded-lg transition-colors cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4" />
-          হোম পেজে ফিরুন
+          {tr('হোম পেজে ফিরুন', 'Back to Home')}
         </button>
         <QuickThemeLangControls compact />
       </div>
@@ -202,17 +336,26 @@ export function MerchantAuthPage({
             <div className="space-y-1.5">
               <h1 className="heading-bn text-2xl sm:text-[28px] font-bold text-[#1A2421]">
                 {effectiveMode === 'register'
-                  ? 'নতুন মার্চেন্ট অ্যাকাউন্ট'
+                  ? tr('নতুন মার্চেন্ট অ্যাকাউন্ট', 'Create Merchant Account')
                   : effectiveMode === 'reset'
-                    ? 'পাসওয়ার্ড রিসেট'
-                    : 'মার্চেন্ট লগইন'}
+                    ? tr('পাসওয়ার্ড রিসেট', 'Reset Password')
+                    : tr('মার্চেন্ট লগইন', 'Merchant Login')}
               </h1>
               <p className="text-xs sm:text-sm text-[#5A6A65] leading-relaxed">
                 {effectiveMode === 'reset'
-                  ? 'আপনার অ্যাকাউন্টের ইমেইল লিখুন — রিসেট লিংক পাঠানো হবে।'
+                  ? tr(
+                      'আপনার অ্যাকাউন্টের ইমেইল লিখুন — রিসেট লিংক পাঠানো হবে।',
+                      'Enter your account email and we will send a password reset link.'
+                    )
                   : isSingleUser
-                    ? 'শুধুমাত্র অনুমোদিত অ্যাকাউন্টের জন্য SMS ও API ড্যাশবোর্ড লগইন।'
-                    : 'মার্চেন্ট ও কাস্টমার অ্যাকাউন্টে লগইন করে SMS, API ও ডেলিভারি রিপোর্ট পরিচালনা করুন।'}
+                    ? tr(
+                        'শুধুমাত্র অনুমোদিত অ্যাকাউন্টের জন্য SMS ও API ড্যাশবোর্ড লগইন।',
+                        'SMS & API dashboard login for authorized accounts only.'
+                      )
+                    : tr(
+                        'মার্চেন্ট ও কাস্টমার অ্যাকাউন্টে লগইন করে SMS, API ও ডেলিভারি রিপোর্ট পরিচালনা করুন।',
+                        'Sign in to manage SMS sending, API keys, and delivery reports.'
+                      )}
               </p>
             </div>
           </div>
@@ -226,7 +369,10 @@ export function MerchantAuthPage({
               <Info className="w-4 h-4 shrink-0 mt-0.5" />
               <p className="leading-relaxed">
                 {isSingleUser
-                  ? 'Single-User মোড সক্রিয় রয়েছে — নতুন পাবলিক রেজিস্ট্রেশন বন্ধ আছে এবং শুধুমাত্র মালিক লগইন করতে পারবেন।'
+                  ? tr(
+                      'Single-User মোড সক্রিয় রয়েছে — নতুন পাবলিক রেজিস্ট্রেশন বন্ধ আছে এবং শুধুমাত্র মালিক লগইন করতে পারবেন।',
+                      'Single-User mode is active — public registration is disabled and only the owner can sign in.'
+                    )
                   : registrationBlockedReason}
               </p>
             </div>
@@ -243,7 +389,7 @@ export function MerchantAuthPage({
                     : 'text-[#5A6A65] hover:text-[#1A2421]'
                 }`}
               >
-                লগইন
+                {tr('লগইন', 'Login')}
               </button>
               <button
                 type="button"
@@ -254,7 +400,7 @@ export function MerchantAuthPage({
                     : 'text-[#5A6A65] hover:text-[#1A2421]'
                 }`}
               >
-                রেজিস্ট্রেশন
+                {tr('রেজিস্ট্রেশন', 'Register')}
               </button>
             </div>
           )}
@@ -270,40 +416,104 @@ export function MerchantAuthPage({
               onChange={(e) => setHoneypot(e.target.value)}
               className="sr-only"
             />
+
             {effectiveMode === 'register' && (
               <div className="space-y-1.5">
                 <label htmlFor="merchant-name" className="block text-sm font-medium text-[#2A3A35]">
-                  আপনার নাম
+                  {tr('আপনার নাম', 'Your Name')} <span className="text-[#B42318]">*</span>
                 </label>
                 <input
                   id="merchant-name"
                   type="text"
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="যেমন: রাফি আহমেদ"
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    if (!touched.name) setTouched((t) => ({ ...t, name: true }));
+                  }}
+                  onBlur={() => setTouched((t) => ({ ...t, name: true }))}
+                  placeholder={tr('যেমন: রাফি আহমেদ', 'e.g. Rafi Ahmed')}
                   maxLength={100}
                   required
-                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white border border-[#D8D1C5] text-[15px] text-[#1A2421] focus:outline-none focus:border-[var(--brand-primary)]"
+                  aria-invalid={Boolean(showNameError)}
+                  className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white border text-[15px] text-[#1A2421] focus:outline-none ${
+                    showNameError
+                      ? 'border-[#C0392B] focus:border-[#C0392B]'
+                      : 'border-[#D8D1C5] focus:border-[var(--brand-primary)]'
+                  }`}
                 />
+                {showNameError && (
+                  <p className="text-xs text-[#B42318]" data-testid="merchant-name-error">
+                    {showNameError}
+                  </p>
+                )}
               </div>
             )}
 
             <div className="space-y-1.5">
               <label htmlFor="merchant-email" className="block text-sm font-medium text-[#2A3A35]">
-                ইমেইল
+                {tr('ইমেইল', 'Email')} <span className="text-[#B42318]">*</span>
               </label>
               <input
                 id="merchant-email"
                 type="email"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (!touched.email) setTouched((t) => ({ ...t, email: true }));
+                }}
+                onBlur={() => setTouched((t) => ({ ...t, email: true }))}
                 placeholder="merchant@example.com"
                 maxLength={160}
                 required
                 autoComplete="email"
-                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white border border-[#D8D1C5] text-[15px] text-[#1A2421] focus:outline-none focus:border-[var(--brand-primary)]"
+                aria-invalid={Boolean(showEmailError)}
+                className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white border text-[15px] text-[#1A2421] focus:outline-none ${
+                  showEmailError
+                    ? 'border-[#C0392B] focus:border-[#C0392B]'
+                    : 'border-[#D8D1C5] focus:border-[var(--brand-primary)]'
+                }`}
               />
+              {showEmailError && (
+                <p className="text-xs text-[#B42318]" data-testid="merchant-email-error">
+                  {showEmailError}
+                </p>
+              )}
             </div>
+
+            {effectiveMode === 'register' && (
+              <div className="space-y-1.5">
+                <label htmlFor="merchant-phone" className="block text-sm font-medium text-[#2A3A35]">
+                  {tr('মোবাইল নম্বর', 'Mobile Number')}{' '}
+                  <span className="text-xs font-normal text-[#6B7A75]">
+                    ({tr('ঐচ্ছিক', 'Optional')})
+                  </span>
+                </label>
+                <input
+                  id="merchant-phone"
+                  type="tel"
+                  value={phone}
+                  onChange={(e) => {
+                    setPhone(e.target.value);
+                    if (!touched.phone) setTouched((t) => ({ ...t, phone: true }));
+                  }}
+                  onBlur={() => setTouched((t) => ({ ...t, phone: true }))}
+                  placeholder="01712345678"
+                  maxLength={20}
+                  autoComplete="tel"
+                  aria-invalid={Boolean(showPhoneError)}
+                  className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white border text-[15px] text-[#1A2421] tabular-nums focus:outline-none ${
+                    showPhoneError
+                      ? 'border-[#C0392B] focus:border-[#C0392B]'
+                      : 'border-[#D8D1C5] focus:border-[var(--brand-primary)]'
+                  }`}
+                />
+                {showPhoneError && (
+                  <p className="text-xs text-[#B42318]" data-testid="merchant-phone-error">
+                    {showPhoneError}
+                  </p>
+                )}
+              </div>
+            )}
 
             {effectiveMode !== 'reset' && (
               <div className="space-y-1.5">
@@ -312,7 +522,7 @@ export function MerchantAuthPage({
                     htmlFor="merchant-password"
                     className="block text-sm font-medium text-[#2A3A35]"
                   >
-                    পাসওয়ার্ড
+                    {tr('পাসওয়ার্ড', 'Password')} <span className="text-[#B42318]">*</span>
                   </label>
                   {effectiveMode === 'login' && (
                     <button
@@ -320,7 +530,7 @@ export function MerchantAuthPage({
                       onClick={() => switchMode('reset')}
                       className="text-xs font-medium brand-text hover:underline cursor-pointer"
                     >
-                      পাসওয়ার্ড ভুলে গেছেন?
+                      {tr('পাসওয়ার্ড ভুলে গেছেন?', 'Forgot password?')}
                     </button>
                   )}
                 </div>
@@ -329,22 +539,133 @@ export function MerchantAuthPage({
                     id="merchant-password"
                     type={showPassword ? 'text' : 'password'}
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="কমপক্ষে ৬ অক্ষর"
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (!touched.password) setTouched((t) => ({ ...t, password: true }));
+                    }}
+                    onBlur={() => setTouched((t) => ({ ...t, password: true }))}
+                    placeholder={tr('কমপক্ষে ৬ অক্ষর', 'At least 6 characters')}
                     minLength={6}
                     required
                     autoComplete={effectiveMode === 'login' ? 'current-password' : 'new-password'}
-                    className="w-full min-h-[44px] pl-3.5 pr-11 py-2.5 rounded-xl bg-white border border-[#D8D1C5] text-[15px] text-[#1A2421] focus:outline-none focus:border-[var(--brand-primary)]"
+                    aria-invalid={Boolean(showPasswordError)}
+                    className={`w-full min-h-[44px] pl-3.5 pr-11 py-2.5 rounded-xl bg-white border text-[15px] text-[#1A2421] focus:outline-none ${
+                      showPasswordError
+                        ? 'border-[#C0392B] focus:border-[#C0392B]'
+                        : 'border-[#D8D1C5] focus:border-[var(--brand-primary)]'
+                    }`}
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword((v) => !v)}
-                    aria-label={showPassword ? 'পাসওয়ার্ড লুকান' : 'পাসওয়ার্ড দেখুন'}
+                    aria-label={
+                      showPassword
+                        ? tr('পাসওয়ার্ড লুকান', 'Hide password')
+                        : tr('পাসওয়ার্ড দেখুন', 'Show password')
+                    }
+                    data-testid="merchant-password-toggle"
                     className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#5A6A65] hover:text-[#1A2421] cursor-pointer"
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+
+                {showPasswordError && (
+                  <p className="text-xs text-[#B42318]" data-testid="merchant-password-error">
+                    {showPasswordError}
+                  </p>
+                )}
+
+                {effectiveMode === 'register' && password.length > 0 && (
+                  <div className="space-y-1 pt-0.5" data-testid="password-strength-indicator">
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <div className={`h-1.5 rounded-full ${strengthColorClass}`} />
+                      <div
+                        className={`h-1.5 rounded-full ${
+                          passwordStrength.level === 'medium' || passwordStrength.level === 'strong'
+                            ? strengthColorClass
+                            : 'bg-[#E6EFEA]'
+                        }`}
+                      />
+                      <div
+                        className={`h-1.5 rounded-full ${
+                          passwordStrength.level === 'strong' ? strengthColorClass : 'bg-[#E6EFEA]'
+                        }`}
+                      />
+                    </div>
+                    <p className="text-[11px] text-[#5A6A65]">
+                      {tr('পাসওয়ার্ডের শক্তি:', 'Password strength:')}{' '}
+                      <span className={`font-semibold ${strengthTextClass}`}>
+                        {language === 'en' ? passwordStrength.labelEn : passwordStrength.labelBn}
+                      </span>
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {effectiveMode === 'register' && (
+              <div className="space-y-1.5">
+                <label className="flex items-start gap-2.5 text-xs text-[#3B4B46] leading-relaxed cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={acceptedTerms}
+                    onChange={(e) => {
+                      setAcceptedTerms(e.target.checked);
+                      setTouched((t) => ({ ...t, terms: true }));
+                    }}
+                    data-testid="merchant-terms-checkbox"
+                    className="mt-0.5 w-4 h-4 rounded accent-[var(--brand-primary)] shrink-0 cursor-pointer"
+                  />
+                  <span>
+                    {language === 'en' ? (
+                      <>
+                        I agree to the{' '}
+                        <button
+                          type="button"
+                          onClick={() => setLegalViewerDoc('terms')}
+                          className="font-semibold brand-text hover:underline cursor-pointer"
+                        >
+                          Terms of Service
+                        </button>{' '}
+                        and{' '}
+                        <button
+                          type="button"
+                          onClick={() => setLegalViewerDoc('privacy')}
+                          className="font-semibold brand-text hover:underline cursor-pointer"
+                        >
+                          Privacy Policy
+                        </button>
+                        .
+                      </>
+                    ) : (
+                      <>
+                        আমি{' '}
+                        <button
+                          type="button"
+                          onClick={() => setLegalViewerDoc('terms')}
+                          className="font-semibold brand-text hover:underline cursor-pointer"
+                        >
+                          ব্যবহারের শর্তাবলী
+                        </button>{' '}
+                        এবং{' '}
+                        <button
+                          type="button"
+                          onClick={() => setLegalViewerDoc('privacy')}
+                          className="font-semibold brand-text hover:underline cursor-pointer"
+                        >
+                          গোপনীয়তা নীতি
+                        </button>{' '}
+                        মেনে নিচ্ছি।
+                      </>
+                    )}
+                  </span>
+                </label>
+                {showTermsError && (
+                  <p className="text-xs text-[#B42318]" data-testid="merchant-terms-error">
+                    {showTermsError}
+                  </p>
+                )}
               </div>
             )}
 
@@ -371,17 +692,17 @@ export function MerchantAuthPage({
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || !formValidation.valid}
               data-testid="merchant-auth-submit"
-              className="w-full min-h-[46px] px-4 py-2.5 rounded-xl brand-bg text-white font-semibold text-[15px] disabled:opacity-60 transition-colors cursor-pointer"
+              className="w-full min-h-[46px] px-4 py-2.5 rounded-xl brand-bg text-white font-semibold text-[15px] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
               {submitting
-                ? 'অপেক্ষা করুন...'
+                ? tr('অপেক্ষা করুন...', 'Please wait...')
                 : effectiveMode === 'reset'
-                  ? 'রিসেট লিংক পাঠান'
+                  ? tr('রিসেট লিংক পাঠান', 'Send Reset Link')
                   : effectiveMode === 'register'
-                    ? 'অ্যাকাউন্ট তৈরি করুন'
-                    : 'লগইন'}
+                    ? tr('অ্যাকাউন্ট তৈরি করুন', 'Create Account')
+                    : tr('লগইন', 'Login')}
             </button>
 
             {effectiveMode === 'reset' ? (
@@ -391,13 +712,16 @@ export function MerchantAuthPage({
                 className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-sm font-semibold text-[#1A2421] hover:bg-[#F2ECE2] inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <KeyRound className="w-4 h-4" />
-                লগইন পেজে ফিরে যান
+                {tr('লগইন পেজে ফিরে যান', 'Back to Login')}
               </button>
             ) : (
               <>
                 {effectiveMode === 'register' && !isSingleUser && (
                   <p className="text-xs text-[#5A6A65] text-center leading-relaxed">
-                    নতুন মার্চেন্ট অ্যাকাউন্ট ০ SMS ব্যালেন্স নিয়ে শুরু হবে।
+                    {tr(
+                      'নতুন মার্চেন্ট অ্যাকাউন্ট ০ SMS ব্যালেন্স নিয়ে শুরু হবে।',
+                      'New merchant accounts start with 0 SMS balance.'
+                    )}
                   </p>
                 )}
 
@@ -406,7 +730,9 @@ export function MerchantAuthPage({
                     <div className="w-full border-t border-[#ECE5DA]" />
                   </div>
                   <div className="relative flex justify-center text-xs">
-                    <span className="bg-white px-2.5 text-[#6B7A75]">অথবা</span>
+                    <span className="bg-white px-2.5 text-[#6B7A75]">
+                      {tr('অথবা', 'or')}
+                    </span>
                   </div>
                 </div>
 
@@ -416,7 +742,7 @@ export function MerchantAuthPage({
                   onClick={handleGoogleLogin}
                   className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-[#1A2421] font-semibold text-sm hover:bg-[#F2ECE2] disabled:opacity-60 transition-colors cursor-pointer"
                 >
-                  Google দিয়ে চালিয়ে যান
+                  {tr('Google দিয়ে চালিয়ে যান', 'Continue with Google')}
                 </button>
               </>
             )}
@@ -425,6 +751,34 @@ export function MerchantAuthPage({
       </main>
 
       <div className="h-6" />
+
+      <Modal
+        open={Boolean(legalViewerDoc)}
+        title={
+          legalViewerDoc === 'terms'
+            ? tr('ব্যবহারের শর্তাবলী', 'Terms of Service')
+            : tr('গোপনীয়তা নীতি', 'Privacy Policy')
+        }
+        onClose={() => setLegalViewerDoc(null)}
+        maxWidthClass="max-w-xl"
+      >
+        {legalViewerDoc && (
+          <div className="space-y-4">
+            <div className="whitespace-pre-line text-sm text-[#2A3A35] leading-relaxed max-h-[60vh] overflow-y-auto pr-1">
+              {resolveLegalText(legalViewerDoc)}
+            </div>
+            <div className="flex justify-end pt-2">
+              <button
+                type="button"
+                onClick={() => setLegalViewerDoc(null)}
+                className="min-h-[42px] px-5 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] cursor-pointer"
+              >
+                {tr('বন্ধ করুন', 'Close')}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

@@ -132,13 +132,14 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'uid', 'name', 'email', 'role', 'isActive',
+          'uid', 'name', 'email', 'phone', 'role', 'isActive',
           'planId', 'planName', 'smsBalance', 'totalCreditsGiven',
           'totalSent', 'totalPending', 'sessionInvalidBeforeMs', 'tenantId', 'createdAt', 'updatedAt'
         ]) &&
         data.uid is string && data.uid == userId && data.uid.size() >= 1 && data.uid.size() <= 128 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() <= 24)) &&
         (data.role == 'customer' || data.role == 'super_admin') &&
         data.isActive is bool &&
         (!('planId' in data) || data.planId == null || (data.planId is string && data.planId.size() <= 64)) &&

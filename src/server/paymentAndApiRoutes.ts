@@ -3165,6 +3165,7 @@ export function registerPaymentAndApiRoutes(params: {
 
         const payload: Record<string, unknown> = {
           ok: true,
+          sandbox: false,
           messageId: msgId,
           to: phoneCheck.normalized,
           status: 'pending',
@@ -3635,6 +3636,7 @@ export function registerPaymentAndApiRoutes(params: {
 
         const payload: Record<string, unknown> = {
           ok: true,
+          sandbox: false,
           queuedCount: finalRecipients.length,
           duplicatesRemoved: recipientCheck.duplicatesRemoved,
           globalOptOutExcludedCount: abuseCheck.globalOptOutExcludedCount,

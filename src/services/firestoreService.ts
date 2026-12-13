@@ -111,6 +111,7 @@ import {
   validateBdPhone,
 } from '../utils/smsUtils';
 
+import { apiFetch } from '../config/apiConfig';
 import {
   getActiveTenantRequestContext,
   getTenantRequestHeaders,
@@ -140,7 +141,7 @@ async function tenantFetch(input: RequestInfo | URL, init: RequestInit = {}): Pr
       Object.assign(mergedHeaders, init.headers);
     }
   }
-  return fetch(input, { ...init, headers: mergedHeaders });
+  return apiFetch(input, { ...init, headers: mergedHeaders });
 }
 
 function getTsMs(val: unknown): number {
@@ -155,7 +156,8 @@ function getTsMs(val: unknown): number {
 
 export async function ensureOrBootstrapUserProfile(
   fbUser: User,
-  fallbackName?: string
+  fallbackName?: string,
+  optionalPhone?: string | null
 ): Promise<UserProfile> {
   const uid = fbUser.uid;
   const userRef = doc(db, 'users', uid);
@@ -168,6 +170,7 @@ export async function ensureOrBootstrapUserProfile(
   const cleanName = (fallbackName || fbUser.displayName || cleanEmail.split('@')[0] || 'ব্যবহারকারী')
     .trim()
     .slice(0, 100);
+  const cleanPhone = optionalPhone ? optionalPhone.trim().slice(0, 24) : '';
   const { tenantId: activeTenantId } = getActiveTenantRequestContext();
 
   const isConfiguredOwner =
@@ -193,6 +196,7 @@ export async function ensureOrBootstrapUserProfile(
     uid,
     name: cleanName,
     email: cleanEmail,
+    ...(cleanPhone ? { phone: cleanPhone } : {}),
     role: assignedRole,
     isActive: true,
     planId: null,
@@ -232,10 +236,12 @@ export async function ensureOrBootstrapUserProfile(
 export async function registerAccount(
   name: string,
   email: string,
-  password: string
+  password: string,
+  phone?: string | null
 ): Promise<UserProfile> {
   const cleanName = name.trim().slice(0, 100);
   const cleanEmail = email.trim().toLowerCase().slice(0, 160);
+  const cleanPhone = phone ? phone.trim().slice(0, 24) : null;
 
   if (!cleanName) {
     throw new Error('আপনার নাম লিখুন।');
@@ -291,7 +297,7 @@ export async function registerAccount(
     // Non-fatal profile display name error
   }
 
-  return ensureOrBootstrapUserProfile(cred.user, cleanName);
+  return ensureOrBootstrapUserProfile(cred.user, cleanName, cleanPhone);
 }
 
 export async function loginAccount(email: string, password: string): Promise<void> {
@@ -478,6 +484,15 @@ export function subscribePlans(
       }
     }
   );
+}
+
+export async function fetchPublicPlansApi(): Promise<PlanRecord[]> {
+  const res = await tenantFetch('/api/public/plans', { method: 'GET' });
+  const data = (await res.json()) as { ok?: boolean; plans?: PlanRecord[]; message?: string };
+  if (!res.ok || !data.ok || !Array.isArray(data.plans)) {
+    throw new Error(data.message || 'সার্ভার এখন পাওয়া যাচ্ছে না, একটু পরে চেষ্টা করুন।');
+  }
+  return data.plans;
 }
 
 export async function fetchPublicSettings(): Promise<PublicSettings> {

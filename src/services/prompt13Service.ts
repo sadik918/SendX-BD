@@ -15,6 +15,7 @@ import type {
 } from '../types/models';
 import type { LicenceEdition } from '../utils/prompt04Rules';
 import type { LicenceLifecycleState } from '../utils/prompt13Rules';
+import { apiFetch } from '../config/apiConfig';
 import { getStoredSessionId } from './prompt11Service';
 
 // =============================================================================
@@ -109,7 +110,7 @@ export async function fetchPublicTenantContextApi(params?: {
     qs.set('tenantSlug', params.tenantSlug);
   }
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  const res = await fetch(`/api/public/tenant-context${suffix}`, { headers });
+  const res = await apiFetch(`/api/public/tenant-context${suffix}`, { headers });
   if (res.status === 404) {
     return {
       ok: false,
@@ -157,7 +158,7 @@ export interface TenantSetupInfo {
 }
 
 export async function fetchTenantSetupInfoApi(token: string): Promise<TenantSetupInfo> {
-  const res = await fetch(`/api/public/tenant-setup/${encodeURIComponent(token)}`);
+  const res = await apiFetch(`/api/public/tenant-setup/${encodeURIComponent(token)}`);
   const data = (await res.json()) as TenantSetupInfo & { message?: string };
   if (!res.ok || !data.ok) {
     throw new Error(data.message || 'সেটআপ লিংকটি সঠিক নয় বা মেয়াদ শেষ হয়েছে।');
@@ -181,7 +182,7 @@ export async function submitTenantSetupStepApi(
   const user = auth.currentUser;
   if (!user) throw new Error('অনুগ্রহ করে প্রথমে লগইন বা সাইন-আপ করুন।');
   const idToken = await user.getIdToken();
-  const res = await fetch(`/api/public/tenant-setup/${encodeURIComponent(token)}/step`, {
+  const res = await apiFetch(`/api/public/tenant-setup/${encodeURIComponent(token)}/step`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${idToken}`,
@@ -250,7 +251,7 @@ export interface TenantLicenceStatusResponse {
 
 export async function fetchTenantLicenceStatusApi(): Promise<TenantLicenceStatusResponse> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/admin/tenant-licence-status', { method: 'GET', headers });
+  const res = await apiFetch('/api/admin/tenant-licence-status', { method: 'GET', headers });
   const data = (await res.json()) as TenantLicenceStatusResponse & { message?: string };
   if (!res.ok || !data.ok) {
     throw new Error(data.message || 'লাইসেন্স ও সীমা তথ্য লোড করা যায়নি।');
@@ -263,7 +264,7 @@ export async function toggleTenantSupportAccessApi(
   durationHours: number = 24
 ): Promise<{ enabled: boolean; expiresAtMs: number | null; message: string }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/admin/support-access', {
+  const res = await apiFetch('/api/admin/support-access', {
     method: 'POST',
     headers,
     body: JSON.stringify({ enabled, durationHours }),
@@ -286,7 +287,7 @@ export async function toggleTenantSupportAccessApi(
 
 export async function seedTenantPlansApi(): Promise<{ seeded: boolean; message: string }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/admin/tenant-plans/seed', {
+  const res = await apiFetch('/api/admin/tenant-plans/seed', {
     method: 'POST',
     headers,
     body: JSON.stringify({}),
@@ -336,7 +337,7 @@ export async function fetchPlatformProvidersApi(): Promise<{
   licenceRevenueSummary: { totalLicenceRevenueBdt: number; paymentCount: number };
 }> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/admin/providers', { method: 'GET', headers });
+  const res = await apiFetch('/api/admin/providers', { method: 'GET', headers });
   const data = (await res.json()) as {
     ok?: boolean;
     providers?: TenantOwnerAggregateRow[];
@@ -359,7 +360,7 @@ export async function createProviderTenantApi(
   payload: CreateProviderPayload
 ): Promise<CreatedProviderResponse> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/admin/providers', {
+  const res = await apiFetch('/api/admin/providers', {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
@@ -388,7 +389,7 @@ export async function updateProviderLimitsApi(
   }
 ): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/limits`, {
+  const res = await apiFetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/limits`, {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
@@ -402,7 +403,7 @@ export async function updateProviderLimitsApi(
 
 export async function suspendProviderApi(tenantId: string, reason: string): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/suspend`, {
+  const res = await apiFetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/suspend`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ reason }),
@@ -414,7 +415,7 @@ export async function suspendProviderApi(tenantId: string, reason: string): Prom
 
 export async function reactivateProviderApi(tenantId: string, reason?: string): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/reactivate`, {
+  const res = await apiFetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/reactivate`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ reason }),
@@ -426,7 +427,7 @@ export async function reactivateProviderApi(tenantId: string, reason?: string): 
 
 export async function resetProviderBindingApi(tenantId: string, reason: string): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/reset-binding`, {
+  const res = await apiFetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/reset-binding`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ reason }),
@@ -438,7 +439,7 @@ export async function resetProviderBindingApi(tenantId: string, reason: string):
 
 export async function fetchLicencePaymentsApi(): Promise<LicencePaymentRecord[]> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/admin/licence-payments', { method: 'GET', headers });
+  const res = await apiFetch('/api/admin/licence-payments', { method: 'GET', headers });
   const data = (await res.json()) as { ok?: boolean; items?: LicencePaymentRecord[]; message?: string };
   if (!res.ok || !data.ok) throw new Error(data.message || 'লাইসেন্স পেমেন্ট লোড করা যায়নি।');
   return data.items ?? [];
@@ -449,7 +450,7 @@ export async function recordProviderPaymentApi(
   payload: { amountBdt: number; paymentMethod?: string; reference?: string; note?: string }
 ): Promise<{ payment: LicencePaymentRecord; message: string }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/payments`, {
+  const res = await apiFetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/payments`, {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
@@ -463,7 +464,7 @@ export async function recordProviderPaymentApi(
 
 export async function exportProviderMetadataApi(tenantId: string, slug: string): Promise<void> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/export`, {
+  const res = await apiFetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/export`, {
     method: 'GET',
     headers,
   });
@@ -490,7 +491,7 @@ export async function softDeleteProviderApi(
   confirmText: string
 ): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/soft-delete`, {
+  const res = await apiFetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/soft-delete`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ reason, confirmText }),
@@ -502,7 +503,7 @@ export async function softDeleteProviderApi(
 
 export async function restoreProviderApi(tenantId: string): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/restore`, {
+  const res = await apiFetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/restore`, {
     method: 'POST',
     headers,
     body: JSON.stringify({}),
@@ -514,7 +515,7 @@ export async function restoreProviderApi(tenantId: string): Promise<string> {
 
 export async function purgeProviderApi(tenantId: string): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/purge`, {
+  const res = await apiFetch(`/api/admin/providers/${encodeURIComponent(tenantId)}/purge`, {
     method: 'POST',
     headers,
     body: JSON.stringify({}),
@@ -549,7 +550,7 @@ export async function inspectProviderDiagnosticsApi(
   tenantId: string
 ): Promise<ProviderSupportInspection> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/admin/providers/${encodeURIComponent(tenantId)}/support-inspect`,
     { method: 'GET', headers }
   );

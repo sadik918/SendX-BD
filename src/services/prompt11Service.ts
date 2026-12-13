@@ -16,6 +16,7 @@ import {
   type BackupCollectionName,
   type RestoreCollectionPreview,
 } from '../utils/prompt11Rules';
+import { apiFetch } from '../config/apiConfig';
 import { getTenantRequestHeaders } from './prompt13Service';
 
 const SESSION_ID_KEY = 'sendx_session_id';
@@ -77,7 +78,7 @@ export interface PublicSecurityClientConfig {
 }
 
 export async function fetchPublicSecurityClientConfig(): Promise<PublicSecurityClientConfig> {
-  const res = await fetch('/api/public/security-client-config', {
+  const res = await apiFetch('/api/public/security-client-config', {
     headers: { ...getTenantRequestHeaders() },
   });
   const data = (await res.json()) as PublicSecurityClientConfig;
@@ -133,7 +134,7 @@ export async function loginPrecheckApi(params: {
   formLoadedAtMs?: number;
   captchaToken?: string;
 }): Promise<{ ok: boolean; allowed: boolean; message?: string; messageEn?: string }> {
-  const res = await fetch('/api/auth/login-precheck', {
+  const res = await apiFetch('/api/auth/login-precheck', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
     body: JSON.stringify(params),
@@ -155,7 +156,7 @@ export async function botCheckApi(params: {
   formLoadedAtMs?: number;
   captchaToken?: string;
 }): Promise<void> {
-  const res = await fetch('/api/auth/bot-check', {
+  const res = await apiFetch('/api/auth/bot-check', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
     body: JSON.stringify(params),
@@ -171,7 +172,7 @@ export async function recordLoginFailureApi(params: {
   portal: 'merchant' | 'admin';
 }): Promise<{ locked?: boolean; message?: string | null }> {
   try {
-    const res = await fetch('/api/auth/login-record', {
+    const res = await apiFetch('/api/auth/login-record', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
       body: JSON.stringify({ outcome: 'failure', ...params }),
@@ -191,7 +192,7 @@ export async function recordLoginSuccessApi(portal: 'merchant' | 'admin'): Promi
   noticeEn: string | null;
 }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/auth/login-record', {
+  const res = await apiFetch('/api/auth/login-record', {
     method: 'POST',
     headers,
     body: JSON.stringify({ outcome: 'success', portal }),
@@ -225,7 +226,7 @@ export async function fetchActiveSessionsApi(): Promise<{
   idleTimeoutHours: { merchant: number; admin: number };
 }> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/auth/sessions', { method: 'GET', headers });
+  const res = await apiFetch('/api/auth/sessions', { method: 'GET', headers });
   const data = (await res.json()) as {
     ok?: boolean;
     sessions?: UserSessionRecord[];
@@ -243,7 +244,7 @@ export async function fetchActiveSessionsApi(): Promise<{
 
 export async function revokeSessionApi(sessionId: string): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/auth/sessions/revoke', {
+  const res = await apiFetch('/api/auth/sessions/revoke', {
     method: 'POST',
     headers,
     body: JSON.stringify({ sessionId }),
@@ -258,7 +259,7 @@ export async function revokeSessionApi(sessionId: string): Promise<string> {
 export async function heartbeatSessionApi(): Promise<{ revoked: boolean; idleExpired: boolean }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch('/api/auth/sessions/heartbeat', {
+    const res = await apiFetch('/api/auth/sessions/heartbeat', {
       method: 'POST',
       headers,
       body: JSON.stringify({}),
@@ -290,7 +291,7 @@ export async function changePasswordAndRevokeOthers(
   await user.getIdToken(true);
 
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/auth/password-changed', {
+  const res = await apiFetch('/api/auth/password-changed', {
     method: 'POST',
     headers,
     body: JSON.stringify({}),
@@ -312,7 +313,7 @@ export async function fetch2faStatusApi(): Promise<{
   enrolledAtIso: string | null;
 }> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/auth/2fa/status', { method: 'GET', headers });
+  const res = await apiFetch('/api/auth/2fa/status', { method: 'GET', headers });
   const data = (await res.json()) as {
     ok?: boolean;
     enabled?: boolean;
@@ -332,7 +333,7 @@ export async function start2faSetupApi(): Promise<{
   qrDataUrl: string;
 }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/auth/2fa/setup/start', {
+  const res = await apiFetch('/api/auth/2fa/setup/start', {
     method: 'POST',
     headers,
     body: JSON.stringify({}),
@@ -359,7 +360,7 @@ export async function confirm2faSetupApi(code: string): Promise<{
   message: string;
 }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/auth/2fa/setup/confirm', {
+  const res = await apiFetch('/api/auth/2fa/setup/confirm', {
     method: 'POST',
     headers,
     body: JSON.stringify({ code }),
@@ -383,7 +384,7 @@ export async function verify2faCodeApi(
   portal: 'merchant' | 'admin'
 ): Promise<{ sessionId: string; usedRecoveryCode: boolean }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/auth/2fa/verify', {
+  const res = await apiFetch('/api/auth/2fa/verify', {
     method: 'POST',
     headers,
     body: JSON.stringify({ code, portal, sessionId: getStoredSessionId() }),
@@ -406,7 +407,7 @@ export async function verify2faCodeApi(
 
 export async function disable2faApi(code: string): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/auth/2fa/disable', {
+  const res = await apiFetch('/api/auth/2fa/disable', {
     method: 'POST',
     headers,
     body: JSON.stringify({ code }),
@@ -429,7 +430,7 @@ export async function fetchAdminSecuritySettingsApi(): Promise<{
   staffList: Array<{ uid: string; name: string; maskedEmail: string; totpEnabled: boolean }>;
 }> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/admin/security/settings', { method: 'GET', headers });
+  const res = await apiFetch('/api/admin/security/settings', { method: 'GET', headers });
   const data = (await res.json()) as {
     ok?: boolean;
     settings?: SecuritySettings;
@@ -453,7 +454,7 @@ export async function saveAdminSecuritySettingsApi(
   payload: Record<string, unknown>
 ): Promise<{ settings: SecuritySettings; message: string }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/admin/security/settings', {
+  const res = await apiFetch('/api/admin/security/settings', {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
@@ -471,7 +472,7 @@ export async function saveAdminSecuritySettingsApi(
 
 export async function unlockLoginGuardApi(guardId: string): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/admin/security/unlock-account', {
+  const res = await apiFetch('/api/admin/security/unlock-account', {
     method: 'POST',
     headers,
     body: JSON.stringify({ guardId }),
@@ -489,7 +490,7 @@ export async function resetUser2faApi(params: {
   identityVerified: boolean;
 }): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/admin/security/reset-user-2fa', {
+  const res = await apiFetch('/api/admin/security/reset-user-2fa', {
     method: 'POST',
     headers,
     body: JSON.stringify(params),
@@ -517,7 +518,7 @@ export interface BackupMetaPayload {
 
 export async function fetchBackupMetaApi(): Promise<BackupMetaPayload> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/admin/backup/meta', { method: 'GET', headers });
+  const res = await apiFetch('/api/admin/backup/meta', { method: 'GET', headers });
   const data = (await res.json()) as BackupMetaPayload & { ok?: boolean; message?: string };
   if (!res.ok || !data.ok) {
     throw new Error(data.message || 'ব্যাকআপ তথ্য লোড করা যায়নি।');
@@ -527,7 +528,7 @@ export async function fetchBackupMetaApi(): Promise<BackupMetaPayload> {
 
 export async function downloadOwnerBackupApi(): Promise<{ filename: string }> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/admin/backup/export', { method: 'GET', headers });
+  const res = await apiFetch('/api/admin/backup/export', { method: 'GET', headers });
   if (!res.ok) {
     const errJson = (await res.json().catch(() => ({}))) as { message?: string };
     throw new Error(errJson.message || 'ব্যাকআপ ডাউনলোড করা যায়নি।');
@@ -556,7 +557,7 @@ export async function previewBackupRestoreApi(backup: unknown): Promise<{
   preview: RestoreCollectionPreview[];
 }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/admin/backup/preview', {
+  const res = await apiFetch('/api/admin/backup/preview', {
     method: 'POST',
     headers,
     body: JSON.stringify({ backup }),
@@ -588,7 +589,7 @@ export async function executeBackupRestoreApi(params: {
   confirmText?: string;
 }): Promise<{ totalWritten: number; message: string }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/admin/backup/restore', {
+  const res = await apiFetch('/api/admin/backup/restore', {
     method: 'POST',
     headers,
     body: JSON.stringify(params),
@@ -609,7 +610,7 @@ export async function executeBackupRestoreApi(params: {
 
 export async function downloadMyMerchantDataApi(format: 'json' | 'csv'): Promise<void> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch(`/api/customer/export-my-data?format=${format}`, {
+  const res = await apiFetch(`/api/customer/export-my-data?format=${format}`, {
     method: 'GET',
     headers,
   });
@@ -631,14 +632,14 @@ export async function downloadMyMerchantDataApi(format: 'json' | 'csv'): Promise
 
 export async function fetchMyDeletionRequestApi(): Promise<DataDeletionRequestRecord | null> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/customer/deletion-request', { method: 'GET', headers });
+  const res = await apiFetch('/api/customer/deletion-request', { method: 'GET', headers });
   const data = (await res.json()) as { request?: DataDeletionRequestRecord | null };
   return data.request ?? null;
 }
 
 export async function submitMyDeletionRequestApi(reason: string): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/customer/deletion-request', {
+  const res = await apiFetch('/api/customer/deletion-request', {
     method: 'POST',
     headers,
     body: JSON.stringify({ reason }),
@@ -652,14 +653,14 @@ export async function submitMyDeletionRequestApi(reason: string): Promise<string
 
 export async function fetchAdminDeletionRequestsApi(): Promise<DataDeletionRequestRecord[]> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/admin/deletion-requests', { method: 'GET', headers });
+  const res = await apiFetch('/api/admin/deletion-requests', { method: 'GET', headers });
   const data = (await res.json()) as { ok?: boolean; requests?: DataDeletionRequestRecord[] };
   return data.requests ?? [];
 }
 
 export async function approveDeletionRequestApi(targetUid: string): Promise<string> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch(`/api/admin/deletion-requests/${encodeURIComponent(targetUid)}/approve`, {
+  const res = await apiFetch(`/api/admin/deletion-requests/${encodeURIComponent(targetUid)}/approve`, {
     method: 'POST',
     headers,
     body: JSON.stringify({}),
@@ -676,7 +677,7 @@ export async function approveDeletionRequestApi(targetUid: string): Promise<stri
 // =============================================================================
 
 export async function fetchPublicStatusApi(): Promise<PublicStatusPayload> {
-  const res = await fetch('/api/public/status', {
+  const res = await apiFetch('/api/public/status', {
     headers: { ...getTenantRequestHeaders() },
   });
   return (await res.json()) as PublicStatusPayload;
@@ -684,7 +685,7 @@ export async function fetchPublicStatusApi(): Promise<PublicStatusPayload> {
 
 export async function fetchAdminHealthApi(): Promise<AdminHealthPayload> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/admin/health', { method: 'GET', headers });
+  const res = await apiFetch('/api/admin/health', { method: 'GET', headers });
   const data = (await res.json()) as AdminHealthPayload & { message?: string };
   if (!res.ok || !data.ok) {
     throw new Error(data.message || 'হেলথ তথ্য লোড করা যায়নি।');
@@ -696,7 +697,7 @@ export async function saveMaintenanceSettingsApi(
   payload: Partial<MaintenanceSettings>
 ): Promise<{ maintenance: MaintenanceSettings; message: string }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/admin/maintenance', {
+  const res = await apiFetch('/api/admin/maintenance', {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
@@ -723,7 +724,7 @@ export interface LaunchChecklistApiResponse {
 
 export async function fetchLaunchChecklistApi(): Promise<LaunchChecklistApiResponse> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/admin/launch-checklist', { method: 'GET', headers });
+  const res = await apiFetch('/api/admin/launch-checklist', { method: 'GET', headers });
   const data = (await res.json()) as LaunchChecklistApiResponse & {
     ok?: boolean;
     message?: string;

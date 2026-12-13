@@ -8,6 +8,7 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "name": { "type": "string", "minLength": 1, "maxLength": 100 },
         "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 24 },
         "role": { "type": "string", "enum": ["customer", "super_admin"] },
         "isActive": { "type": "boolean" },
         "planId": { "type": "string", "maxLength": 64 },

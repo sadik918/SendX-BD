@@ -673,6 +673,71 @@ async function startServer() {
     })
   );
 
+  // Strict CORS allowlist for cross-origin frontend hosts (never wildcard '*' on authenticated endpoints)
+  const buildAllowedCorsOrigins = (): Set<string> => {
+    const allowed = new Set<string>([
+      'https://sendxbd.web.app',
+      'https://sendxbd.firebaseapp.com',
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+    ]);
+    const envAppUrl = (process.env.APP_URL ?? '').trim();
+    if (envAppUrl && envAppUrl !== 'MY_APP_URL') {
+      try {
+        allowed.add(new URL(envAppUrl).origin);
+      } catch {
+        // Ignore invalid APP_URL
+      }
+    }
+    const extraRaw = (process.env.ALLOWED_CORS_ORIGINS ?? '').trim();
+    if (extraRaw) {
+      for (const item of extraRaw.split(',')) {
+        const clean = item.trim();
+        if (!clean) continue;
+        try {
+          allowed.add(new URL(clean).origin);
+        } catch {
+          // Ignore malformed origin entry
+        }
+      }
+    }
+    return allowed;
+  };
+  const allowedCorsOrigins = buildAllowedCorsOrigins();
+
+  const isOriginAllowedForApi = (origin: string, reqHost: string | undefined): boolean => {
+    if (!origin) return false;
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+      if (reqHost && parsed.host.toLowerCase() === reqHost.toLowerCase()) return true;
+      if (allowedCorsOrigins.has(parsed.origin)) return true;
+      if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  app.use('/api', (req, res, next) => {
+    const origin = (req.header('origin') ?? '').trim();
+    if (origin && isOriginAllowedForApi(origin, req.get('host'))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Authorization, Content-Type, X-API-Key, Idempotency-Key, X-Device-Key, x-sendx-session, x-sendx-tenant, x-sendx-tenant-slug'
+      );
+      res.setHeader('Access-Control-Max-Age', '600');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   // Global security headers, CSP (with per-website /recharge frame-ancestors), rate limits & maintenance guard
   app.use(createPrompt11Middleware(getBackendService));
 
@@ -681,6 +746,60 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store');
     next();
+  });
+
+  // ---------------------------------------------------------------------------
+  // 0. Public Live Health Check (/api/v1/health — zero secrets, fast JSON)
+  // ---------------------------------------------------------------------------
+  app.get('/api/v1/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      time: new Date().toISOString(),
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 0b. Public Plans Read Endpoint (/api/public/plans — real stored plans only)
+  // ---------------------------------------------------------------------------
+  app.get('/api/public/plans', async (req, res) => {
+    try {
+      const { db } = await getBackendService();
+      const reqCtx = await resolveRequestTenantContext(db, req);
+      if (reqCtx.notFoundSlug) {
+        res.status(404).json({ ok: false, errorCode: 'TENANT_NOT_FOUND', message: 'প্রোভাইডার পাওয়া যায়নি।' });
+        return;
+      }
+      const scopedTid = reqCtx.tenantId;
+      const snap = scopedTid
+        ? await getDocs(query(collection(db, 'plans'), where('tenantId', '==', scopedTid), limit(30)))
+        : await getDocs(query(collection(db, 'plans'), limit(50)));
+
+      const plans = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            name: String(data.name || ''),
+            smsCount: Number(data.smsCount || 0),
+            priceBdt: Number(data.priceBdt || 0),
+            isPopular: Boolean(data.isPopular),
+            sortOrder: Number(data.sortOrder || 0),
+            tenantId: typeof data.tenantId === 'string' ? data.tenantId : null,
+          };
+        })
+        .filter((p) => (scopedTid ? p.tenantId === scopedTid : !p.tenantId))
+        .sort((a, b) => a.sortOrder - b.sortOrder);
+
+      res.setHeader('Cache-Control', 'public, max-age=30');
+      res.json({ ok: true, plans });
+    } catch {
+      res.status(503).json({
+        ok: false,
+        errorCode: 'PLANS_UNAVAILABLE',
+        message: 'সার্ভার এখন পাওয়া যাচ্ছে না, একটু পরে চেষ্টা করুন।',
+      });
+    }
   });
 
   // ---------------------------------------------------------------------------

@@ -11,6 +11,11 @@ import {
   Server,
   Wrench,
 } from 'lucide-react';
+import {
+  checkApiHealth,
+  getFriendlyApiErrorMessage,
+  type ApiHealthCheckResult,
+} from '../config/apiConfig';
 import { fetchPublicStatusApi } from '../services/prompt11Service';
 import type { PublicStatusPayload } from '../types/models';
 import { isStatusDataStale } from '../utils/prompt11Rules';
@@ -32,6 +37,7 @@ export function PublicStatusPage({ onNavigateHome }: PublicStatusPageProps) {
 
   const [status, setStatus] = useState<PublicStatusPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [healthCheck, setHealthCheck] = useState<ApiHealthCheckResult | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -39,20 +45,27 @@ export function PublicStatusPage({ onNavigateHome }: PublicStatusPageProps) {
     if (isManual) setRefreshing(true);
     setFetchError(null);
     try {
+      const health = await checkApiHealth(language);
+      setHealthCheck(health);
+      if (!health.ok) {
+        setFetchError(health.errorMessage || getFriendlyApiErrorMessage(language));
+        return;
+      }
       const data = await fetchPublicStatusApi();
       setStatus(data);
     } catch {
-      setFetchError(
-        tr(
-          'এই মুহূর্তে লাইভ স্ট্যাটাস আনা যায়নি।',
-          'Could not fetch live status right now.'
-        )
-      );
+      setHealthCheck({
+        ok: false,
+        time: null,
+        httpStatus: null,
+        errorMessage: getFriendlyApiErrorMessage(language),
+      });
+      setFetchError(getFriendlyApiErrorMessage(language));
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [tr]);
+  }, [language]);
 
   useEffect(() => {
     void loadStatus(false);
@@ -122,9 +135,10 @@ export function PublicStatusPage({ onNavigateHome }: PublicStatusPageProps) {
             <h1 className="heading-bn text-2xl sm:text-3xl font-bold text-[#122622]">
               {tr('সিস্টেম স্ট্যাটাস', 'System Status')}
             </h1>
-            {status?.checkedAtIso && (
+            {(status?.checkedAtIso || healthCheck?.time) && (
               <p className="text-xs text-[#5A6A65] mt-1 tabular-nums">
-                {tr('সর্বশেষ যাচাই:', 'Last checked:')} {formatTimeLabel(status.checkedAtIso)}
+                {tr('সর্বশেষ যাচাই:', 'Last checked:')}{' '}
+                {formatTimeLabel(status?.checkedAtIso || healthCheck?.time || null)}
               </p>
             )}
           </div>

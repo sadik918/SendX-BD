@@ -11,6 +11,7 @@ import {
   ShieldAlert,
   Sparkles,
 } from 'lucide-react';
+import { getPublicApiBaseUrl } from '../../config/apiConfig';
 import {
   executePlaygroundRequestApi,
   type PlaygroundExecuteResponse,
@@ -66,7 +67,15 @@ export function CustomerPlayground({
   const { isOnline, getBlockedMessage } = useOffline();
 
   const [mode, setMode] = useState<ApiKeyMode>('sandbox');
-  const [endpoint, setEndpoint] = useState<PlaygroundEndpointId>('send');
+  const [endpoint, setEndpoint] = useState<PlaygroundEndpointId>(() => {
+    if (typeof window !== 'undefined') {
+      const qEp = new URLSearchParams(window.location.search).get('endpoint');
+      if (qEp === 'send' || qEp === 'bulk' || qEp === 'status' || qEp === 'balance') {
+        return qEp;
+      }
+    }
+    return 'send';
+  });
   const [selectedWebsiteId, setSelectedWebsiteId] = useState<string>('');
   const [optionalKeyInput, setOptionalKeyInput] = useState('');
   const [toInput, setToInput] = useState('01700000001');
@@ -86,8 +95,7 @@ export function CustomerPlayground({
   const [codeTab, setCodeTab] = useState<GuideCodeLanguage>('curl');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
-  const origin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://your-domain.com';
+  const origin = getPublicApiBaseUrl() || 'https://your-api-host.example';
 
   const activeEndpointSpec = useMemo(
     () => SENDX_API_ENDPOINTS.find((e) => e.id === endpoint) ?? SENDX_API_ENDPOINTS[0],

@@ -27,6 +27,7 @@ import {
   getDhakaYmd,
   type ProfitPeriodPreset,
 } from '../../utils/prompt09Rules';
+import { usePreferences } from '../PreferencesContext';
 
 interface AdminProfitProps {
   actorSession: AdminActorSession;
@@ -50,6 +51,15 @@ function fmtInt(n: number): string {
   return Math.round(n).toLocaleString('en-US');
 }
 
+function translateCustomerMarginNote(note: string | null, lang: 'bn' | 'en'): string {
+  if (!note) return '—';
+  if (lang !== 'en') return note;
+  return note
+    .replace(/ম্যানুয়াল পেইড/g, 'Manual paid')
+    .replace(/বোনাস\/ফ্রি\/পূর্বের ক্রেডিট/g, 'Bonus / free / prior credits')
+    .replace(/অতিরিক্ত ক্রেডিট আছে/g, 'Has extra credits');
+}
+
 export const AdminProfit: React.FC<AdminProfitProps> = ({
   actorSession,
   brandName = 'SendX BD',
@@ -62,6 +72,7 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
   onGoToSimStock,
   onShowToast,
 }) => {
+  const { prefs, tr } = usePreferences();
   const [period, setPeriod] = useState<ProfitPeriodPreset>('this_month');
   const [customStart, setCustomStart] = useState<string>(() => {
     const t = getDhakaYmd();
@@ -89,14 +100,37 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
     });
   }, [dateRange, isSingleUserMode, purchases, simStock, messages, users, plans]);
 
-  const periodRangeLabelBn =
+  const periodRangeLabel =
     dateRange.startDateYmd === dateRange.endDateYmd
       ? dateRange.startDateYmd
-      : `${dateRange.startDateYmd} থেকে ${dateRange.endDateYmd}`;
+      : `${dateRange.startDateYmd} ${tr('থেকে', 'to')} ${dateRange.endDateYmd}`;
+
+  const averageCostBasisText = useMemo(() => {
+    if (prefs.language !== 'en') return summary.averageCostBasisBn;
+    if (!summary.hasPricedBundleData) return 'No purchase price added to any SIM bundle';
+    const pricedTotalBdt = simStock.reduce(
+      (sum, entry) =>
+        typeof entry.pricePaidBdt === 'number' && entry.pricePaidBdt > 0
+          ? sum + entry.pricePaidBdt
+          : sum,
+      0
+    );
+    const pricedTotalSms = simStock.reduce(
+      (sum, entry) =>
+        typeof entry.pricePaidBdt === 'number' && entry.pricePaidBdt > 0
+          ? sum + Math.max(0, entry.totalSmsBought || 0)
+          : sum,
+      0
+    );
+    return `Weighted avg across ${summary.pricedSimEntriesCount} priced bundles: ৳${pricedTotalBdt.toLocaleString('en-US')} ÷ ${pricedTotalSms.toLocaleString('en-US')} SMS parts`;
+  }, [prefs.language, summary.averageCostBasisBn, summary.hasPricedBundleData, summary.pricedSimEntriesCount, simStock]);
 
   const handleExportCsv = async () => {
     if (!canExport) {
-      onShowToast('এই কাজটির জন্য আপনার অনুমতি নেই।', 'error');
+      onShowToast(
+        tr('এই কাজটির জন্য আপনার অনুমতি নেই।', 'You do not have permission for this action.'),
+        'error'
+      );
       return;
     }
     try {
@@ -115,25 +149,45 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
       void logAdminExportAuditApi({
         exportType: isSingleUserMode ? 'cost_summary_csv' : 'profit_summary_csv',
         recordCount: summary.planMargins.length + summary.customerMargins.length + 1,
-        filterSummary: periodRangeLabelBn,
+        filterSummary: periodRangeLabel,
       }).catch(() => {});
 
-      onShowToast(`নির্বাচিত সময়কালের (${periodRangeLabelBn}) CSV ডাউনলোড হয়েছে।`, 'success');
+      onShowToast(
+        tr(
+          `নির্বাচিত সময়কালের (${periodRangeLabel}) CSV ডাউনলোড হয়েছে।`,
+          `CSV downloaded for selected period (${periodRangeLabel}).`
+        ),
+        'success'
+      );
     } catch (err) {
-      onShowToast(err instanceof Error ? err.message : 'CSV ডাউনলোড করা যায়নি।', 'error');
+      onShowToast(
+        err instanceof Error
+          ? err.message
+          : tr('CSV ডাউনলোড করা যায়নি।', 'Could not download CSV.'),
+        'error'
+      );
     }
   };
 
   const handleCopyShareText = async () => {
     if (!canExport) {
-      onShowToast('এই কাজটির জন্য আপনার অনুমতি নেই।', 'error');
+      onShowToast(
+        tr('এই কাজটির জন্য আপনার অনুমতি নেই।', 'You do not have permission for this action.'),
+        'error'
+      );
       return;
     }
     try {
       const txt = buildMonthlyProfitShareTextBn(brandName, summary);
       const copied = await copyTextWithFallback(txt);
       if (!copied) {
-        onShowToast('ক্লিপবোর্ডে কপি করা যায়নি — অনুগ্রহ করে ব্রাউজার অনুমতি দিন।', 'error');
+        onShowToast(
+          tr(
+            'ক্লিপবোর্ডে কপি করা যায়নি — অনুগ্রহ করে ব্রাউজার অনুমতি দিন।',
+            'Could not copy to clipboard — please allow browser clipboard access.'
+          ),
+          'error'
+        );
         return;
       }
 
@@ -144,20 +198,28 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
       void logAdminExportAuditApi({
         exportType: isSingleUserMode ? 'cost_summary_text' : 'profit_summary_text',
         recordCount: 1,
-        filterSummary: periodRangeLabelBn,
+        filterSummary: periodRangeLabel,
       }).catch(() => {});
 
-      onShowToast('বাংলা সারাংশ ক্লিপবোর্ডে কপি হয়েছে।', 'success');
+      onShowToast(
+        tr('বাংলা সারাংশ ক্লিপবোর্ডে কপি হয়েছে।', 'Summary copied to clipboard.'),
+        'success'
+      );
     } catch (err) {
-      onShowToast(err instanceof Error ? err.message : 'সারাংশ কপি করা যায়নি।', 'error');
+      onShowToast(
+        err instanceof Error
+          ? err.message
+          : tr('সারাংশ কপি করা যায়নি।', 'Could not copy summary.'),
+        'error'
+      );
     }
   };
 
   const periodButtons: Array<{ id: ProfitPeriodPreset; label: string }> = [
-    { id: 'today', label: 'আজ' },
-    { id: 'this_month', label: 'এই মাস' },
-    { id: 'last_month', label: 'গত মাস' },
-    { id: 'custom', label: 'কাস্টম' },
+    { id: 'today', label: tr('আজ', 'Today') },
+    { id: 'this_month', label: tr('এই মাস', 'This Month') },
+    { id: 'last_month', label: tr('গত মাস', 'Last Month') },
+    { id: 'custom', label: tr('কাস্টম', 'Custom') },
   ];
 
   const totalCollectedBdt = summary.confirmedWebhookRevenueBdt + summary.manualMarkedPaidBdt;
@@ -167,7 +229,7 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="font-serif-bn text-2xl font-bold text-[#122622]">
-          {isSingleUserMode ? 'খরচের হিসাব' : 'লাভের হিসাব'}
+          {isSingleUserMode ? tr('খরচের হিসাব', 'Cost Report') : tr('লাভের হিসাব', 'Profit & Cost')}
         </h1>
         {canExport && (
           <div className="flex items-center gap-2 flex-wrap">
@@ -181,7 +243,7 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
               ) : (
                 <Copy className="w-4 h-4" />
               )}
-              {copiedSummary ? 'কপি হয়েছে' : 'সারাংশ কপি'}
+              {copiedSummary ? tr('কপি হয়েছে', 'Copied') : tr('সারাংশ কপি', 'Copy Summary')}
             </button>
             <button
               type="button"
@@ -189,7 +251,7 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-xs font-semibold cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              CSV ডাউনলোড
+              {tr('CSV ডাউনলোড', 'Download CSV')}
             </button>
           </div>
         )}
@@ -222,7 +284,7 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
               onChange={(e) => setCustomStart(e.target.value)}
               className="px-3 py-1.5 rounded-lg border border-[#DDD5C7] bg-[#FAF6F0]/40"
             />
-            <span className="text-[#5A6D68]">থেকে</span>
+            <span className="text-[#5A6D68]">{tr('থেকে', 'to')}</span>
             <input
               type="date"
               value={customEnd}
@@ -232,7 +294,8 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
           </div>
         ) : (
           <div className="text-xs font-medium text-[#5A6D68]">
-            সময়কাল: <span className="font-semibold text-[#122622]">{periodRangeLabelBn}</span>
+            {tr('সময়কাল:', 'Period:')}{' '}
+            <span className="font-semibold text-[#122622]">{periodRangeLabel}</span>
           </div>
         )}
       </div>
@@ -243,8 +306,10 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-[#9A6700] shrink-0 mt-0.5" />
             <div className="text-sm text-[#6B4700]">
-              এখনো কোনো SIM বান্ডেলে কেনার দাম যোগ করা হয়নি। তাই গড় খরচ ও আনুমানিক লাভ হিসাব করা
-              যাচ্ছে না — কোনো অনুমান বা ভুয়া সংখ্যা দেখানো হচ্ছে না।
+              {tr(
+                'এখনো কোনো SIM বান্ডেলে কেনার দাম যোগ করা হয়নি। তাই গড় খরচ ও আনুমানিক লাভ হিসাব করা যাচ্ছে না — কোনো অনুমান বা ভুয়া সংখ্যা দেখানো হচ্ছে না।',
+                'No purchase price has been added to any SIM bundle yet. Average cost and estimated profit cannot be calculated — no guessed or placeholder numbers are shown.'
+              )}
             </div>
           </div>
           <button
@@ -252,7 +317,7 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
             onClick={onGoToSimStock}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-xs font-semibold shrink-0 cursor-pointer"
           >
-            SIM স্টকে দাম যোগ করুন
+            {tr('SIM স্টকে দাম যোগ করুন', 'Add Prices in SIM Stock')}
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -262,51 +327,74 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
       {isSingleUserMode ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
-            <div className="text-xs font-medium text-[#5A6D68]">বান্ডেল ক্রয় খরচ</div>
+            <div className="text-xs font-medium text-[#5A6D68]">
+              {tr('বান্ডেল ক্রয় খরচ', 'Bundle Purchase Spend')}
+            </div>
             <div className="mt-1.5 text-2xl font-bold text-[#122622]">
               {fmtMoney(summary.bundleBoughtInPeriodBdt)}
             </div>
             <div className="mt-1 text-xs text-[#5A6D68]">
-              দামসহ বান্ডেল (এই সময়ে): {fmtInt(summary.bundleBoughtInPeriodPricedCount)}টি • মোট দাম বাকি:{' '}
-              {fmtInt(summary.unpricedSimEntriesCount)}টি
-            </div>
-          </div>
-
-          <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
-            <div className="text-xs font-medium text-[#5A6D68]">পাঠানো SMS পার্ট</div>
-            <div className="mt-1.5 text-2xl font-bold text-[#0E6B5C]">
-              {fmtInt(summary.sentPartsInPeriod)}
-            </div>
-            <div className="mt-1 text-xs text-[#5A6D68]">
-              মোট মেসেজ: {fmtInt(summary.sentMessagesInPeriod)}টি
+              {tr(
+                `দামসহ বান্ডেল (এই সময়ে): ${fmtInt(summary.bundleBoughtInPeriodPricedCount)}টি • মোট দাম বাকি: ${fmtInt(summary.unpricedSimEntriesCount)}টি`,
+                `Priced bundles (period): ${fmtInt(summary.bundleBoughtInPeriodPricedCount)} • Unpriced total: ${fmtInt(summary.unpricedSimEntriesCount)}`
+              )}
             </div>
           </div>
 
           <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
             <div className="text-xs font-medium text-[#5A6D68]">
-              পাঠানো SMS খরচ <span className="text-[#9A6700] font-semibold">(আনুমানিক)</span>
+              {tr('পাঠানো SMS পার্ট', 'Sent SMS Parts')}
             </div>
-            <div className="mt-1.5 text-2xl font-bold text-[#122622]">
-              {summary.estimatedSentCostBdt !== null
-                ? fmtMoney(summary.estimatedSentCostBdt)
-                : 'দাম দেওয়া হয়নি'}
+            <div className="mt-1.5 text-2xl font-bold text-[#0E6B5C]">
+              {fmtInt(summary.sentPartsInPeriod)}
             </div>
             <div className="mt-1 text-xs text-[#5A6D68]">
-              {summary.averageCostPerPartBdt !== null
-                ? `গড় ৳${summary.averageCostPerPartBdt.toFixed(3)} / পার্ট`
-                : 'দাম দিলে হিসাব দেখাবে'}
+              {tr(
+                `মোট মেসেজ: ${fmtInt(summary.sentMessagesInPeriod)}টি`,
+                `Total messages: ${fmtInt(summary.sentMessagesInPeriod)}`
+              )}
             </div>
           </div>
 
           <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
-            <div className="text-xs font-medium text-[#5A6D68]">বর্তমান অবশিষ্ট SIM স্টক</div>
+            <div className="text-xs font-medium text-[#5A6D68]">
+              {tr('পাঠানো SMS খরচ', 'Sent SMS Cost')}{' '}
+              <span className="text-[#9A6700] font-semibold">
+                {tr('(আনুমানিক)', '(Estimated)')}
+              </span>
+            </div>
+            <div className="mt-1.5 text-2xl font-bold text-[#122622]">
+              {summary.estimatedSentCostBdt !== null
+                ? fmtMoney(summary.estimatedSentCostBdt)
+                : tr('দাম দেওয়া হয়নি', 'Not priced')}
+            </div>
+            <div className="mt-1 text-xs text-[#5A6D68]">
+              {summary.averageCostPerPartBdt !== null
+                ? tr(
+                    `গড় ৳${summary.averageCostPerPartBdt.toFixed(3)} / পার্ট`,
+                    `Avg ৳${summary.averageCostPerPartBdt.toFixed(3)} / part`
+                  )
+                : tr('দাম দিলে হিসাব দেখাবে', 'Add bundle prices to calculate')}
+            </div>
+          </div>
+
+          <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
+            <div className="text-xs font-medium text-[#5A6D68]">
+              {tr('বর্তমান অবশিষ্ট SIM স্টক', 'Remaining SIM Stock')}
+            </div>
             <div className="mt-1.5 text-2xl font-bold text-[#122622]">
               {fmtInt(summary.remainingStockParts)} SMS
             </div>
             <div className="mt-1 text-xs text-[#5A6D68]">
               {summary.remainingStockEstimatedValueBdt !== null
-                ? `আনুমানিক মূল্য: ${fmtMoney(summary.remainingStockEstimatedValueBdt)}`
-                : `মোট বান্ডেল এন্ট্রি: ${fmtInt(summary.totalSimEntriesCount)}টি`}
+                ? tr(
+                    `আনুমানিক মূল্য: ${fmtMoney(summary.remainingStockEstimatedValueBdt)}`,
+                    `Estimated value: ${fmtMoney(summary.remainingStockEstimatedValueBdt)}`
+                  )
+                : tr(
+                    `মোট বান্ডেল এন্ট্রি: ${fmtInt(summary.totalSimEntriesCount)}টি`,
+                    `Total bundle entries: ${fmtInt(summary.totalSimEntriesCount)}`
+                  )}
             </div>
           </div>
         </div>
@@ -316,7 +404,7 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
             <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-[#5A6D68]">
-                  PayVerify নিশ্চিত আয়
+                  {tr('PayVerify নিশ্চিত আয়', 'PayVerify Confirmed Revenue')}
                 </span>
                 <Wallet className="w-4 h-4 text-[#0E6B5C]" />
               </div>
@@ -324,34 +412,42 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
                 {fmtMoney(summary.confirmedWebhookRevenueBdt)}
               </div>
               <div className="mt-1 text-xs text-[#5A6D68]">
-                {fmtInt(summary.confirmedWebhookCount)}টি যাচাইকৃত পেমেন্ট
+                {tr(
+                  `${fmtInt(summary.confirmedWebhookCount)}টি যাচাইকৃত পেমেন্ট`,
+                  `${fmtInt(summary.confirmedWebhookCount)} verified payments`
+                )}
               </div>
             </div>
 
             <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
               <div className="text-xs font-medium text-[#5A6D68]">
-                ম্যানুয়াল মার্ক-পেইড (আলাদা)
+                {tr('ম্যানুয়াল মার্ক-পেইড (আলাদা)', 'Manual Marked Paid (Separate)')}
               </div>
               <div className="mt-1.5 text-2xl font-bold text-[#122622]">
                 {fmtMoney(summary.manualMarkedPaidBdt)}
               </div>
               <div className="mt-1 text-xs text-[#5A6D68]">
-                {fmtInt(summary.manualMarkedPaidCount)}টি ম্যানুয়াল এন্ট্রি • মোট:{' '}
-                {fmtMoney(totalCollectedBdt)}
+                {tr(
+                  `${fmtInt(summary.manualMarkedPaidCount)}টি ম্যানুয়াল এন্ট্রি • মোট: ${fmtMoney(totalCollectedBdt)}`,
+                  `${fmtInt(summary.manualMarkedPaidCount)} manual entries • Total: ${fmtMoney(totalCollectedBdt)}`
+                )}
               </div>
             </div>
 
             <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
               <div className="text-xs font-medium text-[#5A6D68]">
-                পাঠানো SMS খরচ <span className="text-[#9A6700] font-semibold">(আনুমানিক)</span>
+                {tr('পাঠানো SMS খরচ', 'Sent SMS Cost')}{' '}
+                <span className="text-[#9A6700] font-semibold">
+                  {tr('(আনুমানিক)', '(Estimated)')}
+                </span>
               </div>
               <div className="mt-1.5 text-2xl font-bold text-[#122622]">
                 {summary.estimatedSentCostBdt !== null
                   ? fmtMoney(summary.estimatedSentCostBdt)
-                  : 'দাম দেওয়া হয়নি'}
+                  : tr('দাম দেওয়া হয়নি', 'Not priced')}
               </div>
               <div className="mt-1 text-xs text-[#5A6D68]">
-                {fmtInt(summary.sentPartsInPeriod)} পার্ট
+                {fmtInt(summary.sentPartsInPeriod)} {tr('পার্ট', 'parts')}
                 {summary.averageCostPerPartBdt !== null
                   ? ` × ৳${summary.averageCostPerPartBdt.toFixed(3)}`
                   : ''}
@@ -361,7 +457,10 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
             <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-[#5A6D68]">
-                  মোট লাভ <span className="text-[#9A6700] font-semibold">(আনুমানিক)</span>
+                  {tr('মোট লাভ', 'Gross Profit')}{' '}
+                  <span className="text-[#9A6700] font-semibold">
+                    {tr('(আনুমানিক)', '(Estimated)')}
+                  </span>
                 </span>
                 <TrendingUp className="w-4 h-4 text-[#E9A426]" />
               </div>
@@ -376,12 +475,15 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
               >
                 {summary.grossProfitEstimateBdt !== null
                   ? fmtMoney(summary.grossProfitEstimateBdt)
-                  : 'দাম দেওয়া হয়নি'}
+                  : tr('দাম দেওয়া হয়নি', 'Not priced')}
               </div>
               <div className="mt-1 text-xs text-[#5A6D68]">
                 {summary.grossMarginPct !== null
-                  ? `আনুমানিক মার্জিন: ${summary.grossMarginPct.toFixed(1)}%`
-                  : 'বান্ডেল দাম যোগ করলে দেখাবে'}
+                  ? tr(
+                      `আনুমানিক মার্জিন: ${summary.grossMarginPct.toFixed(1)}%`,
+                      `Estimated margin: ${summary.grossMarginPct.toFixed(1)}%`
+                    )
+                  : tr('বান্ডেল দাম যোগ করলে দেখাবে', 'Add bundle prices to calculate')}
               </div>
             </div>
           </div>
@@ -389,7 +491,9 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
           {/* Secondary Honest Breakdown Strip */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4 space-y-1">
-              <div className="text-xs font-semibold text-[#5A6D68]">এই সময়কালে বান্ডেল ক্রয়</div>
+              <div className="text-xs font-semibold text-[#5A6D68]">
+                {tr('এই সময়কালে বান্ডেল ক্রয়', 'Bundles Purchased in Period')}
+              </div>
               <div className="text-lg font-bold text-[#122622]">
                 {fmtMoney(summary.bundleBoughtInPeriodBdt)}{' '}
                 <span className="text-xs font-normal text-[#5A6D68]">
@@ -397,37 +501,46 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
                 </span>
               </div>
               <div className="text-xs text-[#5A6D68]">
-                সব বান্ডেলে দামসহ: {summary.pricedSimEntriesCount}টি • দাম ছাড়া:{' '}
-                {summary.unpricedSimEntriesCount}টি
+                {tr(
+                  `সব বান্ডেলে দামসহ: ${summary.pricedSimEntriesCount}টি • দাম ছাড়া: ${summary.unpricedSimEntriesCount}টি`,
+                  `Priced bundles: ${summary.pricedSimEntriesCount} • Unpriced: ${summary.unpricedSimEntriesCount}`
+                )}
               </div>
             </div>
 
             <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4 space-y-1">
               <div className="text-xs font-semibold text-[#5A6D68]">
-                অবশিষ্ট স্টক ও ছাড়/বোনাস
+                {tr('অবশিষ্ট স্টক ও ছাড়/বোনাস', 'Remaining Stock & Discounts/Bonuses')}
               </div>
               <div className="text-lg font-bold text-[#122622]">
-                {fmtInt(summary.remainingStockParts)} পার্ট
+                {fmtInt(summary.remainingStockParts)} {tr('পার্ট', 'parts')}
                 {summary.remainingStockEstimatedValueBdt !== null && (
                   <span className="text-xs font-normal text-[#5A6D68] ml-1.5">
-                    (আনুমানিক {fmtMoney(summary.remainingStockEstimatedValueBdt)})
+                    ({tr('আনুমানিক', 'Est.')} {fmtMoney(summary.remainingStockEstimatedValueBdt)})
                   </span>
                 )}
               </div>
               <div className="text-xs text-[#5A6D68]">
-                কুপন ছাড়: {fmtMoney(summary.couponDiscountBdt)} • রেফারেল বোনাস:{' '}
-                {fmtInt(summary.referralBonusSmsCount)} SMS
+                {tr(
+                  `কুপন ছাড়: ${fmtMoney(summary.couponDiscountBdt)} • রেফারেল বোনাস: ${fmtInt(summary.referralBonusSmsCount)} SMS`,
+                  `Coupon discounts: ${fmtMoney(summary.couponDiscountBdt)} • Referral bonus: ${fmtInt(summary.referralBonusSmsCount)} SMS`
+                )}
               </div>
             </div>
 
             <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4 space-y-1">
-              <div className="text-xs font-semibold text-[#5A6D68]">গড় খরচের ভিত্তি</div>
+              <div className="text-xs font-semibold text-[#5A6D68]">
+                {tr('গড় খরচের ভিত্তি', 'Average Cost Basis')}
+              </div>
               <div className="text-sm font-semibold text-[#122622]">
                 {summary.averageCostPerPartBdt !== null
-                  ? `৳${summary.averageCostPerPartBdt.toFixed(3)} / SMS পার্ট`
-                  : 'দাম দেওয়া হয়নি'}
+                  ? tr(
+                      `৳${summary.averageCostPerPartBdt.toFixed(3)} / SMS পার্ট`,
+                      `৳${summary.averageCostPerPartBdt.toFixed(3)} / SMS part`
+                    )
+                  : tr('দাম দেওয়া হয়নি', 'Not priced')}
               </div>
-              <div className="text-xs text-[#5A6D68]">{summary.averageCostBasisBn}</div>
+              <div className="text-xs text-[#5A6D68]">{averageCostBasisText}</div>
             </div>
           </div>
 
@@ -435,15 +548,21 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
           <div className="bg-white border border-[#E6DFD3] rounded-2xl overflow-hidden">
             <div className="px-5 py-4 border-b border-[#E6DFD3] flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-serif-bn text-lg font-bold text-[#122622]">
-                প্ল্যান অনুযায়ী আয় ও আনুমানিক মার্জিন
+                {tr('প্ল্যান অনুযায়ী আয় ও আনুমানিক মার্জিন', 'Revenue & Estimated Margin by Plan')}
               </h2>
               <span className="text-xs text-[#5A6D68]">
-                আনুমানিক খরচ = গড় বান্ডেল রেট × প্ল্যান SMS
+                {tr(
+                  'আনুমানিক খরচ = গড় বান্ডেল রেট × প্ল্যান SMS',
+                  'Estimated cost = Avg bundle rate × Plan SMS'
+                )}
               </span>
             </div>
             {summary.planMargins.length === 0 ? (
               <div className="p-8 text-center text-sm text-[#5A6D68]">
-                এই সময়কালে কোনো পেইড ক্রয় রেকর্ড নেই।
+                {tr(
+                  'এই সময়কালে কোনো পেইড ক্রয় রেকর্ড নেই।',
+                  'No paid purchase records in this period.'
+                )}
               </div>
             ) : (
               <>
@@ -451,13 +570,21 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
                   <table className="w-full text-left border-collapse text-sm">
                     <thead>
                       <tr className="bg-[#FAF6F0] border-b border-[#E6DFD3] text-xs font-semibold text-[#5A6D68]">
-                        <th className="py-3 px-4">প্ল্যান / ধরন</th>
-                        <th className="py-3 px-4 text-right">বিক্রয়</th>
-                        <th className="py-3 px-4 text-right">মোট SMS</th>
-                        <th className="py-3 px-4 text-right">নিশ্চিত আয়</th>
-                        <th className="py-3 px-4 text-right">ম্যানুয়াল (আলাদা)</th>
-                        <th className="py-3 px-4 text-right">খরচ (আনুমানিক)</th>
-                        <th className="py-3 px-4 text-right">লাভ (আনুমানিক)</th>
+                        <th className="py-3 px-4">{tr('প্ল্যান / ধরন', 'Plan / Type')}</th>
+                        <th className="py-3 px-4 text-right">{tr('বিক্রয়', 'Sales')}</th>
+                        <th className="py-3 px-4 text-right">{tr('মোট SMS', 'Total SMS')}</th>
+                        <th className="py-3 px-4 text-right">
+                          {tr('নিশ্চিত আয়', 'Confirmed Revenue')}
+                        </th>
+                        <th className="py-3 px-4 text-right">
+                          {tr('ম্যানুয়াল (আলাদা)', 'Manual (Separate)')}
+                        </th>
+                        <th className="py-3 px-4 text-right">
+                          {tr('খরচ (আনুমানিক)', 'Cost (Est.)')}
+                        </th>
+                        <th className="py-3 px-4 text-right">
+                          {tr('লাভ (আনুমানিক)', 'Profit (Est.)')}
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#EFE9DF]">
@@ -498,16 +625,18 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
                       </div>
                       <div className="text-xs text-[#5A6D68] flex flex-wrap justify-between gap-2">
                         <span>
-                          বিক্রয়: {fmtInt(row.purchaseCount)} • SMS: {fmtInt(row.soldSms)}
+                          {tr('বিক্রয়:', 'Sales:')} {fmtInt(row.purchaseCount)} • SMS:{' '}
+                          {fmtInt(row.soldSms)}
                         </span>
                         <span>
-                          আনুমানিক লাভ:{' '}
+                          {tr('আনুমানিক লাভ:', 'Est. Profit:')}{' '}
                           {row.estimatedProfitBdt !== null ? fmtMoney(row.estimatedProfitBdt) : '—'}
                         </span>
                       </div>
                       {row.manualRevenueBdt > 0 && (
                         <div className="text-xs text-[#7A5100]">
-                          ম্যানুয়াল পেইড (আলাদা): {fmtMoney(row.manualRevenueBdt)}
+                          {tr('ম্যানুয়াল পেইড (আলাদা):', 'Manual Paid (Separate):')}{' '}
+                          {fmtMoney(row.manualRevenueBdt)}
                         </div>
                       )}
                     </div>
@@ -521,15 +650,24 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
           <div className="bg-white border border-[#E6DFD3] rounded-2xl overflow-hidden">
             <div className="px-5 py-4 border-b border-[#E6DFD3] flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-serif-bn text-lg font-bold text-[#122622]">
-                গ্রাহক অনুযায়ী আয়, ব্যবহার ও আনুমানিক লাভ
+                {tr(
+                  'গ্রাহক অনুযায়ী আয়, ব্যবহার ও আনুমানিক লাভ',
+                  'Revenue, Usage & Estimated Profit by Customer'
+                )}
               </h2>
               <span className="text-xs text-[#5A6D68]">
-                ম্যানুয়াল / ফ্রি ক্রেডিট আলাদাভাবে চিহ্নিত
+                {tr(
+                  'ম্যানুয়াল / ফ্রি ক্রেডিট আলাদাভাবে চিহ্নিত',
+                  'Manual & free credits clearly marked'
+                )}
               </span>
             </div>
             {summary.customerMargins.length === 0 ? (
               <div className="p-8 text-center text-sm text-[#5A6D68]">
-                এই সময়কালে কোনো গ্রাহকের পেমেন্ট বা পাঠানো SMS রেকর্ড নেই।
+                {tr(
+                  'এই সময়কালে কোনো গ্রাহকের পেমেন্ট বা পাঠানো SMS রেকর্ড নেই।',
+                  'No customer payment or sent SMS records in this period.'
+                )}
               </div>
             ) : (
               <>
@@ -537,12 +675,20 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
                   <table className="w-full text-left border-collapse text-sm">
                     <thead>
                       <tr className="bg-[#FAF6F0] border-b border-[#E6DFD3] text-xs font-semibold text-[#5A6D68]">
-                        <th className="py-3 px-4">গ্রাহক</th>
-                        <th className="py-3 px-4 text-right">নিশ্চিত আয়</th>
-                        <th className="py-3 px-4 text-right">পাঠানো পার্ট</th>
-                        <th className="py-3 px-4 text-right">খরচ (আনুমানিক)</th>
-                        <th className="py-3 px-4 text-right">লাভ (আনুমানিক)</th>
-                        <th className="py-3 px-4">মন্তব্য</th>
+                        <th className="py-3 px-4">{tr('গ্রাহক', 'Customer')}</th>
+                        <th className="py-3 px-4 text-right">
+                          {tr('নিশ্চিত আয়', 'Confirmed Revenue')}
+                        </th>
+                        <th className="py-3 px-4 text-right">
+                          {tr('পাঠানো পার্ট', 'Sent Parts')}
+                        </th>
+                        <th className="py-3 px-4 text-right">
+                          {tr('খরচ (আনুমানিক)', 'Cost (Est.)')}
+                        </th>
+                        <th className="py-3 px-4 text-right">
+                          {tr('লাভ (আনুমানিক)', 'Profit (Est.)')}
+                        </th>
+                        <th className="py-3 px-4">{tr('মন্তব্য', 'Notes')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#EFE9DF]">
@@ -577,7 +723,7 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
                               : '—'}
                           </td>
                           <td className="py-3 px-4 text-xs text-[#5A6D68]">
-                            {row.freeOrBonusCreditsNote || '—'}
+                            {translateCustomerMarginNote(row.freeOrBonusCreditsNote, prefs.language)}
                           </td>
                         </tr>
                       ))}
@@ -601,15 +747,17 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
                         </div>
                       </div>
                       <div className="text-xs text-[#5A6D68] flex flex-wrap justify-between gap-2">
-                        <span>পাঠানো পার্ট: {fmtInt(row.sentPartsInPeriod)}</span>
                         <span>
-                          আনুমানিক লাভ:{' '}
+                          {tr('পাঠানো পার্ট:', 'Sent parts:')} {fmtInt(row.sentPartsInPeriod)}
+                        </span>
+                        <span>
+                          {tr('আনুমানিক লাভ:', 'Est. Profit:')}{' '}
                           {row.estimatedProfitBdt !== null ? fmtMoney(row.estimatedProfitBdt) : '—'}
                         </span>
                       </div>
                       {row.freeOrBonusCreditsNote && (
                         <div className="text-xs text-[#9A6700] bg-[#FEF5E2] rounded-lg px-2.5 py-1">
-                          {row.freeOrBonusCreditsNote}
+                          {translateCustomerMarginNote(row.freeOrBonusCreditsNote, prefs.language)}
                         </div>
                       )}
                     </div>

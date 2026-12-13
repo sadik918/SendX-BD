@@ -6,6 +6,7 @@ import {
   DEFAULT_USER_PREFERENCES,
   formatOfflineBannerText,
   getOfflineBlockedMessage,
+  hasBengaliChars,
   isUrlSafeForSwStaticCache,
   resolveBrandCssTokens,
   resolveEffectiveTheme,
@@ -108,10 +109,31 @@ describe('Prompt 10: Theme, Preferences, PWA & Offline Rules', () => {
     );
   });
 
-  it('translates UI chrome accurately to English while keeping numbers and currency intact', () => {
+  it('translates UI chrome and admin page-body copy accurately to English while keeping Taka currency intact', () => {
     assert.equal(translateUiTextToEnglish('ড্যাশবোর্ড'), 'Dashboard');
     assert.equal(translateUiTextToEnglish('SMS পাঠান'), 'Send SMS');
     assert.equal(translateUiTextToEnglish('মোট বার্তা: 25টি'), 'Total messages: 25');
     assert.equal(translateUiTextToEnglish('৳1,250'), '৳1,250');
+    assert.equal(hasBengaliChars('৳1,250'), false);
+    assert.equal(hasBengaliChars('Purchase Price (৳)'), false);
+    assert.equal(hasBengaliChars('লাভ'), true);
+
+    const samples = [
+      'লাভ ও খরচ বিশ্লেষণ',
+      'স্টাফ ও ভূমিকা ব্যবস্থাপনা',
+      'আমন্ত্রণ বাতিল করবেন?',
+      'কুপন ও ডিসকাউন্ট ব্যবস্থাপনা',
+      'প্ল্যান এডিটর',
+      'বার্তা বন্ধ করুন',
+      'সক্রিয় ডিভাইস ও সেশন',
+    ];
+    for (const s of samples) {
+      const translated = translateUiTextToEnglish(s);
+      assert.equal(
+        hasBengaliChars(translated),
+        false,
+        `Expected "${s}" to translate cleanly without Bengali chars, got "${translated}"`
+      );
+    }
   });
 });

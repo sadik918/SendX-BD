@@ -1007,6 +1007,87 @@ export function registerPrompt09Routes(params: {
     }
   });
 
+  const handleRevokeStaffInvite = async (req: Request, res: Response) => {
+    const actor = await authGate(req, res, { ownerOnly: true });
+    if (!actor) return;
+
+    const staffId = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(staffId)) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_ID', message: 'সঠিক স্টাফ ID নয়।' });
+      return;
+    }
+
+    try {
+      const { db } = await getBackendService();
+      const ref = doc(db, 'adminStaff', staffId);
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'আমন্ত্রণটি পাওয়া যায়নি।' });
+        return;
+      }
+
+      const sd = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, sd.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `adminStaff/${staffId}`,
+          targetTenantId: normalizeTenantId(sd.tenantId),
+        });
+        return;
+      }
+      if (sd.status !== 'invited') {
+        res.status(400).json({
+          ok: false,
+          errorCode: 'NOT_PENDING_INVITE',
+          message: 'শুধুমাত্র অপেক্ষমাণ আমন্ত্রণ বাতিল করা যাবে। সক্রিয় স্টাফ বন্ধ করতে "বন্ধ করুন" ব্যবহার করুন।',
+        });
+        return;
+      }
+
+      // Immediately revoke & delete all invite tokens belonging to this pending staff invite
+      const oldInvites = await getDocs(
+        query(collection(db, 'staffInvites'), where('staffId', '==', staffId), limit(25))
+      );
+      for (const invDoc of oldInvites.docs) {
+        await updateDoc(invDoc.ref, { status: 'revoked', expiresAtMs: 0 }).catch(() => {});
+        await deleteDoc(invDoc.ref).catch(() => {});
+      }
+
+      await deleteDoc(ref);
+
+      await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
+        category: 'staff',
+        action: 'staff_invite_revoked',
+        detailBn: `${String(sd.name || '')} (${maskEmailForAudit(String(sd.email || ''))})-এর অপেক্ষমাণ স্টাফ আমন্ত্রণ বাতিল করা হয়েছে।`,
+        targetId: staffId,
+        targetLabel: `${String(sd.name || '')} (${maskEmailForAudit(String(sd.email || ''))})`,
+        beforeValue: 'invited',
+        afterValue: 'revoked',
+        actorRole: 'owner',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
+      });
+
+      res.json({
+        ok: true,
+        message: 'আমন্ত্রণ বাতিল করা হয়েছে এবং লিংকটি নিষ্ক্রিয় হয়েছে।',
+      });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'REVOKE_FAILED',
+        message: 'আমন্ত্রণ বাতিল করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
+      });
+    }
+  };
+
+  app.delete('/api/admin/staff/:id/invite', handleRevokeStaffInvite);
+  app.post('/api/admin/staff/:id/revoke-invite', handleRevokeStaffInvite);
+
   app.post('/api/admin/staff/:id/logout-all', async (req, res) => {
     const actor = await authGate(req, res, { ownerOnly: true });
     if (!actor) return;
@@ -1105,6 +1186,26 @@ export function registerPrompt09Routes(params: {
           ok: false,
           errorCode: 'INVITE_EXPIRED',
           message: 'এই আমন্ত্রণ লিংকের মেয়াদ শেষ হয়ে গেছে। মালিকের কাছে নতুন লিংক চান।',
+        });
+        return;
+      }
+
+      // Ensure the pending adminStaff record still exists and was not revoked
+      const staffId = String(inv.staffId || '').trim();
+      if (!staffId) {
+        res.status(410).json({
+          ok: false,
+          errorCode: 'INVITE_REVOKED',
+          message: 'এই আমন্ত্রণ লিংকটি বাতিল হয়ে গেছে।',
+        });
+        return;
+      }
+      const staffSnap = await getDoc(doc(db, 'adminStaff', staffId));
+      if (!staffSnap.exists() || staffSnap.data().status !== 'invited') {
+        res.status(410).json({
+          ok: false,
+          errorCode: 'INVITE_REVOKED',
+          message: 'এই আমন্ত্রণ লিংকটি বাতিল হয়ে গেছে অথবা ইতিমধ্যেই ব্যবহৃত হয়েছে।',
         });
         return;
       }

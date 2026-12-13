@@ -436,7 +436,7 @@ export function buildPortalWebManifest(params: {
 // UI Chrome Bengali -> English Deterministic Translator
 // =============================================================================
 
-const BENGALI_CHAR_RE = /[\u0980-\u09FF]/;
+const BENGALI_CHAR_RE = /[\u0980-\u09F2\u09F4-\u09FF]/;
 
 export function hasBengaliChars(text: string): boolean {
   return BENGALI_CHAR_RE.test(text);

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  Clock,
   Copy,
   KeyRound,
   LogOut,
@@ -8,6 +9,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Sliders,
+  Trash2,
   UserCheck,
   UserMinus,
   UserPlus,
@@ -19,6 +21,7 @@ import {
   forceLogoutAdminStaffApi,
   inviteAdminStaffApi,
   resendAdminStaffInviteApi,
+  revokeAdminStaffInviteApi,
   toggleAdminStaffStatusApi,
   updateAdminStaffPermissionsApi,
   type SerializedAdminStaffItem,
@@ -30,6 +33,7 @@ import {
   summarizePermissionsBn,
   type StaffPermissionMeta,
 } from '../../utils/prompt09Rules';
+import { usePreferences } from '../PreferencesContext';
 
 interface AdminStaffProps {
   onShowToast: (msg: string, type?: 'success' | 'error') => void;
@@ -44,9 +48,9 @@ const PERMISSION_GROUP_ORDER: readonly StaffPermissionMeta['groupBn'][] = [
   'গেটওয়ে ও নিরাপত্তা',
 ];
 
-function formatDateBn(ms: number | null): string {
+function formatDateLocalized(ms: number | null, lang: 'bn' | 'en'): string {
   if (!ms) return '—';
-  return new Date(ms).toLocaleString('bn-BD', {
+  return new Date(ms).toLocaleString(lang === 'en' ? 'en-GB' : 'bn-BD', {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
@@ -55,32 +59,38 @@ function formatDateBn(ms: number | null): string {
   });
 }
 
-function getStatusBadge(status: SerializedAdminStaffItem['status']) {
+function getStatusBadge(
+  status: SerializedAdminStaffItem['status'],
+  tr: (bn: string, en: string) => string
+) {
   if (status === 'active') {
     return (
       <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#E6F4F1] text-[#0E6B5C]">
-        সক্রিয়
+        {tr('সক্রিয়', 'Active')}
       </span>
     );
   }
   if (status === 'invited') {
     return (
       <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#FEF5E2] text-[#9A6700]">
-        আমন্ত্রণ বাকি
+        {tr('আমন্ত্রণ বাকি', 'Pending Invite')}
       </span>
     );
   }
   return (
     <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#FDECEA] text-[#B42318]">
-      বন্ধ
+      {tr('বন্ধ', 'Disabled')}
     </span>
   );
 }
 
 export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
+  const { prefs, tr } = usePreferences();
   const [staffList, setStaffList] = useState<SerializedAdminStaffItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [revokeModalStaff, setRevokeModalStaff] = useState<SerializedAdminStaffItem | null>(null);
+  const [revoking, setRevoking] = useState(false);
 
   // Invite modal state
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -268,6 +278,33 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
     }
   };
 
+  const handleConfirmRevokeInvite = async () => {
+    if (!revokeModalStaff || revoking) return;
+    const target = revokeModalStaff;
+    setRevoking(true);
+    setBusyId(target.id);
+    try {
+      const res = await revokeAdminStaffInviteApi(target.id);
+      setStaffList((prev) => prev.filter((item) => item.id !== target.id));
+      setRevokeModalStaff(null);
+      onShowToast(
+        tr(res.message, 'Staff invite revoked and invite link deactivated.'),
+        'success'
+      );
+      await loadStaff();
+    } catch (err) {
+      onShowToast(
+        err instanceof Error
+          ? err.message
+          : tr('আমন্ত্রণ বাতিল করা যায়নি।', 'Could not revoke invite.'),
+        'error'
+      );
+    } finally {
+      setRevoking(false);
+      setBusyId(null);
+    }
+  };
+
   const handleForceLogout = async (member: SerializedAdminStaffItem) => {
     setBusyId(member.id);
     try {
@@ -285,9 +322,12 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
     try {
       await navigator.clipboard.writeText(generatedLink.url);
       setCopiedLink(true);
-      onShowToast('আমন্ত্রণ লিংক কপি হয়েছে।', 'success');
+      onShowToast(tr('আমন্ত্রণ লিংক কপি হয়েছে।', 'Invite link copied.'), 'success');
     } catch {
-      onShowToast('কপি করা যায়নি, লিংকটি ম্যানুয়ালি সিলেক্ট করুন।', 'error');
+      onShowToast(
+        tr('কপি করা যায়নি, লিংকটি ম্যানুয়ালি সিলেক্ট করুন।', 'Could not copy — please select the link manually.'),
+        'error'
+      );
     }
   };
 
@@ -406,10 +446,43 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                             {summarizePermissionsBn(member.permissions)}
                           </div>
                         </td>
-                        <td className="py-3.5 px-4">{getStatusBadge(member.status)}</td>
+                        <td className="py-3.5 px-4">{getStatusBadge(member.status, tr)}</td>
                         <td className="py-3.5 px-4 text-xs text-[#5A6D68]">
-                          <div>লগইন: {formatDateBn(member.lastLoginAtMs)}</div>
-                          <div className="mt-0.5">তৈরি: {formatDateBn(member.createdAtMs)}</div>
+                          {member.status === 'invited' ? (
+                            <>
+                              <div className="flex items-center gap-1">
+                                <Clock className="w-3.5 h-3.5 shrink-0 text-[#9A6700]" />
+                                <span
+                                  className={
+                                    member.inviteExpiresAtMs && member.inviteExpiresAtMs <= Date.now()
+                                      ? 'font-semibold text-[#B42318]'
+                                      : 'font-medium text-[#7A5100]'
+                                  }
+                                >
+                                  {tr('মেয়াদ:', 'Expires:')}{' '}
+                                  {formatDateLocalized(member.inviteExpiresAtMs, prefs.language)}
+                                  {member.inviteExpiresAtMs && member.inviteExpiresAtMs <= Date.now()
+                                    ? tr(' (মেয়াদ শেষ)', ' (Expired)')
+                                    : ''}
+                                </span>
+                              </div>
+                              <div className="mt-0.5">
+                                {tr('তৈরি:', 'Created:')}{' '}
+                                {formatDateLocalized(member.createdAtMs, prefs.language)}
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div>
+                                {tr('লগইন:', 'Login:')}{' '}
+                                {formatDateLocalized(member.lastLoginAtMs, prefs.language)}
+                              </div>
+                              <div className="mt-0.5">
+                                {tr('তৈরি:', 'Created:')}{' '}
+                                {formatDateLocalized(member.createdAtMs, prefs.language)}
+                              </div>
+                            </>
+                          )}
                         </td>
                         <td className="py-3.5 px-4">
                           <div className="flex items-center justify-end gap-1.5 flex-wrap">
@@ -420,18 +493,30 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DDD5C7] bg-white hover:bg-[#FAF6F0] text-xs font-semibold text-[#122622] cursor-pointer"
                             >
                               <Sliders className="w-3.5 h-3.5" />
-                              অনুমতি
+                              {tr('অনুমতি', 'Permissions')}
                             </button>
                             {member.status === 'invited' && (
-                              <button
-                                type="button"
-                                onClick={() => void handleResendInvite(member)}
-                                disabled={isBusy}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E9A426] bg-[#FEF5E2] hover:bg-[#FCE9BF] text-xs font-semibold text-[#7A5100] cursor-pointer"
-                              >
-                                <KeyRound className="w-3.5 h-3.5" />
-                                লিংক আবার দিন
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleResendInvite(member)}
+                                  disabled={isBusy}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E9A426] bg-[#FEF5E2] hover:bg-[#FCE9BF] text-xs font-semibold text-[#7A5100] cursor-pointer"
+                                >
+                                  <KeyRound className="w-3.5 h-3.5" />
+                                  {tr('লিংক আবার দিন', 'Resend Link')}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`revoke-invite-${member.id}`}
+                                  onClick={() => setRevokeModalStaff(member)}
+                                  disabled={isBusy}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#F5C6C6] bg-[#FDECEA] hover:bg-[#FAD6D2] text-xs font-semibold text-[#B42318] cursor-pointer disabled:opacity-50"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  {tr('বাতিল করুন', 'Revoke')}
+                                </button>
+                              </>
                             )}
                             {member.status === 'active' && (
                               <button
@@ -441,7 +526,7 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DDD5C7] bg-white hover:bg-[#FAF6F0] text-xs font-semibold text-[#4A5D58] cursor-pointer"
                               >
                                 <LogOut className="w-3.5 h-3.5" />
-                                লগআউট
+                                {tr('লগআউট', 'Sign Out')}
                               </button>
                             )}
                             {member.status !== 'invited' && (
@@ -493,7 +578,7 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                           {member.email}
                         </div>
                       </div>
-                      {getStatusBadge(member.status)}
+                      {getStatusBadge(member.status, tr)}
                     </div>
                     <div className="bg-[#FAF6F0] rounded-xl p-2.5 text-xs space-y-1">
                       <div className="font-semibold text-[#0E6B5C]">
@@ -504,8 +589,31 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                       </div>
                     </div>
                     <div className="text-xs text-[#5A6D68] flex flex-wrap gap-x-4 gap-y-1">
-                      <span>শেষ লগইন: {formatDateBn(member.lastLoginAtMs)}</span>
-                      <span>তৈরি: {formatDateBn(member.createdAtMs)}</span>
+                      {member.status === 'invited' ? (
+                        <span
+                          className={`inline-flex items-center gap-1 ${
+                            member.inviteExpiresAtMs && member.inviteExpiresAtMs <= Date.now()
+                              ? 'font-semibold text-[#B42318]'
+                              : 'font-medium text-[#7A5100]'
+                          }`}
+                        >
+                          <Clock className="w-3.5 h-3.5 shrink-0" />
+                          {tr('মেয়াদ:', 'Expires:')}{' '}
+                          {formatDateLocalized(member.inviteExpiresAtMs, prefs.language)}
+                          {member.inviteExpiresAtMs && member.inviteExpiresAtMs <= Date.now()
+                            ? tr(' (মেয়াদ শেষ)', ' (Expired)')
+                            : ''}
+                        </span>
+                      ) : (
+                        <span>
+                          {tr('শেষ লগইন:', 'Last login:')}{' '}
+                          {formatDateLocalized(member.lastLoginAtMs, prefs.language)}
+                        </span>
+                      )}
+                      <span>
+                        {tr('তৈরি:', 'Created:')}{' '}
+                        {formatDateLocalized(member.createdAtMs, prefs.language)}
+                      </span>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <button
@@ -515,18 +623,30 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#DDD5C7] bg-white text-xs font-semibold text-[#122622] cursor-pointer"
                       >
                         <Sliders className="w-3.5 h-3.5" />
-                        অনুমতি
+                        {tr('অনুমতি', 'Permissions')}
                       </button>
                       {member.status === 'invited' && (
-                        <button
-                          type="button"
-                          onClick={() => void handleResendInvite(member)}
-                          disabled={isBusy}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#E9A426] bg-[#FEF5E2] text-xs font-semibold text-[#7A5100] cursor-pointer"
-                        >
-                          <KeyRound className="w-3.5 h-3.5" />
-                          লিংক আবার দিন
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleResendInvite(member)}
+                            disabled={isBusy}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#E9A426] bg-[#FEF5E2] text-xs font-semibold text-[#7A5100] cursor-pointer"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            {tr('লিংক আবার দিন', 'Resend Link')}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`revoke-invite-mobile-${member.id}`}
+                            onClick={() => setRevokeModalStaff(member)}
+                            disabled={isBusy}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#F5C6C6] bg-[#FDECEA] text-xs font-semibold text-[#B42318] cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            {tr('বাতিল করুন', 'Revoke')}
+                          </button>
+                        </>
                       )}
                       {member.status === 'active' && (
                         <button
@@ -536,7 +656,7 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                           className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#DDD5C7] bg-white text-xs font-semibold text-[#4A5D58] cursor-pointer"
                         >
                           <LogOut className="w-3.5 h-3.5" />
-                          সব ডিভাইস লগআউট
+                          {tr('সব ডিভাইস লগআউট', 'Log Out All Devices')}
                         </button>
                       )}
                       {member.status !== 'invited' && (
@@ -727,7 +847,7 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
               <span className="font-mono text-xs">{generatedLink.email}</span>)-কে এই লিংকটি পাঠান।
               লিংকটি একবার ব্যবহার করা যাবে এবং মেয়াদ{' '}
               <span className="font-semibold text-[#122622]">
-                {formatDateBn(generatedLink.expiresAtMs)}
+                {formatDateLocalized(generatedLink.expiresAtMs, prefs.language)}
               </span>{' '}
               পর্যন্ত।
             </div>
@@ -908,6 +1028,66 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Revoke Pending Staff Invite Confirmation Modal */}
+      {revokeModalStaff && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E6DFD3] rounded-2xl w-full max-w-md p-5 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h2 className="font-serif-bn text-lg font-bold text-[#122622]">
+                {tr('স্টাফ আমন্ত্রণ বাতিল করবেন?', 'Revoke Staff Invite?')}
+              </h2>
+              <button
+                type="button"
+                disabled={revoking}
+                onClick={() => setRevokeModalStaff(null)}
+                className="p-1.5 rounded-lg text-[#5A6D68] hover:bg-[#FAF6F0] cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="text-sm text-[#4A5D58] leading-relaxed space-y-2">
+              <p>
+                <span className="font-semibold text-[#122622]" data-no-translate="true">
+                  {revokeModalStaff.name}
+                </span>{' '}
+                (<span className="font-mono text-xs">{revokeModalStaff.email}</span>)
+                {tr(
+                  '-এর অপেক্ষমাণ আমন্ত্রণটি বাতিল করা হবে। আমন্ত্রণ লিংকটি সাথে সাথেই কাজ করা বন্ধ করে দেবে এবং তালিকা থেকে মুছে যাবে।',
+                  "'s pending invite will be cancelled. The invite link will stop working immediately and this row will be removed."
+                )}
+              </p>
+              {revokeModalStaff.inviteExpiresAtMs && (
+                <div className="text-xs text-[#7A5100] bg-[#FEF5E2] rounded-lg px-3 py-2">
+                  {tr('বর্তমান মেয়াদ:', 'Current expiry:')}{' '}
+                  {formatDateLocalized(revokeModalStaff.inviteExpiresAtMs, prefs.language)}
+                </div>
+              )}
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={revoking}
+                onClick={() => setRevokeModalStaff(null)}
+                className="px-4 py-2 rounded-xl border border-[#DDD5C7] text-sm font-semibold text-[#4A5D58] hover:bg-[#FAF6F0] cursor-pointer disabled:opacity-50"
+              >
+                {tr('ফিরে যান', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-revoke-invite-btn"
+                disabled={revoking}
+                onClick={() => void handleConfirmRevokeInvite()}
+                className="px-4 py-2 rounded-xl bg-[#B42318] hover:bg-[#931C12] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {revoking
+                  ? tr('বাতিল হচ্ছে...', 'Revoking...')
+                  : tr('হ্যাঁ, বাতিল করুন', 'Yes, Revoke Invite')}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

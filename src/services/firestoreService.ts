@@ -3894,6 +3894,41 @@ export async function resendAdminStaffInviteApi(
   };
 }
 
+export async function revokeAdminStaffInviteApi(staffId: string): Promise<{ message: string }> {
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch(`/api/admin/staff/${encodeURIComponent(staffId)}/invite`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (res.ok && data.ok) {
+      return { message: data.message || 'আমন্ত্রণ বাতিল করা হয়েছে এবং লিংকটি নিষ্ক্রিয় হয়েছে।' };
+    }
+    if (res.status !== 404 && res.status !== 501) {
+      throw new Error(data.message || 'আমন্ত্রণ বাতিল করা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && err instanceof Error && !err.message.includes('501')) {
+      throw err;
+    }
+  }
+
+  // Fallback when Worker does not yet expose DELETE /api/admin/staff/:id/invite
+  try {
+    await deleteDoc(doc(db, 'adminStaff', staffId));
+    return { message: 'আমন্ত্রণ বাতিল করা হয়েছে এবং লিংকটি নিষ্ক্রিয় হয়েছে।' };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore অনুমতি নেই — আমন্ত্রণ বাতিল করতে সর্বশেষ firestore.rules ডেপ্লয় প্রয়োজন।'
+        : 'আমন্ত্রণ বাতিল করা যায়নি।'
+    );
+  }
+}
+
 export async function forceLogoutAdminStaffApi(staffId: string): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
   const res = await tenantFetch(`/api/admin/staff/${encodeURIComponent(staffId)}/logout-all`, {
@@ -4136,6 +4171,7 @@ export async function adminCreatePlanApi(payload: {
       smsCount,
       priceBdt,
       isPopular: Boolean(payload.isPopular),
+      isActive: true,
       sortOrder,
       updatedAt: serverTimestamp(),
     });

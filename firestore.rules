@@ -561,18 +561,28 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 2. Plans (public read for landing page; Super Admin / Tenant Admin write & delete)
+    // 2. Plans (public read for landing page; Super Admin / Tenant Admin / managePlans Staff write & delete)
     match /plans/{planId} {
       allow get: if isValidId(planId);
       allow list: if true;
 
       allow create: if isValidId(planId) &&
-        ((isAdmin() && docTenantId(incoming()) == null) || isBackendService() || isTenantAdminFor(docTenantId(incoming())) || isTenantStaffWithPerm(docTenantId(incoming()), 'managePlans')) &&
+        (
+          ((isAdmin() || hasStaffPerm('managePlans')) && docTenantId(incoming()) == null) ||
+          isBackendService() ||
+          isTenantAdminFor(docTenantId(incoming())) ||
+          isTenantStaffWithPerm(docTenantId(incoming()), 'managePlans')
+        ) &&
         isValidPlan(incoming(), planId) &&
         incoming().updatedAt == request.time;
 
       allow update: if isValidId(planId) &&
-        ((isAdmin() && docTenantId(existing()) == null) || isBackendService() || isTenantAdminFor(docTenantId(existing())) || isTenantStaffWithPerm(docTenantId(existing()), 'managePlans')) &&
+        (
+          ((isAdmin() || hasStaffPerm('managePlans')) && docTenantId(existing()) == null) ||
+          isBackendService() ||
+          isTenantAdminFor(docTenantId(existing())) ||
+          isTenantStaffWithPerm(docTenantId(existing()), 'managePlans')
+        ) &&
         isValidPlan(incoming(), planId) &&
         incoming().id == existing().id &&
         docTenantId(incoming()) == docTenantId(existing()) &&
@@ -582,22 +592,43 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow delete: if isValidId(planId) &&
-        ((isAdmin() && docTenantId(existing()) == null) || isBackendService() || isTenantAdminFor(docTenantId(existing())) || isTenantStaffWithPerm(docTenantId(existing()), 'managePlans'));
+        (
+          ((isAdmin() || hasStaffPerm('managePlans')) && docTenantId(existing()) == null) ||
+          isBackendService() ||
+          isTenantAdminFor(docTenantId(existing())) ||
+          isTenantStaffWithPerm(docTenantId(existing()), 'managePlans')
+        );
     }
 
-    // 2B. Coupons (Admin / Tenant Admin / manageCoupons Staff CRUD)
+    // 2B. Coupons (Admin / Backend / Tenant Admin / manageCoupons Staff CRUD — customers strictly denied)
     match /coupons/{couponId} {
-      allow get, list: if isAdmin() || isBackendService() || hasStaffPerm('manageCoupons') ||
+      allow get: if isValidId(couponId) && (
+        isBackendService() ||
+        ((isAdmin() || hasStaffPerm('manageCoupons')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'manageCoupons')
+      );
+      allow list: if isAdmin() || isBackendService() || hasStaffPerm('manageCoupons') ||
         isTenantAdminFor(docTenantId(existing())) || isTenantStaffWithPerm(docTenantId(existing()), 'manageCoupons');
 
       allow create: if isValidId(couponId) &&
-        ((isAdmin() && docTenantId(incoming()) == null) || isBackendService() || hasStaffPerm('manageCoupons') || isTenantAdminFor(docTenantId(incoming())) || isTenantStaffWithPerm(docTenantId(incoming()), 'manageCoupons')) &&
+        (
+          ((isAdmin() || hasStaffPerm('manageCoupons')) && docTenantId(incoming()) == null) ||
+          isBackendService() ||
+          isTenantAdminFor(docTenantId(incoming())) ||
+          isTenantStaffWithPerm(docTenantId(incoming()), 'manageCoupons')
+        ) &&
         isValidCoupon(incoming(), couponId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
       allow update: if isValidId(couponId) &&
-        ((isAdmin() && docTenantId(existing()) == null) || isBackendService() || hasStaffPerm('manageCoupons') || isTenantAdminFor(docTenantId(existing())) || isTenantStaffWithPerm(docTenantId(existing()), 'manageCoupons')) &&
+        (
+          ((isAdmin() || hasStaffPerm('manageCoupons')) && docTenantId(existing()) == null) ||
+          isBackendService() ||
+          isTenantAdminFor(docTenantId(existing())) ||
+          isTenantStaffWithPerm(docTenantId(existing()), 'manageCoupons')
+        ) &&
         isValidCoupon(incoming(), couponId) &&
         incoming().id == existing().id &&
         docTenantId(incoming()) == docTenantId(existing()) &&
@@ -607,7 +638,12 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow delete: if isValidId(couponId) &&
-        ((isAdmin() && docTenantId(existing()) == null) || isBackendService() || hasStaffPerm('manageCoupons') || isTenantAdminFor(docTenantId(existing())) || isTenantStaffWithPerm(docTenantId(existing()), 'manageCoupons'));
+        (
+          ((isAdmin() || hasStaffPerm('manageCoupons')) && docTenantId(existing()) == null) ||
+          isBackendService() ||
+          isTenantAdminFor(docTenantId(existing())) ||
+          isTenantStaffWithPerm(docTenantId(existing()), 'manageCoupons')
+        );
     }
 
     // 3. Wallets / Ledger (append-only, strict per-customer isolation)
@@ -1493,7 +1529,7 @@ service cloud.firestore {
     // 18. Prompt 09: Admin Staff Accounts, Single-Use Invites & Pending Phone Bundles
     // =========================================================================
 
-    // Admin Staff Accounts (Owner/Tenant Owner + Backend full; staff can only read their own doc)
+    // Admin Staff Accounts (Owner/Tenant Owner + Backend full; staff can only read their own doc; owner can revoke pending invites)
     match /adminStaff/{staffId} {
       allow get: if isValidId(staffId) && (
         isBackendService() || isOwner(staffId) ||
@@ -1501,7 +1537,16 @@ service cloud.firestore {
         isTenantAdminFor(docTenantId(existing()))
       );
       allow list: if isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(existing()));
-      allow create, update, delete: if isValidId(staffId) && isBackendService();
+      allow create, update: if isValidId(staffId) && isBackendService();
+      allow delete: if isValidId(staffId) && (
+        isBackendService() ||
+        (
+          existing().status == 'invited' && (
+            (isAdmin() && docTenantId(existing()) == null) ||
+            isTenantAdminFor(docTenantId(existing()))
+          )
+        )
+      );
     }
 
     // Single-Use Staff Invite Tokens (Strictly Backend ONLY)

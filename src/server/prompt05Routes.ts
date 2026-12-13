@@ -39,7 +39,14 @@ import {
 import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { enforceAbusePreSendCheck } from './prompt08Routes';
 import { requireAdminActorOrSend } from './prompt09Routes';
+import {
+  checkTenantOperationalSendGate,
+  getTenantSettingDoc,
+  recordCrossTenantProbeAnd404,
+  setTenantSettingDoc,
+} from './prompt13Routes';
 import { maskEmailForAudit } from '../utils/prompt09Rules';
+import { evaluateTenantBoundary, normalizeTenantId } from '../utils/prompt13Rules';
 
 function randomDocId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(10).toString('hex')}`;
@@ -83,12 +90,14 @@ export async function writeAdminAudit(
     adminUid: string;
     adminName: string;
     adminEmail: string;
+    tenantId?: string | null;
   }
 ): Promise<void> {
   try {
     const auditId = randomDocId('aud');
     const masked = maskEmailForAudit(entry.adminEmail);
     await setDoc(doc(db, 'adminAudits', auditId), {
+      tenantId: normalizeTenantId(entry.tenantId),
       category: entry.category,
       action: entry.action.slice(0, 80),
       detailBn: entry.detailBn.slice(0, 400),
@@ -146,14 +155,17 @@ export async function syncCampaignProgressById(db: Firestore, campaignId: string
 
 export async function evaluateAndSyncOwnerAlerts(
   db: Firestore,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  targetTenantId?: string | null
 ): Promise<number> {
-  // Load alert rules
+  const scopedTid = normalizeTenantId(targetTenantId);
+
+  // Load alert rules (scoped per tenant or platform)
   let rules = { ...DEFAULT_OWNER_ALERT_RULES };
   try {
-    const ruleSnap = await getDoc(doc(db, 'settings', 'ownerAlertRules'));
-    if (ruleSnap.exists()) {
-      const d = ruleSnap.data();
+    const ruleData = await getTenantSettingDoc(db, scopedTid, 'ownerAlertRules');
+    if (ruleData) {
+      const d = ruleData;
       rules = {
         offlineMinutesThreshold:
           typeof d.offlineMinutesThreshold === 'number' && d.offlineMinutesThreshold >= 1
@@ -179,9 +191,8 @@ export async function evaluateAndSyncOwnerAlerts(
     thresholdLow: DEFAULT_SIM_ALERT_SETTINGS.thresholdLow,
   };
   try {
-    const simSnap = await getDoc(doc(db, 'settings', 'simAlerts'));
-    if (simSnap.exists()) {
-      const sd = simSnap.data();
+    const sd = await getTenantSettingDoc(db, scopedTid, 'simAlerts');
+    if (sd) {
       simThresholds = {
         thresholdHigh:
           typeof sd.thresholdHigh === 'number' ? sd.thresholdHigh : simThresholds.thresholdHigh,
@@ -195,91 +206,125 @@ export async function evaluateAndSyncOwnerAlerts(
     // Use defaults
   }
 
-  const edition = await getEditionModeAndOwner(db);
+  const edition = await getEditionModeAndOwner(db, scopedTid);
 
   const [devSnap, usersSnap, stockSnap, msgSnap, purSnap, licSnap, campSnap, existingAlertSnap] =
     await Promise.all([
-      getDocs(query(collection(db, 'gatewayDevices'), limit(50))),
-      getDocs(query(collection(db, 'users'), limit(200))),
-      getDocs(query(collection(db, 'simStock'), limit(100))),
-      getDocs(query(collection(db, 'messages'), where('status', '==', 'failed'), limit(150))),
-      getDocs(
-        query(collection(db, 'purchases'), where('status', '==', 'amount_mismatch'), limit(50))
-      ),
-      getDocs(query(collection(db, 'licences'), where('status', '==', 'active'), limit(100))),
-      getDocs(
-        query(collection(db, 'campaigns'), where('status', '==', 'failed_to_queue'), limit(50))
-      ),
-      getDocs(query(collection(db, 'ownerAlerts'), where('status', '==', 'active'), limit(100))),
+      scopedTid
+        ? getDocs(query(collection(db, 'gatewayDevices'), where('tenantId', '==', scopedTid), limit(50)))
+        : getDocs(query(collection(db, 'gatewayDevices'), limit(80))),
+      scopedTid
+        ? getDocs(query(collection(db, 'users'), where('tenantId', '==', scopedTid), limit(250)))
+        : getDocs(query(collection(db, 'users'), limit(250))),
+      scopedTid
+        ? getDocs(query(collection(db, 'simStock'), where('tenantId', '==', scopedTid), limit(100)))
+        : getDocs(query(collection(db, 'simStock'), limit(100))),
+      scopedTid
+        ? getDocs(query(collection(db, 'messages'), where('tenantId', '==', scopedTid), limit(200)))
+        : getDocs(query(collection(db, 'messages'), where('status', '==', 'failed'), limit(150))),
+      scopedTid
+        ? getDocs(query(collection(db, 'purchases'), where('tenantId', '==', scopedTid), limit(100)))
+        : getDocs(
+            query(collection(db, 'purchases'), where('status', '==', 'amount_mismatch'), limit(50))
+          ),
+      scopedTid
+        ? getDocs(query(collection(db, 'licences'), where('tenantId', '==', scopedTid), limit(20)))
+        : getDocs(query(collection(db, 'licences'), where('status', '==', 'active'), limit(100))),
+      scopedTid
+        ? getDocs(query(collection(db, 'campaigns'), where('tenantId', '==', scopedTid), limit(100)))
+        : getDocs(
+            query(collection(db, 'campaigns'), where('status', '==', 'failed_to_queue'), limit(50))
+          ),
+      scopedTid
+        ? getDocs(query(collection(db, 'ownerAlerts'), where('tenantId', '==', scopedTid), limit(100)))
+        : getDocs(query(collection(db, 'ownerAlerts'), where('status', '==', 'active'), limit(100))),
     ]);
 
-  const devices = devSnap.docs.map((d) => {
-    const data = d.data();
-    return {
-      uid: d.id,
-      deviceName: String(data.deviceName || 'Gateway Phone'),
-      status: (data.status === 'disconnected' ? 'disconnected' : 'active') as
-        | 'active'
-        | 'disconnected',
-      lastSeenAtMs: toMillisSafe(data.lastSeenAt),
-      sims: Array.isArray(data.sims)
-        ? data.sims.map((s: { bundleRemaining?: unknown }) => ({
-            bundleRemaining: typeof s?.bundleRemaining === 'number' ? s.bundleRemaining : 0,
-          }))
-        : [],
-    };
-  });
+  const matchScope = (data: Record<string, unknown>) =>
+    scopedTid ? normalizeTenantId(data.tenantId) === scopedTid : !normalizeTenantId(data.tenantId);
+
+  const devices = devSnap.docs
+    .filter((d) => matchScope(d.data()))
+    .map((d) => {
+      const data = d.data();
+      return {
+        uid: d.id,
+        deviceName: String(data.deviceName || 'Gateway Phone'),
+        status: (data.status === 'disconnected' ? 'disconnected' : 'active') as
+          | 'active'
+          | 'disconnected',
+        lastSeenAtMs: toMillisSafe(data.lastSeenAt),
+        sims: Array.isArray(data.sims)
+          ? data.sims.map((s: { bundleRemaining?: unknown }) => ({
+              bundleRemaining: typeof s?.bundleRemaining === 'number' ? s.bundleRemaining : 0,
+            }))
+          : [],
+      };
+    });
 
   const totalCreditsSold = usersSnap.docs
-    .filter((d) => d.data().role === 'customer')
+    .filter((d) => matchScope(d.data()) && d.data().role === 'customer')
     .reduce((sum, d) => sum + Number(d.data().totalCreditsGiven || 0), 0);
 
-  const manualSimStockRemaining = stockSnap.docs.reduce((sum, d) => {
-    const data = d.data();
-    const bought = Number(data.totalSmsBought || 0);
-    const sent = Number(data.sentSmsCount || 0);
-    return sum + Math.max(0, bought - sent);
-  }, 0);
+  const manualSimStockRemaining = stockSnap.docs
+    .filter((d) => matchScope(d.data()))
+    .reduce((sum, d) => {
+      const data = d.data();
+      const bought = Number(data.totalSmsBought || 0);
+      const sent = Number(data.sentSmsCount || 0);
+      return sum + Math.max(0, bought - sent);
+    }, 0);
 
   const oneHourAgoMs = nowMs - 60 * 60 * 1000;
   const recentMessagesLastHour = msgSnap.docs
     .filter((d) => {
-      const refMs = toMillisSafe(d.data().failedAt) ?? toMillisSafe(d.data().createdAt);
+      const data = d.data();
+      if (!matchScope(data) || data.status !== 'failed') return false;
+      const refMs = toMillisSafe(data.failedAt) ?? toMillisSafe(data.createdAt);
       return refMs !== null && refMs >= oneHourAgoMs;
     })
     .map((d) => ({ status: d.data().status as ExtendedSmsStatus }));
 
-  const mismatchPurchases = purSnap.docs.map((d) => {
-    const data = d.data();
-    return {
-      id: d.id,
-      reference: String(data.reference || d.id),
-      userName: String(data.userName || 'গ্রাহক'),
-      amountBdt: Number(data.amountBdt || 0),
-      paidAmountBdt: typeof data.paidAmountBdt === 'number' ? data.paidAmountBdt : null,
-    };
-  });
+  const mismatchPurchases = purSnap.docs
+    .filter((d) => matchScope(d.data()) && d.data().status === 'amount_mismatch')
+    .map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        reference: String(data.reference || d.id),
+        userName: String(data.userName || 'গ্রাহক'),
+        amountBdt: Number(data.amountBdt || 0),
+        paidAmountBdt: typeof data.paidAmountBdt === 'number' ? data.paidAmountBdt : null,
+      };
+    });
 
-  const licences = licSnap.docs.map((d) => {
-    const data = d.data();
-    return {
-      id: d.id,
-      buyerName: String(data.buyerName || ''),
-      boundDomain: String(data.boundDomain || ''),
-      status: (data.status === 'revoked' ? 'revoked' : 'active') as 'active' | 'revoked',
-      isLifetime: Boolean(data.isLifetime),
-      expiresAtMs: toMillisSafe(data.expiresAt),
-    };
-  });
+  const licences = licSnap.docs
+    .filter((d) => {
+      const data = d.data();
+      return data.status === 'active' && (scopedTid ? normalizeTenantId(data.tenantId) === scopedTid : true);
+    })
+    .map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        buyerName: String(data.buyerName || ''),
+        boundDomain: String(data.boundDomain || ''),
+        status: (data.status === 'revoked' ? 'revoked' : 'active') as 'active' | 'revoked',
+        isLifetime: Boolean(data.isLifetime),
+        expiresAtMs: toMillisSafe(data.expiresAt),
+      };
+    });
 
-  const failedScheduledCampaigns = campSnap.docs.map((d) => {
-    const data = d.data();
-    return {
-      id: d.id,
-      name: String(data.name || 'ক্যাম্পেইন'),
-      failureReason: typeof data.failureReason === 'string' ? data.failureReason : null,
-    };
-  });
+  const failedScheduledCampaigns = campSnap.docs
+    .filter((d) => matchScope(d.data()) && d.data().status === 'failed_to_queue')
+    .map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        name: String(data.name || 'ক্যাম্পেইন'),
+        failureReason: typeof data.failureReason === 'string' ? data.failureReason : null,
+      };
+    });
 
   const evaluated = evaluateOwnerAlertConditions({
     nowMs,
@@ -300,6 +345,7 @@ export async function evaluateAndSyncOwnerAlerts(
   const activeByConditionKey = new Map<string, { id: string; messageBn: string; severity: string }>();
   for (const d of existingAlertSnap.docs) {
     const data = d.data();
+    if (!matchScope(data) || data.status !== 'active') continue;
     const key = String(data.conditionKey || '');
     if (key) {
       activeByConditionKey.set(key, {
@@ -350,6 +396,7 @@ export async function evaluateAndSyncOwnerAlerts(
     } else {
       const alertId = randomDocId('oa');
       batch.set(doc(db, 'ownerAlerts', alertId), {
+        tenantId: scopedTid,
         conditionKey: cond.conditionKey,
         type: cond.type,
         severity: cond.severity,
@@ -384,6 +431,7 @@ export async function queueCampaignMessages(params: {
   campaignName: string;
   userId: string;
   userName: string;
+  tenantId?: string | null;
   recipients: Array<{
     phone: string;
     renderedText: string;
@@ -393,6 +441,7 @@ export async function queueCampaignMessages(params: {
   }>;
 }): Promise<void> {
   const { db, campaignId, campaignName, userId, userName, recipients } = params;
+  const scopedTid = normalizeTenantId(params.tenantId);
 
   // Write messages in chunks <= 400 per Firestore batch
   const chunkSize = 400;
@@ -402,6 +451,7 @@ export async function queueCampaignMessages(params: {
     for (const r of slice) {
       const msgId = randomDocId('msg');
       batch.set(doc(db, 'messages', msgId), {
+        tenantId: scopedTid,
         userId,
         userName,
         websiteId: null,
@@ -473,6 +523,12 @@ export async function processDueScheduledCampaigns(
       const scheduledAtMs = typeof data.scheduledAtMs === 'number' ? data.scheduledAtMs : null;
       if (!scheduledAtMs || scheduledAtMs > nowMs) continue;
 
+      const campTenantId = normalizeTenantId(data.tenantId);
+      const tenantMaint = await getTenantSettingDoc(db, campTenantId, 'maintenance');
+      if (tenantMaint && tenantMaint.enabled === true) {
+        continue;
+      }
+
       const campRef = doc(db, 'campaigns', docSnap.id);
 
       // Atomically claim scheduled -> queuing
@@ -490,6 +546,7 @@ export async function processDueScheduledCampaigns(
 
       if (!claimed) continue;
 
+      const claimedTenantId = normalizeTenantId(claimed.tenantId);
       const userId = String(claimed.userId || '');
       const userName = String(claimed.userName || 'গ্রাহক');
       const campaignName = String(claimed.name || 'ক্যাম্পেইন');
@@ -507,7 +564,12 @@ export async function processDueScheduledCampaigns(
 
       try {
         if (singleUserMode) {
-          const gate = await evaluateSingleUserSendOnServer(db, userId, 'super_admin');
+          const gate = await evaluateSingleUserSendOnServer(
+            db,
+            userId,
+            'super_admin',
+            claimedTenantId
+          );
           if (!gate.allowed) {
             throw new Error(gate.reasonBn || 'SIM বান্ডেল শেষ থাকায় শিডিউল ক্যাম্পেইন কিউ করা যায়নি।');
           }
@@ -517,10 +579,22 @@ export async function processDueScheduledCampaigns(
           throw new Error('প্রাপকের তালিকা খালি।');
         }
 
+        const estParts = recipients.reduce((s, r) => s + Math.max(1, r.parts || 1), 0);
+        const opGate = await checkTenantOperationalSendGate(
+          db,
+          claimedTenantId,
+          'campaign',
+          estParts
+        );
+        if (!opGate.allowed) {
+          throw new Error(opGate.messageBn || 'লাইসেন্স বা সীমার কারণে শিডিউল ক্যাম্পেইন স্থগিত আছে।');
+        }
+
         const uSnapCheck = await getDoc(doc(db, 'users', userId));
         const uDataCheck = uSnapCheck.exists() ? uSnapCheck.data() : {};
         const abuseCheck = await enforceAbusePreSendCheck({
           db,
+          tenantId: claimedTenantId,
           userId,
           isSingleUserOwner: singleUserMode,
           smsType: 'campaign',
@@ -566,6 +640,7 @@ export async function processDueScheduledCampaigns(
                 updatedAt: serverTimestamp(),
               });
               tx.set(doc(db, 'wallets', userId, 'ledger', randomDocId('ref')), {
+                tenantId: claimedTenantId,
                 userId,
                 type: 'credit',
                 amount: surplusParts,
@@ -596,6 +671,7 @@ export async function processDueScheduledCampaigns(
           campaignName,
           userId,
           userName,
+          tenantId: claimedTenantId,
           recipients: finalRecipients,
         });
         processed += 1;
@@ -625,6 +701,7 @@ export async function processDueScheduledCampaigns(
               updatedAt: serverTimestamp(),
             });
             tx.set(doc(db, 'wallets', userId, 'ledger', randomDocId('ref')), {
+              tenantId: claimedTenantId,
               userId,
               type: 'credit',
               amount: reservedParts,
@@ -636,7 +713,7 @@ export async function processDueScheduledCampaigns(
           }
         }).catch(() => {});
 
-        await evaluateAndSyncOwnerAlerts(db).catch(() => {});
+        await evaluateAndSyncOwnerAlerts(db, Date.now(), claimedTenantId).catch(() => {});
       }
     }
 
@@ -763,7 +840,11 @@ export function registerPrompt05Routes(params: {
 
     try {
       const { db, uid: svcUid } = await getBackendService();
-      const edition = await getEditionModeAndOwner(db);
+      const preUserSnap = await getDoc(doc(db, 'users', actor.uid));
+      const preUserData = preUserSnap.exists() ? preUserSnap.data() : {};
+      const userTenantId = normalizeTenantId(preUserData.tenantId);
+
+      const edition = await getEditionModeAndOwner(db, userTenantId);
 
       if (edition.mode === 'single_user' && actor.role !== 'super_admin') {
         res.status(403).json({
@@ -777,7 +858,12 @@ export function registerPrompt05Routes(params: {
       const singleUserOwnerMode = edition.mode === 'single_user' && actor.role === 'super_admin';
 
       if (singleUserOwnerMode && mode === 'now') {
-        const gate = await evaluateSingleUserSendOnServer(db, actor.uid, 'super_admin');
+        const gate = await evaluateSingleUserSendOnServer(
+          db,
+          actor.uid,
+          'super_admin',
+          userTenantId
+        );
         if (!gate.allowed) {
           res.status(403).json({
             ok: false,
@@ -812,10 +898,24 @@ export function registerPrompt05Routes(params: {
         return;
       }
 
-      const preUserSnap = await getDoc(doc(db, 'users', actor.uid));
-      const preUserData = preUserSnap.exists() ? preUserSnap.data() : {};
+      const opGate = await checkTenantOperationalSendGate(
+        db,
+        userTenantId,
+        'campaign',
+        prep.perRecipient.reduce((s, r) => s + Math.max(1, r.parts || 1), 0)
+      );
+      if (!opGate.allowed) {
+        res.status(403).json({
+          ok: false,
+          errorCode: opGate.errorCode || 'TENANT_SEND_PAUSED',
+          message: opGate.messageBn || 'এই মুহূর্তে ক্যাম্পেইন পাঠানো বন্ধ আছে।',
+        });
+        return;
+      }
+
       const abuseCheck = await enforceAbusePreSendCheck({
         db,
+        tenantId: userTenantId,
         userId: actor.uid,
         isSingleUserOwner: singleUserOwnerMode,
         smsType: 'campaign',
@@ -885,6 +985,7 @@ export function registerPrompt05Routes(params: {
             updatedAt: serverTimestamp(),
           });
           tx.set(ledgerRef, {
+            tenantId: userTenantId,
             userId: actor.uid,
             type: 'debit',
             amount: plan.balanceDelta,
@@ -901,6 +1002,7 @@ export function registerPrompt05Routes(params: {
         }
 
         tx.set(campRef, {
+          tenantId: userTenantId,
           userId: actor.uid,
           userName,
           name,
@@ -957,6 +1059,7 @@ export function registerPrompt05Routes(params: {
 
       if (abuseCheck.heldForApproval) {
         await setDoc(doc(db, 'ownerAlerts', randomDocId('oa')), {
+          tenantId: userTenantId,
           conditionKey: `campaign_approval_${campaignId}`,
           type: 'campaign_approval_pending',
           severity: 'warning',
@@ -994,6 +1097,7 @@ export function registerPrompt05Routes(params: {
           campaignName: name,
           userId: actor.uid,
           userName: txOutcome.userName,
+          tenantId: userTenantId,
           recipients: finalRecipients,
         });
       }
@@ -1068,7 +1172,11 @@ export function registerPrompt05Routes(params: {
 
     try {
       const { db, uid: svcUid } = await getBackendService();
-      const edition = await getEditionModeAndOwner(db);
+      const preUserSnap = await getDoc(doc(db, 'users', actor.uid));
+      const preUserData = preUserSnap.exists() ? preUserSnap.data() : {};
+      const userTenantId = normalizeTenantId(preUserData.tenantId);
+
+      const edition = await getEditionModeAndOwner(db, userTenantId);
       const singleUserOwnerMode = edition.mode === 'single_user' && actor.role === 'super_admin';
 
       const allContacts = await loadAccountContacts(db, actor.uid);
@@ -1094,10 +1202,24 @@ export function registerPrompt05Routes(params: {
         return;
       }
 
-      const preUserSnap = await getDoc(doc(db, 'users', actor.uid));
-      const preUserData = preUserSnap.exists() ? preUserSnap.data() : {};
+      const opGate = await checkTenantOperationalSendGate(
+        db,
+        userTenantId,
+        'campaign',
+        prep.perRecipient.reduce((s, r) => s + Math.max(1, r.parts || 1), 0)
+      );
+      if (!opGate.allowed) {
+        res.status(403).json({
+          ok: false,
+          errorCode: opGate.errorCode || 'TENANT_SEND_PAUSED',
+          message: opGate.messageBn || 'এই মুহূর্তে ক্যাম্পেইন সংশোধন বা পাঠানো বন্ধ আছে।',
+        });
+        return;
+      }
+
       const abuseCheck = await enforceAbusePreSendCheck({
         db,
+        tenantId: userTenantId,
         userId: actor.uid,
         isSingleUserOwner: singleUserOwnerMode,
         smsType: 'campaign',
@@ -1165,6 +1287,7 @@ export function registerPrompt05Routes(params: {
             updatedAt: serverTimestamp(),
           });
           tx.set(ledgerRef, {
+            tenantId: userTenantId,
             userId: actor.uid,
             type: plan.balanceDelta > 0 ? 'debit' : 'credit',
             amount: Math.abs(plan.balanceDelta),
@@ -1262,6 +1385,7 @@ export function registerPrompt05Routes(params: {
         }
 
         const ownerId = String(camp.userId);
+        const campTenantId = normalizeTenantId(camp.tenantId);
         const singleUserMode = Boolean(camp.singleUserMode);
         const reservedParts = Number(camp.reservedParts || 0);
         const userRef = doc(db, 'users', ownerId);
@@ -1282,6 +1406,7 @@ export function registerPrompt05Routes(params: {
             updatedAt: serverTimestamp(),
           });
           tx.set(doc(db, 'wallets', ownerId, 'ledger', randomDocId('can')), {
+            tenantId: campTenantId,
             userId: ownerId,
             type: 'credit',
             amount: reservedParts,
@@ -1327,7 +1452,7 @@ export function registerPrompt05Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const activeCount = await evaluateAndSyncOwnerAlerts(db);
+      const activeCount = await evaluateAndSyncOwnerAlerts(db, Date.now(), actor.tenantId);
       res.json({ ok: true, activeCount });
     } catch {
       res.status(500).json({
@@ -1352,7 +1477,24 @@ export function registerPrompt05Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      await updateDoc(doc(db, 'ownerAlerts', alertId), {
+      const alertRef = doc(db, 'ownerAlerts', alertId);
+      const alertSnap = await getDoc(alertRef);
+      if (!alertSnap.exists()) {
+        res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'তথ্য পাওয়া যায়নি।' });
+        return;
+      }
+      const boundary = evaluateTenantBoundary(actor.tenantId, alertSnap.data().tenantId);
+      if (!boundary.allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `ownerAlerts/${alertId}`,
+          targetTenantId: normalizeTenantId(alertSnap.data().tenantId),
+        });
+        return;
+      }
+      await updateDoc(alertRef, {
         isRead: true,
         updatedAt: serverTimestamp(),
       });
@@ -1370,12 +1512,21 @@ export function registerPrompt05Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const snap = await getDocs(
-        query(collection(db, 'ownerAlerts'), where('isRead', '==', false), limit(100))
-      );
-      if (!snap.empty) {
+      const snap = actor.tenantId
+        ? await getDocs(
+            query(collection(db, 'ownerAlerts'), where('tenantId', '==', actor.tenantId), limit(150))
+          )
+        : await getDocs(
+            query(collection(db, 'ownerAlerts'), where('isRead', '==', false), limit(100))
+          );
+      const matchingDocs = snap.docs.filter((d) => {
+        const data = d.data();
+        const tid = normalizeTenantId(data.tenantId);
+        return (actor.tenantId ? tid === actor.tenantId : !tid) && data.isRead === false;
+      });
+      if (matchingDocs.length > 0) {
         const batch = writeBatch(db);
-        for (const d of snap.docs) {
+        for (const d of matchingDocs) {
           batch.update(d.ref, { isRead: true, updatedAt: serverTimestamp() });
         }
         await batch.commit();
@@ -1407,14 +1558,15 @@ export function registerPrompt05Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      await setDoc(doc(db, 'settings', 'ownerAlertRules'), {
+      await setTenantSettingDoc(db, actor.tenantId, 'ownerAlertRules', {
         offlineMinutesThreshold,
         failureSpikePerHourThreshold,
         licenceExpiryWarningDays,
         updatedAt: serverTimestamp(),
       });
-      await evaluateAndSyncOwnerAlerts(db);
+      await evaluateAndSyncOwnerAlerts(db, Date.now(), actor.tenantId);
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'security',
         action: 'alert_rules_updated',
         detailBn: `অ্যালার্ট নিয়ম আপডেট করা হয়েছে (অফলাইন: ${offlineMinutesThreshold}মি, ব্যর্থতা: ${failureSpikePerHourThreshold}/ঘণ্টা, লাইসেন্স: ${licenceExpiryWarningDays}দিন)।`,
@@ -1456,6 +1608,7 @@ export function registerPrompt05Routes(params: {
       'plans',
       'export',
       'security',
+      'provider',
     ];
     const category = validCategories.includes(rawCat as AdminAuditCategory)
       ? (rawCat as AdminAuditCategory)
@@ -1477,6 +1630,7 @@ export function registerPrompt05Routes(params: {
     try {
       const { db } = await getBackendService();
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category,
         action,
         detailBn,
@@ -1494,7 +1648,7 @@ export function registerPrompt05Routes(params: {
   });
 
   // ---------------------------------------------------------------------------
-  // 6. PUBLIC CMS (FAQ + TERMS / PRIVACY / REFUND) — OWNER ONLY
+  // 6. PUBLIC CMS (FAQ + TERMS / PRIVACY / REFUND) — OWNER ONLY (SCOPED)
   // ---------------------------------------------------------------------------
   app.post('/api/admin/public-site', async (req, res) => {
     const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
@@ -1530,7 +1684,7 @@ export function registerPrompt05Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      await setDoc(doc(db, 'settings', 'publicSite'), {
+      await setTenantSettingDoc(db, actor.tenantId, 'publicSite', {
         faqs,
         termsText,
         privacyText,
@@ -1539,6 +1693,7 @@ export function registerPrompt05Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'branding',
         action: 'public_cms_updated',
         detailBn: `পাবলিক FAQ (${faqs.length}টি) এবং নীতিমালা পেজ আপডেট করা হয়েছে।`,

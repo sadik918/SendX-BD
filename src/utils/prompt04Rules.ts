@@ -25,6 +25,7 @@ export interface BoundLicencePhone {
 }
 
 export interface LicenceEvaluationInput {
+  edition?: LicenceEdition;
   status: StoredLicenceStatus;
   isLifetime: boolean;
   expiresAtMs: number | null;
@@ -305,6 +306,7 @@ export function evaluateDeviceLicenceForClaim(params: {
 
   const nowMs = params.nowMs ?? Date.now();
   const effective = getEffectiveLicenceStatus(params.licence, nowMs);
+  const resolvedEdition: LicenceEdition = params.licence.edition ?? 'single_user';
   const expiryDate =
     params.licence.isLifetime || params.licence.expiresAtMs === null
       ? null
@@ -318,7 +320,7 @@ export function evaluateDeviceLicenceForClaim(params: {
       errorCode: 'LICENCE_UNBOUND',
       reasonBn: 'এই ফোনের লাইসেন্স বাইন্ডিং রিসেট করা হয়েছে। পুনরায় সক্রিয় করা প্রয়োজন।',
       licencePayload: {
-        edition: 'single_user',
+        edition: resolvedEdition,
         expiryDate,
         status: 'revoked',
         reasonBn: 'ফোন বাইন্ডিং রিসেট করা হয়েছে।',
@@ -332,7 +334,7 @@ export function evaluateDeviceLicenceForClaim(params: {
       errorCode: 'LICENCE_REVOKED',
       reasonBn: 'সংযুক্ত লাইসেন্সটি বন্ধ করা হয়েছে। নতুন SMS কাজ দেওয়া বন্ধ আছে।',
       licencePayload: {
-        edition: 'single_user',
+        edition: resolvedEdition,
         expiryDate,
         status: 'revoked',
         reasonBn: 'লাইসেন্স বন্ধ করা হয়েছে।',
@@ -346,7 +348,7 @@ export function evaluateDeviceLicenceForClaim(params: {
       errorCode: 'LICENCE_EXPIRED',
       reasonBn: 'সংযুক্ত লাইসেন্সের মেয়াদ শেষ হয়েছে। নতুন SMS কাজ দেওয়া বন্ধ আছে।',
       licencePayload: {
-        edition: 'single_user',
+        edition: resolvedEdition,
         expiryDate,
         status: 'expired',
         reasonBn: 'লাইসেন্সের মেয়াদ শেষ হয়েছে।',
@@ -357,7 +359,7 @@ export function evaluateDeviceLicenceForClaim(params: {
   return {
     allowed: true,
     licencePayload: {
-      edition: 'single_user',
+      edition: resolvedEdition,
       expiryDate,
       status: 'active',
     },

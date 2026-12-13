@@ -22,6 +22,7 @@ export interface UserProfile {
   totalSent: number;
   totalPending: number;
   sessionInvalidBeforeMs?: number | null;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -33,6 +34,7 @@ export interface PlanRecord {
   priceBdt: number;
   isPopular: boolean;
   sortOrder: number;
+  tenantId?: string | null;
   updatedAt: Timestamp | null;
 }
 
@@ -46,6 +48,7 @@ export interface LedgerEntry {
   balanceAfter: number;
   reason: string;
   createdBy: string;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
 }
 
@@ -79,6 +82,7 @@ export interface WebsiteRecord {
   name: string;
   domain: string;
   rechargeToken?: string | null;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -116,6 +120,7 @@ export interface SmsMessageRecord {
   refunded?: boolean;
   stuckReturnCount?: number;
   lastStuckNote?: string | null;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -132,6 +137,7 @@ export interface SimStockEntry {
   boughtFromNote?: string | null;
   costUpdatedAt?: Timestamp | null;
   createdBy: string;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
 }
 
@@ -160,6 +166,7 @@ export interface GatewayDeviceRecord {
   lastAlertLevel: BundleAlertLevel;
   pairedAt: Timestamp | null;
   lastSeenAt: Timestamp | null;
+  tenantId?: string | null;
   updatedAt: Timestamp | null;
 }
 
@@ -171,6 +178,7 @@ export interface GatewayAlertRecord {
   bundleRemaining: number;
   threshold: number;
   messageBn: string;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
 }
 
@@ -234,6 +242,7 @@ export interface PurchaseRecord {
   manualMarkReason: string | null;
   manualMarkedBy: string | null;
   manualMarkedByName: string | null;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -250,6 +259,7 @@ export interface PaymentAuditRecord {
   adminUid: string;
   adminName: string;
   adminEmail: string;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
 }
 
@@ -257,6 +267,7 @@ export interface WebhookRejectionRecord {
   id: string;
   reason: string;
   referenceHint: string | null;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
 }
 
@@ -292,15 +303,30 @@ export interface LicenceBoundPhone {
   boundAtIso: string;
 }
 
+export interface LicenceLimitsConfig {
+  maxCustomers: number; // 0 = unlimited
+  allowedPhones: number;
+  maxWebsitesPerCustomer: number; // 0 = unlimited
+  monthlySmsCap: number; // 0 = unlimited
+  allowedDomains: string[];
+  supportLevelNote: string | null;
+}
+
 export interface LicenceRecord {
   id: string;
   buyerName: string;
   buyerContact: string | null;
   edition: 'single_user' | 'provider';
   boundDomain: string;
+  allowedDomains?: string[];
   isLifetime: boolean;
   expiresAt: Timestamp | null;
   allowedPhones: number;
+  maxCustomers?: number;
+  maxWebsitesPerCustomer?: number;
+  monthlySmsCap?: number;
+  supportLevelNote?: string | null;
+  tenantId?: string | null;
   pricePaidBdt: number | null;
   note: string | null;
   maskedKey: string;
@@ -362,6 +388,7 @@ export interface EditionAuditRecord {
   adminUid: string;
   adminName: string;
   adminEmail: string;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
 }
 
@@ -379,6 +406,7 @@ export interface GatewayRemoteCommandRecord {
   completedAt: Timestamp | null;
   createdBy: string;
   createdByName: string;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -468,6 +496,7 @@ export interface CampaignRecord {
   proposedReducedCount?: number | null;
   approvedBy?: string | null;
   recipientsSnapshot: CampaignRecipientSnapshot[];
+  tenantId?: string | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -490,6 +519,7 @@ export type OwnerAlertTargetTab =
   | 'reports'
   | 'payments'
   | 'licences'
+  | 'providers'
   | 'owner_campaigns'
   | 'abuse'
   | 'support'
@@ -505,6 +535,7 @@ export interface OwnerAlertRecord {
   targetTab: OwnerAlertTargetTab;
   status: 'active' | 'resolved';
   isRead: boolean;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
   resolvedAt: Timestamp | null;
@@ -531,7 +562,8 @@ export type AdminAuditCategory =
   | 'simstock'
   | 'plans'
   | 'export'
-  | 'security';
+  | 'security'
+  | 'provider';
 
 export interface AdminAuditRecord {
   id: string;
@@ -545,6 +577,7 @@ export interface AdminAuditRecord {
   afterValue?: string | null;
   actorRole?: 'owner' | 'staff';
   actorEmailMasked?: string | null;
+  tenantId?: string | null;
   adminUid: string;
   adminName: string;
   adminEmail: string;
@@ -583,7 +616,7 @@ export interface GlobalAbuseSettings {
   invalidRateMinSends24h: number;
   autoSuspendOnInvalidRate: boolean;
   cooldownHours: number;
-  updatedAt: Timestamp | null;
+  updatedAt?: Timestamp | null;
 }
 
 export interface CustomerAbuseLimitRecord {
@@ -640,6 +673,7 @@ export interface SupportTicketRecord {
   lastSenderRole: 'customer' | 'super_admin';
   messageCount: number;
   closedAt: Timestamp | null;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -710,6 +744,7 @@ export interface AdminStaffRecord {
   inviteExpiresAtMs?: number | null;
   createdBy: string;
   createdByName: string;
+  tenantId?: string | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -728,6 +763,7 @@ export interface PendingPhoneBundleRecord {
   note: string | null;
   status: 'pending' | 'confirmed' | 'dismissed';
   confirmedSimStockId?: string | null;
+  tenantId?: string | null;
   reportedAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -739,6 +775,8 @@ export interface AdminActorSession {
   staffName: string | null;
   staffRole: StaffRolePreset | null;
   permissions: StaffPermissionsMap;
+  tenantId?: string | null;
+  isTenantOwner?: boolean;
 }
 
 // =============================================================================
@@ -1023,6 +1061,116 @@ export interface GoingLiveChecklistResult {
   completedCount: number;
   totalCount: number;
   allComplete: boolean;
+}
+
+// =============================================================================
+// Prompt 13: Provider Edition (Reseller Tenants), Isolation & Licence Limits
+// =============================================================================
+
+export interface TenantSetupStepState {
+  accountClaimed: boolean;
+  brandingConfigured: boolean;
+  domainConfigured: boolean;
+  payverifyConfigured: boolean;
+  firstPlanCreated: boolean;
+  phonePaired: boolean;
+  testSmsVerified: boolean;
+  launchConfirmed: boolean;
+}
+
+export interface TenantSupportAccessGrant {
+  enabled: boolean;
+  grantedByUid?: string | null;
+  grantedByEmailMasked?: string | null;
+  grantedAtMs?: number | null;
+  expiresAtMs: number | null;
+  lastOwnerInspectionAtMs?: number | null;
+  lastOwnerEmailMasked?: string | null;
+}
+
+export type TenantStatus = 'pending_setup' | 'active' | 'suspended' | 'deleted';
+
+export interface TenantRecord {
+  id: string;
+  slug: string;
+  brandName: string;
+  ownerUid: string | null;
+  ownerEmail: string | null;
+  ownerName: string | null;
+  contactPhone: string | null;
+  licenceId: string;
+  edition: 'single_user' | 'provider';
+  boundDomain: string;
+  allowedDomains: string[];
+  status: TenantStatus;
+  suspendedReasonBn?: string | null;
+  suspendedAtMs?: number | null;
+  deletedAtMs?: number | null;
+  purgeAfterMs?: number | null;
+  deletedByEmailMasked?: string | null;
+  setupCompleted: boolean;
+  setupSteps: TenantSetupStepState;
+  setupTokenHash?: string | null;
+  setupTokenMasked?: string | null;
+  supportAccess?: TenantSupportAccessGrant | null;
+  lastActivityAtMs?: number | null;
+  createdBy: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface LicencePaymentRecord {
+  id: string;
+  tenantId: string | null;
+  tenantSlug?: string | null;
+  tenantBrandName: string;
+  licenceId: string;
+  amountBdt: number;
+  paymentMethod: string;
+  reference: string;
+  note: string | null;
+  paidAtMs: number;
+  recordedByUid: string;
+  recordedByName: string;
+  createdAtMs: number;
+}
+
+export interface TenantOwnerAggregateRow {
+  tenant: TenantRecord;
+  licence: {
+    id: string;
+    maskedKey: string;
+    edition: 'single_user' | 'provider';
+    status: 'active' | 'revoked';
+    isLifetime: boolean;
+    expiresAtMs: number | null;
+    limits: LicenceLimitsConfig;
+  } | null;
+  lifecycle: {
+    phase: string;
+    warningTier: string;
+    daysRemainingBeforeExpiry: number | null;
+    graceDaysRemaining: number | null;
+    bannerBn: string | null;
+  };
+  aggregates: {
+    customerCount: number;
+    maxCustomers: number;
+    onlinePhonesCount: number;
+    totalPhonesCount: number;
+    allowedPhones: number;
+    monthlySmsUsed: number;
+    monthlySmsCap: number;
+    totalLicencePaidBdt: number;
+    lastActivityAtMs: number | null;
+  };
+  supportAccessActive: boolean;
+  softDeleteState: {
+    isDeleted: boolean;
+    canRestore: boolean;
+    canPurgePermanently: boolean;
+    daysUntilPurge: number | null;
+  };
 }
 
 

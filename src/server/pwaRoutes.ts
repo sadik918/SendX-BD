@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Express, Request, Response } from 'express';
-import { doc, getDoc, type Firestore } from 'firebase/firestore';
+import { type Firestore } from 'firebase/firestore';
 import { buildPortalWebManifest, type PwaPortalScope } from '../utils/prompt10Rules';
 import type { LanguagePreference } from '../types/models';
+import { getTenantSettingDoc, resolveRequestTenantContext } from './prompt13Routes';
 
 interface CachedBranding {
   brandName: string;
@@ -14,51 +15,53 @@ interface CachedBranding {
 }
 
 const BRANDING_CACHE_TTL_MS = 15_000;
-let cachedBranding: CachedBranding | null = null;
+const brandingCacheByTenant = new Map<string, CachedBranding>();
 
-async function getLiveBranding(
-  getBackendService: () => Promise<{ db: Firestore }>
+async function getLiveBrandingForTenant(
+  getBackendService: () => Promise<{ db: Firestore }>,
+  tenantId: string | null,
+  fallbackBrandName?: string | null
 ): Promise<CachedBranding> {
+  const cacheKey = tenantId || '__platform__';
   const now = Date.now();
-  if (cachedBranding && now - cachedBranding.fetchedAtMs < BRANDING_CACHE_TTL_MS) {
-    return cachedBranding;
+  const cached = brandingCacheByTenant.get(cacheKey);
+  if (cached && now - cached.fetchedAtMs < BRANDING_CACHE_TTL_MS) {
+    return cached;
   }
 
   try {
     const { db } = await getBackendService();
-    const snap = await getDoc(doc(db, 'settings', 'branding'));
-    if (snap.exists()) {
-      const data = snap.data() as {
-        brandName?: string;
-        accentColor?: string;
-        logoUrl?: string | null;
-        logoSavedAt?: { toMillis?: () => number } | null;
-      };
-      cachedBranding = {
+    const data = await getTenantSettingDoc(db, tenantId, 'branding');
+    if (data) {
+      const next: CachedBranding = {
         brandName:
           typeof data.brandName === 'string' && data.brandName.trim()
             ? data.brandName.trim()
-            : 'SendX BD',
+            : fallbackBrandName || 'SendX BD',
         accentColor:
           typeof data.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(data.accentColor.trim())
             ? data.accentColor.trim()
             : '#0E6B5C',
         logoUrl: typeof data.logoUrl === 'string' && data.logoUrl.trim() ? data.logoUrl.trim() : null,
         logoSavedAtMs:
-          data.logoSavedAt && typeof data.logoSavedAt.toMillis === 'function'
-            ? data.logoSavedAt.toMillis()
+          data.logoSavedAt &&
+          typeof data.logoSavedAt === 'object' &&
+          'toMillis' in data.logoSavedAt &&
+          typeof (data.logoSavedAt as { toMillis: unknown }).toMillis === 'function'
+            ? (data.logoSavedAt as { toMillis: () => number }).toMillis()
             : 0,
         fetchedAtMs: now,
       };
-      return cachedBranding;
+      brandingCacheByTenant.set(cacheKey, next);
+      return next;
     }
   } catch {
     // Fallback to default branding
   }
 
   return (
-    cachedBranding ?? {
-      brandName: 'SendX BD',
+    cached ?? {
+      brandName: fallbackBrandName || 'SendX BD',
       accentColor: '#0E6B5C',
       logoUrl: null,
       logoSavedAtMs: 0,
@@ -97,10 +100,42 @@ export function registerPwaRoutes(params: {
   const { app, rootDir, getBackendService } = params;
   const publicDir = path.resolve(rootDir, 'public');
 
+  const resolveReqTenant = async (req: Request) => {
+    try {
+      const { db } = await getBackendService();
+      // Support ?tenant=slug or ?tenantId=...
+      const tenantQuery =
+        typeof req.query.tenant === 'string' && req.query.tenant.trim()
+          ? req.query.tenant.trim().toLowerCase()
+          : '';
+      if (tenantQuery && !req.header('x-sendx-tenant-slug') && !req.header('x-sendx-tenant')) {
+        // Clone minimal query hint via header check
+        (req.query as Record<string, unknown>).tenantSlug = tenantQuery;
+        delete (req.query as Record<string, unknown>).tenant;
+      }
+      const ctx = await resolveRequestTenantContext(db, req);
+      return ctx;
+    } catch {
+      return {
+        notFoundSlug: false,
+        tenantId: null,
+        tenantSlug: null,
+        tenant: null,
+      };
+    }
+  };
+
   const serveManifest =
     (portal: PwaPortalScope) => async (req: Request, res: Response) => {
       const lang: LanguagePreference = req.query.lang === 'en' ? 'en' : 'bn';
-      const brand = await getLiveBranding(getBackendService);
+      const tenantCtx = await resolveReqTenant(req);
+      const tenantId = tenantCtx.notFoundSlug ? null : tenantCtx.tenantId;
+      const tenantSlug = tenantCtx.notFoundSlug ? null : tenantCtx.tenantSlug;
+      const brand = await getLiveBrandingForTenant(
+        getBackendService,
+        tenantId,
+        tenantCtx.tenant?.brandName ?? null
+      );
       const manifest = buildPortalWebManifest({
         portal,
         brandName: brand.brandName,
@@ -108,6 +143,23 @@ export function registerPwaRoutes(params: {
         language: lang,
         logoVersion: brand.logoSavedAtMs ? String(brand.logoSavedAtMs) : null,
       });
+
+      if (tenantSlug) {
+        const prefix = `/t/${tenantSlug}`;
+        manifest.id = `${prefix}${manifest.id === '/' ? '' : manifest.id}` || prefix;
+        manifest.start_url = `${prefix}${manifest.start_url === '/' ? '' : manifest.start_url}` || prefix;
+        manifest.scope = `${prefix}${manifest.scope === '/' ? '' : manifest.scope}` || prefix;
+        if (Array.isArray(manifest.shortcuts)) {
+          manifest.shortcuts = manifest.shortcuts.map((s) => ({
+            ...s,
+            url: `${prefix}${s.url === '/' ? '' : s.url}`,
+          }));
+        }
+        manifest.icons = manifest.icons.map((ic) => ({
+          ...ic,
+          src: `${ic.src}${ic.src.includes('?') ? '&' : '?'}tenant=${encodeURIComponent(tenantSlug)}`,
+        }));
+      }
 
       res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=60');
@@ -123,10 +175,16 @@ export function registerPwaRoutes(params: {
 
   const serveBrandIcon =
     (defaultFileName: string, allowRawUpload: boolean) =>
-    async (_req: Request, res: Response) => {
+    async (req: Request, res: Response) => {
       try {
         if (allowRawUpload) {
-          const brand = await getLiveBranding(getBackendService);
+          const tenantCtx = await resolveReqTenant(req);
+          const tenantId = tenantCtx.notFoundSlug ? null : tenantCtx.tenantId;
+          const brand = await getLiveBrandingForTenant(
+            getBackendService,
+            tenantId,
+            tenantCtx.tenant?.brandName ?? null
+          );
           const customPng = decodePngDataUrl(brand.logoUrl);
           if (customPng) {
             res.setHeader('Content-Type', 'image/png');

@@ -26,6 +26,7 @@ import {
   type SandboxTestNumberRule,
 } from '../utils/prompt12Rules';
 import { getStoredSessionId } from './prompt11Service';
+import { getTenantRequestHeaders } from './prompt13Service';
 
 async function getAuthHeaders(includeJson: boolean = true): Promise<Record<string, string>> {
   const user = auth.currentUser;
@@ -33,6 +34,7 @@ async function getAuthHeaders(includeJson: boolean = true): Promise<Record<strin
   const token = await user.getIdToken();
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
+    ...getTenantRequestHeaders(),
   };
   const sid = getStoredSessionId();
   if (sid) headers['x-sendx-session'] = sid;
@@ -151,10 +153,14 @@ export function subscribeCustomerSandboxUsage(
 }
 
 export function subscribeDeveloperDocsCms(
-  onChange: (cms: Omit<DeveloperDocsCmsConfig, 'updatedAt'>) => void
+  onChange: (cms: Omit<DeveloperDocsCmsConfig, 'updatedAt'>) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
+  const ref = tenantId
+    ? doc(db, 'tenantSettings', `${tenantId}_developerDocs`)
+    : doc(db, 'settings', 'developerDocs');
   return onSnapshot(
-    doc(db, 'settings', 'developerDocs'),
+    ref,
     (snap) => {
       if (!snap.exists()) {
         onChange(DEFAULT_DEVELOPER_DOCS_CMS);
@@ -298,7 +304,9 @@ export interface PublicDeveloperDocsPayload {
 }
 
 export async function fetchPublicDeveloperDocsApi(): Promise<PublicDeveloperDocsPayload> {
-  const res = await fetch('/api/public/developer-docs');
+  const res = await fetch('/api/public/developer-docs', {
+    headers: { ...getTenantRequestHeaders() },
+  });
   const data = (await res.json()) as Partial<PublicDeveloperDocsPayload> & {
     ok?: boolean;
     message?: string;

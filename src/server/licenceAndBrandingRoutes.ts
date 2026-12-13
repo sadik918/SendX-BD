@@ -42,6 +42,21 @@ import { analyzeSmsText } from '../utils/smsUtils';
 import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { writeAdminAudit } from './prompt05Routes';
 import { requireAdminActorOrSend } from './prompt09Routes';
+import {
+  checkTenantOperationalSendGate,
+  getTenantAndLicenceContext,
+  getTenantSettingDoc,
+  recordCrossTenantProbeAnd404,
+  setTenantSettingDoc,
+} from './prompt13Routes';
+import {
+  evaluateEditionMigrationEligibility,
+  evaluateTenantBoundary,
+  extractLicenceLimits,
+  normalizeTenantId,
+  sanitizeAllowedDomainsList,
+  sanitizePositiveOrZeroInt,
+} from '../utils/prompt13Rules';
 
 export interface BackendSvcContext {
   db: Firestore;
@@ -52,6 +67,7 @@ export interface GatewayAuthInfo {
   deviceUid: string;
   deviceId: string;
   deviceName: string;
+  tenantId?: string | null;
   licenceId?: string | null;
   deviceFingerprint?: string | null;
 }
@@ -100,14 +116,17 @@ function parseExpiryDateEndOfDayMs(dateStr: string): number | null {
 // Shared Helpers for server.ts & paymentAndApiRoutes.ts
 // =============================================================================
 
-export async function getEditionModeAndOwner(db: Firestore): Promise<{
+export async function getEditionModeAndOwner(
+  db: Firestore,
+  tenantId?: string | null
+): Promise<{
   mode: EditionMode;
   ownerUid: string | null;
 }> {
+  const scopedTid = normalizeTenantId(tenantId);
   try {
-    const snap = await getDoc(doc(db, 'settings', 'edition'));
-    if (snap.exists()) {
-      const d = snap.data();
+    const d = await getTenantSettingDoc(db, scopedTid, 'edition');
+    if (d) {
       return {
         mode: d.mode === 'single_user' ? 'single_user' : 'provider',
         ownerUid: typeof d.ownerUid === 'string' && d.ownerUid ? d.ownerUid : null,
@@ -122,9 +141,11 @@ export async function getEditionModeAndOwner(db: Firestore): Promise<{
 export async function evaluateSingleUserSendOnServer(
   db: Firestore,
   userId: string,
-  userRole: string
+  userRole: string,
+  tenantId?: string | null
 ): Promise<{ allowed: boolean; skipWalletDeduction: boolean; errorCode?: string; reasonBn?: string }> {
-  const edition = await getEditionModeAndOwner(db);
+  const scopedTid = normalizeTenantId(tenantId);
+  const edition = await getEditionModeAndOwner(db, scopedTid);
   if (edition.mode !== 'single_user') {
     return { allowed: true, skipWalletDeduction: false };
   }
@@ -147,9 +168,9 @@ export async function evaluateSingleUserSendOnServer(
   // Load SIM alert settings + active gateway devices + manual SIM stock to enforce honest bundle hard-stop
   let hardStopOnEmptyStock = DEFAULT_SIM_ALERT_SETTINGS.hardStopOnEmptyStock;
   try {
-    const alertSnap = await getDoc(doc(db, 'settings', 'simAlerts'));
-    if (alertSnap.exists() && typeof alertSnap.data().hardStopOnEmptyStock === 'boolean') {
-      hardStopOnEmptyStock = alertSnap.data().hardStopOnEmptyStock;
+    const alertData = await getTenantSettingDoc(db, scopedTid, 'simAlerts');
+    if (alertData && typeof alertData.hardStopOnEmptyStock === 'boolean') {
+      hardStopOnEmptyStock = alertData.hardStopOnEmptyStock;
     }
   } catch {
     // Use default
@@ -158,11 +179,18 @@ export async function evaluateSingleUserSendOnServer(
   let activePhoneReportedSimsCount = 0;
   let activePhoneBundleRemaining = 0;
   try {
-    const devSnap = await getDocs(
-      query(collection(db, 'gatewayDevices'), where('status', '==', 'active'), limit(20))
-    );
+    const devSnap = scopedTid
+      ? await getDocs(
+          query(collection(db, 'gatewayDevices'), where('tenantId', '==', scopedTid), limit(25))
+        )
+      : await getDocs(
+          query(collection(db, 'gatewayDevices'), where('status', '==', 'active'), limit(25))
+        );
     for (const d of devSnap.docs) {
-      const sims = Array.isArray(d.data().sims) ? d.data().sims : [];
+      const dd = d.data();
+      if (dd.status !== 'active') continue;
+      if (!evaluateTenantBoundary(scopedTid, dd.tenantId).allowed) continue;
+      const sims = Array.isArray(dd.sims) ? dd.sims : [];
       activePhoneReportedSimsCount += sims.length;
       for (const s of sims) {
         if (s && typeof s.bundleRemaining === 'number') {
@@ -178,10 +206,17 @@ export async function evaluateSingleUserSendOnServer(
   let simStockRemaining = 0;
   if (activePhoneReportedSimsCount === 0) {
     try {
-      const stockSnap = await getDocs(query(collection(db, 'simStock'), limit(100)));
-      if (!stockSnap.empty) {
+      const stockSnap = scopedTid
+        ? await getDocs(
+            query(collection(db, 'simStock'), where('tenantId', '==', scopedTid), limit(100))
+          )
+        : await getDocs(query(collection(db, 'simStock'), limit(100)));
+      const scopedStock = stockSnap.docs.filter((s) =>
+        evaluateTenantBoundary(scopedTid, s.data().tenantId).allowed
+      );
+      if (scopedStock.length > 0) {
         hasManualSimStock = true;
-        for (const s of stockSnap.docs) {
+        for (const s of scopedStock) {
           const d = s.data();
           const bought = typeof d.totalSmsBought === 'number' ? d.totalSmsBought : 0;
           const sent = typeof d.sentSmsCount === 'number' ? d.sentSmsCount : 0;
@@ -525,6 +560,11 @@ export function registerLicenceAndBrandingRoutes(params: {
 
   const requireOwner = (req: Request, res: Response) =>
     requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, { ownerOnly: true });
+  const requirePlatformOwner = (req: Request, res: Response) =>
+    requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      ownerOnly: true,
+      platformOwnerOnly: true,
+    });
 
   async function resolveAdminName(db: Firestore, admin: { uid: string; email: string; name?: string }): Promise<string> {
     if (admin.name && admin.name.trim()) return admin.name.trim();
@@ -540,11 +580,11 @@ export function registerLicenceAndBrandingRoutes(params: {
   }
 
   // ---------------------------------------------------------------------------
-  // 1. SUPER ADMIN (OWNER ONLY) — LICENCE MANAGEMENT
+  // 1. PLATFORM SUPER ADMIN (OWNER ONLY) — LICENCE MANAGEMENT
   // ---------------------------------------------------------------------------
 
   app.post('/api/admin/licences', async (req, res) => {
-    const admin = await requireOwner(req, res);
+    const admin = await requirePlatformOwner(req, res);
     if (!admin) return;
 
     const buyerName = typeof req.body?.buyerName === 'string' ? req.body.buyerName.trim().slice(0, 100) : '';
@@ -562,6 +602,16 @@ export function registerLicenceAndBrandingRoutes(params: {
     const allowedPhones = Number.isFinite(allowedPhonesRaw)
       ? Math.max(1, Math.min(50, Math.floor(allowedPhonesRaw)))
       : 1;
+    const maxCustomers = sanitizePositiveOrZeroInt(
+      req.body?.maxCustomers,
+      edition === 'single_user' ? 0 : 100
+    );
+    const maxWebsitesPerCustomer = sanitizePositiveOrZeroInt(req.body?.maxWebsitesPerCustomer, 5);
+    const monthlySmsCap = sanitizePositiveOrZeroInt(req.body?.monthlySmsCap, 0);
+    const supportLevelNote =
+      typeof req.body?.supportLevelNote === 'string' && req.body.supportLevelNote.trim()
+        ? req.body.supportLevelNote.trim().slice(0, 200)
+        : null;
     const priceRaw = req.body?.pricePaidBdt;
     const pricePaidBdt =
       priceRaw !== undefined && priceRaw !== null && String(priceRaw).trim() !== ''
@@ -612,6 +662,7 @@ export function registerLicenceAndBrandingRoutes(params: {
       const keyHash = sha256Hex(rawKey);
       const maskedKey = maskLicenceKey(rawKey);
       const boundDomain = normalizeLicenceDomain(rawDomain);
+      const allowedDomains = sanitizeAllowedDomainsList(boundDomain, req.body?.allowedDomains);
 
       await setDoc(doc(db, 'licences', licenceId), {
         id: licenceId,
@@ -619,9 +670,14 @@ export function registerLicenceAndBrandingRoutes(params: {
         buyerContact,
         edition,
         boundDomain,
+        allowedDomains,
         isLifetime,
         expiresAt: expiresAtMs ? Timestamp.fromMillis(expiresAtMs) : null,
         allowedPhones,
+        maxCustomers,
+        maxWebsitesPerCustomer,
+        monthlySmsCap,
+        supportLevelNote,
         pricePaidBdt,
         note,
         maskedKey,
@@ -661,10 +717,14 @@ export function registerLicenceAndBrandingRoutes(params: {
         licenceKey: rawKey,
         maskedKey,
         boundDomain,
+        allowedDomains,
         edition,
         isLifetime,
         expiresAtIso: expiresAtMs ? new Date(expiresAtMs).toISOString() : null,
         allowedPhones,
+        maxCustomers,
+        maxWebsitesPerCustomer,
+        monthlySmsCap,
       });
     } catch {
       res.status(500).json({
@@ -676,7 +736,7 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/licences/:id/extend', async (req, res) => {
-    const admin = await requireOwner(req, res);
+    const admin = await requirePlatformOwner(req, res);
     if (!admin) return;
 
     const licenceId = String(req.params.id || '').trim();
@@ -754,7 +814,7 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/licences/:id/revoke', async (req, res) => {
-    const admin = await requireOwner(req, res);
+    const admin = await requirePlatformOwner(req, res);
     if (!admin) return;
 
     const licenceId = String(req.params.id || '').trim();
@@ -830,7 +890,7 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/licences/:id/reactivate', async (req, res) => {
-    const admin = await requireOwner(req, res);
+    const admin = await requirePlatformOwner(req, res);
     if (!admin) return;
 
     const licenceId = String(req.params.id || '').trim();
@@ -906,7 +966,7 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/licences/:id/reset-binding', async (req, res) => {
-    const admin = await requireOwner(req, res);
+    const admin = await requirePlatformOwner(req, res);
     if (!admin) return;
 
     const licenceId = String(req.params.id || '').trim();
@@ -990,7 +1050,7 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   app.post('/api/admin/licences/:id/note', async (req, res) => {
-    const admin = await requireOwner(req, res);
+    const admin = await requirePlatformOwner(req, res);
     if (!admin) return;
 
     const licenceId = String(req.params.id || '').trim();
@@ -1114,17 +1174,28 @@ export function registerLicenceAndBrandingRoutes(params: {
         const isLifetime = Boolean(lic.isLifetime);
         const expiresAtMs = toMillisSafe(lic.expiresAt);
         const edition: LicenceEdition = lic.edition === 'provider' ? 'provider' : 'single_user';
-        const allowedPhones = Math.max(1, Number(lic.allowedPhones || 1));
+        const limits = extractLicenceLimits(lic);
+        const allowedPhones = limits.allowedPhones;
         const boundPhones = Array.isArray(lic.boundPhones)
           ? (lic.boundPhones as BoundLicencePhone[])
           : [];
+
+        const normalizedIncomingDomain = normalizeLicenceDomain(domainRaw);
+        const allowedDomainList = sanitizeAllowedDomainsList(
+          String(lic.boundDomain || ''),
+          lic.allowedDomains
+        );
+        const matchedDomain =
+          normalizedIncomingDomain && allowedDomainList.includes(normalizedIncomingDomain)
+            ? normalizedIncomingDomain
+            : String(lic.boundDomain || '');
 
         const evalRes = evaluateLicenceActivation({
           licence: {
             status: lic.status === 'revoked' ? 'revoked' : 'active',
             isLifetime,
             expiresAtMs,
-            boundDomain: String(lic.boundDomain || ''),
+            boundDomain: matchedDomain,
             allowedPhones,
             boundPhones,
           },
@@ -1180,6 +1251,7 @@ export function registerLicenceAndBrandingRoutes(params: {
           ok: true as const,
           licenceId: fresh.id,
           edition,
+          limits,
           expiryDate,
           allowedPhones,
           alreadyBoundToSamePhone: evalRes.alreadyBoundToSamePhone,
@@ -1212,6 +1284,7 @@ export function registerLicenceAndBrandingRoutes(params: {
 
       res.json({
         edition: txRes.edition,
+        limits: txRes.limits,
         expiryDate: txRes.expiryDate,
         allowedPhones: txRes.allowedPhones,
         status: 'active',
@@ -1244,13 +1317,14 @@ export function registerLicenceAndBrandingRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const [brandSnap, editionSnap] = await Promise.all([
-        getDoc(doc(db, 'settings', 'branding')),
-        getDoc(doc(db, 'settings', 'edition')),
+      const devTenantId = normalizeTenantId(deviceAuth.device.tenantId);
+      const [brandData, editionData] = await Promise.all([
+        getTenantSettingDoc(db, devTenantId, 'branding'),
+        getTenantSettingDoc(db, devTenantId, 'edition'),
       ]);
 
-      const brand = brandSnap.exists() ? brandSnap.data() : {};
-      const editionData = editionSnap.exists() ? editionSnap.data() : {};
+      const brand = brandData || {};
+      const edition = editionData || {};
 
       const preset = resolveAccentPreset(
         typeof brand.accentColor === 'string' ? brand.accentColor : undefined
@@ -1263,7 +1337,7 @@ export function registerLicenceAndBrandingRoutes(params: {
             ? brand.brandName.trim()
             : DEFAULT_BRAND_NAME,
         accentColor: preset.primary,
-        edition: editionData.mode === 'single_user' ? 'single_user' : 'provider',
+        edition: edition.mode === 'single_user' ? 'single_user' : 'provider',
       };
 
       if (typeof brand.logoUrl === 'string' && brand.logoUrl.trim()) {
@@ -1405,6 +1479,16 @@ export function registerLicenceAndBrandingRoutes(params: {
         return;
       }
       const dev = devSnap.data();
+      if (!evaluateTenantBoundary(admin.tenantId, dev.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorTenantId: admin.tenantId,
+          targetResource: `gatewayDevices/${deviceUid}`,
+          targetTenantId: normalizeTenantId(dev.tenantId),
+        });
+        return;
+      }
       if (dev.status !== 'active') {
         res.status(400).json({
           ok: false,
@@ -1422,6 +1506,7 @@ export function registerLicenceAndBrandingRoutes(params: {
         await setDoc(doc(db, 'serverSecrets', `gwcmd_${commandId}`), {
           commandId,
           deviceUid,
+          tenantId: admin.tenantId,
           testNumber: normalizedTestNumber,
           createdAt: serverTimestamp(),
         });
@@ -1429,6 +1514,7 @@ export function registerLicenceAndBrandingRoutes(params: {
 
       await setDoc(doc(db, 'gatewayCommands', commandId), {
         commandId,
+        tenantId: admin.tenantId,
         deviceUid,
         deviceId: String(dev.deviceId || ''),
         deviceName: String(dev.deviceName || ''),
@@ -1445,6 +1531,7 @@ export function registerLicenceAndBrandingRoutes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'gateway',
         action: `remote_command_${command}`,
         detailBn: `${String(dev.deviceName || 'গেটওয়ে ফোন')}-এ "${command}" রিমোট কমান্ড পাঠানো হয়েছে${maskedTestNumber ? ` (${maskedTestNumber})` : ''}।`,
@@ -1496,6 +1583,16 @@ export function registerLicenceAndBrandingRoutes(params: {
       }
 
       const oldCmd = oldSnap.data();
+      if (!evaluateTenantBoundary(admin.tenantId, oldCmd.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorTenantId: admin.tenantId,
+          targetResource: `gatewayCommands/${oldCommandId}`,
+          targetTenantId: normalizeTenantId(oldCmd.tenantId),
+        });
+        return;
+      }
       const command = oldCmd.command as RemoteCommandType;
       const effStatus = getEffectiveRemoteCommandStatus({
         status: oldCmd.status as RemoteCommandStatus,
@@ -1543,6 +1640,7 @@ export function registerLicenceAndBrandingRoutes(params: {
         await setDoc(doc(db, 'serverSecrets', `gwcmd_${newCommandId}`), {
           commandId: newCommandId,
           deviceUid,
+          tenantId: admin.tenantId,
           testNumber: normalizedTestNumber,
           createdAt: serverTimestamp(),
         });
@@ -1550,6 +1648,7 @@ export function registerLicenceAndBrandingRoutes(params: {
 
       await setDoc(doc(db, 'gatewayCommands', newCommandId), {
         commandId: newCommandId,
+        tenantId: admin.tenantId,
         deviceUid,
         deviceId: String(oldCmd.deviceId || ''),
         deviceName: String(oldCmd.deviceName || ''),
@@ -1640,9 +1739,7 @@ export function registerLicenceAndBrandingRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const brandRef = doc(db, 'settings', 'branding');
-      const prevSnap = await getDoc(brandRef);
-      const prev = prevSnap.exists() ? prevSnap.data() : {};
+      const prev = (await getTenantSettingDoc(db, admin.tenantId, 'branding')) || {};
 
       // CRITICAL: An empty logo field NEVER wipes an existing uploaded logo!
       const finalLogoUrl = logoUrlRaw
@@ -1670,7 +1767,7 @@ export function registerLicenceAndBrandingRoutes(params: {
             ? prev.ogImageUrl
             : null;
 
-      await setDoc(brandRef, {
+      await setTenantSettingDoc(db, admin.tenantId, 'branding', {
         brandName: brandNameRaw,
         logoUrl: finalLogoUrl,
         logoSavedAt: logoUrlRaw ? serverTimestamp() : prev.logoSavedAt ?? null,
@@ -1687,8 +1784,16 @@ export function registerLicenceAndBrandingRoutes(params: {
         updatedAt: serverTimestamp(),
       });
 
+      if (admin.tenantId) {
+        await updateDoc(doc(db, 'tenants', admin.tenantId), {
+          brandName: brandNameRaw,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+
       const adminName = await resolveAdminName(db, admin);
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'branding',
         action: 'branding_updated',
         detailBn: `ব্র্যান্ডিং ও SEO সেটিংস আপডেট হয়েছে (${brandNameRaw}, রং: ${preset.primary})।`,
@@ -1730,11 +1835,9 @@ export function registerLicenceAndBrandingRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const brandRef = doc(db, 'settings', 'branding');
-      const prevSnap = await getDoc(brandRef);
-      const prev = prevSnap.exists() ? prevSnap.data() : {};
+      const prev = (await getTenantSettingDoc(db, admin.tenantId, 'branding')) || {};
 
-      await setDoc(brandRef, {
+      await setTenantSettingDoc(db, admin.tenantId, 'branding', {
         brandName: DEFAULT_BRAND_NAME,
         logoUrl: null,
         logoSavedAt: null,
@@ -1751,8 +1854,16 @@ export function registerLicenceAndBrandingRoutes(params: {
         updatedAt: serverTimestamp(),
       });
 
+      if (admin.tenantId) {
+        await updateDoc(doc(db, 'tenants', admin.tenantId), {
+          brandName: DEFAULT_BRAND_NAME,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+
       const adminName = await resolveAdminName(db, admin);
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'branding',
         action: 'branding_reset',
         detailBn: 'ব্র্যান্ডিং SendX BD-এর মূল নাম, লোগো ও Deep Teal রঙে ফিরিয়ে আনা হয়েছে।',
@@ -1775,7 +1886,7 @@ export function registerLicenceAndBrandingRoutes(params: {
   });
 
   // ---------------------------------------------------------------------------
-  // 5. SUPER ADMIN — EDITION MODE (Provider vs Single-User, reversible & audited)
+  // 5. OWNER — EDITION MODE (Provider vs Single-User, guarded against downgrade)
   // ---------------------------------------------------------------------------
 
   app.post('/api/admin/edition', async (req, res) => {
@@ -1787,21 +1898,55 @@ export function registerLicenceAndBrandingRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const editionRef = doc(db, 'settings', 'edition');
-      const prevSnap = await getDoc(editionRef);
+      const prevSnapData = await getTenantSettingDoc(db, admin.tenantId, 'edition');
       const prevMode: EditionMode =
-        prevSnap.exists() && prevSnap.data().mode === 'single_user' ? 'single_user' : 'provider';
+        prevSnapData && prevSnapData.mode === 'single_user' ? 'single_user' : 'provider';
+
+      if (admin.tenantId && prevMode !== nextMode) {
+        const custSnap = await getDocs(
+          query(collection(db, 'users'), where('tenantId', '==', admin.tenantId), limit(10))
+        );
+        const customerCount = custSnap.docs.filter((d) => d.data().role === 'customer').length;
+        const migCheck = evaluateEditionMigrationEligibility({
+          fromEdition: prevMode,
+          toEdition: nextMode,
+          existingCustomerCount: customerCount,
+        });
+        if (!migCheck.ok) {
+          res.status(409).json({
+            ok: false,
+            errorCode: 'MIGRATION_BLOCKED_CUSTOMERS_EXIST',
+            message: migCheck.messageBn || 'গ্রাহক থাকায় Single-User মোডে পরিবর্তন করা যাবে না।',
+          });
+          return;
+        }
+      }
 
       const adminName = await resolveAdminName(db, admin);
 
-      await setDoc(editionRef, {
+      await setTenantSettingDoc(db, admin.tenantId, 'edition', {
         mode: nextMode,
         ownerUid: admin.uid,
         updatedBy: admin.uid,
         updatedAt: serverTimestamp(),
       });
 
+      if (admin.tenantId) {
+        const tCtx = await getTenantAndLicenceContext(db, admin.tenantId);
+        await updateDoc(doc(db, 'tenants', admin.tenantId), {
+          edition: nextMode,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        if (tCtx.tenant?.licenceId) {
+          await updateDoc(doc(db, 'licences', tCtx.tenant.licenceId), {
+            edition: nextMode,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+      }
+
       await setDoc(doc(db, 'editionAudits', randomDocId('eaud')), {
+        tenantId: admin.tenantId,
         previousMode: prevMode,
         newMode: nextMode,
         adminUid: admin.uid,
@@ -1811,6 +1956,7 @@ export function registerLicenceAndBrandingRoutes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'edition',
         action: 'edition_switched',
         detailBn: `সিস্টেম মোড "${prevMode}" থেকে "${nextMode}"-এ পরিবর্তন করা হয়েছে।`,
@@ -1883,7 +2029,27 @@ export function registerLicenceAndBrandingRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const gate = await evaluateSingleUserSendOnServer(db, admin.uid, 'super_admin');
+      const opGate = await checkTenantOperationalSendGate(
+        db,
+        admin.tenantId,
+        priority === 'high' ? 'otp' : 'alert',
+        analysis.parts
+      );
+      if (!opGate.allowed) {
+        res.status(403).json({
+          ok: false,
+          errorCode: opGate.errorCode || 'TENANT_SEND_PAUSED',
+          message: opGate.messageBn || 'এই মুহূর্তে SMS পাঠানো বন্ধ আছে।',
+        });
+        return;
+      }
+
+      const gate = await evaluateSingleUserSendOnServer(
+        db,
+        admin.uid,
+        'super_admin',
+        admin.tenantId
+      );
       if (!gate.allowed) {
         res.status(403).json({
           ok: false,
@@ -1907,6 +2073,7 @@ export function registerLicenceAndBrandingRoutes(params: {
           });
         }
         tx.set(doc(db, 'messages', msgId), {
+          tenantId: admin.tenantId,
           userId: admin.uid,
           userName: adminName,
           websiteId: null,

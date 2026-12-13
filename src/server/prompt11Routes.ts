@@ -67,23 +67,44 @@ import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { lookupFirebaseTokenUser } from './portalAuthRoutes';
 import { writeAdminAudit } from './prompt05Routes';
 import { requireAdminActorOrSend } from './prompt09Routes';
+import {
+  getActorTenantAssignment,
+  getTenantAndLicenceContext,
+  getTenantSettingDoc,
+  recordCrossTenantProbeAnd404,
+  resolveRequestTenantContext,
+  setTenantSettingDoc,
+} from './prompt13Routes';
+import { evaluateTenantBoundary, normalizeTenantId } from '../utils/prompt13Rules';
 
 const SERVER_STARTED_AT_MS = Date.now();
 
 // =============================================================================
-// Caches & Sliding-Window Rate Limiter
+// Per-Tenant Caches & Sliding-Window Rate Limiter
 // =============================================================================
 
-let cachedSecurity: { value: SecuritySettings; fetchedAtMs: number } | null = null;
-let cachedMaintenance: { value: MaintenanceSettings; fetchedAtMs: number } | null = null;
-let cachedEmbedDomains: { domains: string[]; fetchedAtMs: number } | null = null;
+const cachedSecurityByTenant = new Map<string, { value: SecuritySettings; fetchedAtMs: number }>();
+const cachedMaintenanceByTenant = new Map<string, { value: MaintenanceSettings; fetchedAtMs: number }>();
+const cachedEmbedDomainsByTenant = new Map<string, { domains: string[]; fetchedAtMs: number }>();
 
-export function invalidateSecurityCache() {
-  cachedSecurity = null;
+function tenantCacheKey(tenantId?: string | null): string {
+  return normalizeTenantId(tenantId) || '__platform__';
 }
 
-export function invalidateMaintenanceCache() {
-  cachedMaintenance = null;
+export function invalidateSecurityCache(tenantId?: string | null) {
+  if (tenantId === undefined) {
+    cachedSecurityByTenant.clear();
+    return;
+  }
+  cachedSecurityByTenant.delete(tenantCacheKey(tenantId));
+}
+
+export function invalidateMaintenanceCache(tenantId?: string | null) {
+  if (tenantId === undefined) {
+    cachedMaintenanceByTenant.clear();
+    return;
+  }
+  cachedMaintenanceByTenant.delete(tenantCacheKey(tenantId));
 }
 
 function toMillis(ts: unknown): number | null {
@@ -130,37 +151,44 @@ function extractSessionId(req: Request): string {
 }
 
 export async function getLiveSecuritySettings(
-  getBackendService: () => Promise<BackendSvcContext>
+  getBackendService: () => Promise<BackendSvcContext>,
+  tenantId?: string | null
 ): Promise<SecuritySettings> {
+  const scopedTid = normalizeTenantId(tenantId);
+  const key = tenantCacheKey(scopedTid);
   const now = Date.now();
-  if (cachedSecurity && now - cachedSecurity.fetchedAtMs < 15_000) {
-    return cachedSecurity.value;
+  const cached = cachedSecurityByTenant.get(key);
+  if (cached && now - cached.fetchedAtMs < 15_000) {
+    return cached.value;
   }
   try {
     const { db } = await getBackendService();
-    const snap = await getDoc(doc(db, 'settings', 'security'));
-    const val = snap.exists()
-      ? sanitizeSecuritySettings(snap.data() as Partial<SecuritySettings>)
+    const data = await getTenantSettingDoc(db, scopedTid, 'security');
+    const val = data
+      ? sanitizeSecuritySettings(data as Partial<SecuritySettings>)
       : { ...DEFAULT_SECURITY_SETTINGS };
-    cachedSecurity = { value: val, fetchedAtMs: now };
+    cachedSecurityByTenant.set(key, { value: val, fetchedAtMs: now });
     return val;
   } catch {
-    return cachedSecurity?.value ?? { ...DEFAULT_SECURITY_SETTINGS };
+    return cached?.value ?? { ...DEFAULT_SECURITY_SETTINGS };
   }
 }
 
 export async function getLiveMaintenanceSettings(
-  getBackendService: () => Promise<BackendSvcContext>
+  getBackendService: () => Promise<BackendSvcContext>,
+  tenantId?: string | null
 ): Promise<MaintenanceSettings> {
+  const scopedTid = normalizeTenantId(tenantId);
+  const key = tenantCacheKey(scopedTid);
   const now = Date.now();
-  if (cachedMaintenance && now - cachedMaintenance.fetchedAtMs < 10_000) {
-    return cachedMaintenance.value;
+  const cached = cachedMaintenanceByTenant.get(key);
+  if (cached && now - cached.fetchedAtMs < 10_000) {
+    return cached.value;
   }
   try {
     const { db } = await getBackendService();
-    const snap = await getDoc(doc(db, 'settings', 'maintenance'));
-    if (snap.exists()) {
-      const d = snap.data() as Partial<MaintenanceSettings>;
+    const d = (await getTenantSettingDoc(db, scopedTid, 'maintenance')) as Partial<MaintenanceSettings> | null;
+    if (d) {
       const val: MaintenanceSettings = {
         enabled: Boolean(d.enabled),
         messageBn:
@@ -181,32 +209,39 @@ export async function getLiveMaintenanceSettings(
         statusPagePublished: d.statusPagePublished !== false,
         updatedAt: d.updatedAt ?? null,
       };
-      cachedMaintenance = { value: val, fetchedAtMs: now };
+      cachedMaintenanceByTenant.set(key, { value: val, fetchedAtMs: now });
       return val;
     }
   } catch {
     // fallback
   }
-  return cachedMaintenance?.value ?? { ...DEFAULT_MAINTENANCE_SETTINGS };
+  return cached?.value ?? { ...DEFAULT_MAINTENANCE_SETTINGS };
 }
 
 async function getAllowedRechargeDomains(
-  getBackendService: () => Promise<BackendSvcContext>
+  getBackendService: () => Promise<BackendSvcContext>,
+  tenantId?: string | null
 ): Promise<string[]> {
+  const scopedTid = normalizeTenantId(tenantId);
+  const key = tenantCacheKey(scopedTid);
   const now = Date.now();
-  if (cachedEmbedDomains && now - cachedEmbedDomains.fetchedAtMs < 30_000) {
-    return cachedEmbedDomains.domains;
+  const cached = cachedEmbedDomainsByTenant.get(key);
+  if (cached && now - cached.fetchedAtMs < 30_000) {
+    return cached.domains;
   }
   try {
     const { db } = await getBackendService();
-    const snap = await getDocs(query(collection(db, 'websites'), limit(100)));
+    const snap = scopedTid
+      ? await getDocs(query(collection(db, 'websites'), where('tenantId', '==', scopedTid), limit(100)))
+      : await getDocs(query(collection(db, 'websites'), limit(100)));
     const domains = snap.docs
+      .filter((d) => evaluateTenantBoundary(scopedTid, d.data().tenantId).allowed)
       .map((d) => String(d.data().domain || '').trim().toLowerCase())
       .filter((d) => /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d));
-    cachedEmbedDomains = { domains, fetchedAtMs: now };
+    cachedEmbedDomainsByTenant.set(key, { domains, fetchedAtMs: now });
     return domains;
   } catch {
-    return cachedEmbedDomains?.domains ?? [];
+    return cached?.domains ?? [];
   }
 }
 
@@ -214,12 +249,26 @@ export async function resolveCanonicalBaseUrlForRequest(
   req: Request,
   getBackendService: () => Promise<BackendSvcContext>
 ): Promise<string> {
-  const sec = await getLiveSecuritySettings(getBackendService);
   const envUrl = (process.env.APP_URL ?? '').trim().replace(/\/+$/, '');
   const proto = (req.header('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
   const host = req.get('host') || 'localhost:3000';
   const fallback = envUrl && envUrl !== 'MY_APP_URL' ? envUrl : `${proto}://${host}`;
-  return resolveEffectiveBaseUrl(sec.canonicalUrl, fallback);
+  let tenantId: string | null = null;
+  let boundDomainUrl = '';
+  try {
+    const { db } = await getBackendService();
+    const reqCtx = await resolveRequestTenantContext(db, req);
+    if (!reqCtx.notFoundSlug) {
+      tenantId = reqCtx.tenantId;
+      if (reqCtx.tenant?.boundDomain) {
+        boundDomainUrl = `https://${reqCtx.tenant.boundDomain}`;
+      }
+    }
+  } catch {
+    // fallback to platform security settings
+  }
+  const sec = await getLiveSecuritySettings(getBackendService, tenantId);
+  return resolveEffectiveBaseUrl(sec.canonicalUrl || boundDomainUrl, fallback);
 }
 
 // Sliding-window in-memory rate limiter (owner-editable limits, honest 429)
@@ -277,10 +326,16 @@ async function verifyOptionalCaptcha(
   db: Firestore,
   sec: SecuritySettings,
   captchaToken: string,
-  remoteIp: string
+  remoteIp: string,
+  tenantId?: string | null
 ): Promise<boolean> {
   if (!sec.captchaEnabled || !sec.captchaSiteKey) return true;
-  const secretSnap = await getDoc(doc(db, 'settings', 'securitySecrets'));
+  const scopedTid = normalizeTenantId(tenantId);
+  const secretSnap = await getDoc(
+    scopedTid
+      ? doc(db, 'serverSecrets', `tenant_${scopedTid}_securitySecrets`)
+      : doc(db, 'settings', 'securitySecrets')
+  );
   const secretKey = secretSnap.exists()
     ? String(secretSnap.data().captchaSecretKey || '').trim()
     : '';
@@ -321,13 +376,30 @@ export function createPrompt11Middleware(
       req.secure || (req.header('x-forwarded-proto') || '').split(',')[0].trim() === 'https';
     const isProduction = process.env.NODE_ENV === 'production';
 
+    let reqTenantId: string | null = null;
+    const strippedRechargePath = req.path.replace(/^\/t\/[^/]+/, '') || '/';
+    const isRechargePath =
+      req.path.startsWith('/recharge/') || strippedRechargePath.startsWith('/recharge/');
+
+    if (isRechargePath || req.path.startsWith('/api/')) {
+      try {
+        const { db } = await getBackendService();
+        const reqCtx = await resolveRequestTenantContext(db, req);
+        if (!reqCtx.notFoundSlug) {
+          reqTenantId = reqCtx.tenantId;
+        }
+      } catch {
+        // Fallback to platform scope
+      }
+    }
+
     let allowedOrigins: string[] = [];
-    if (req.path.startsWith('/recharge/')) {
-      allowedOrigins = await getAllowedRechargeDomains(getBackendService);
+    if (isRechargePath) {
+      allowedOrigins = await getAllowedRechargeDomains(getBackendService, reqTenantId);
     }
 
     const secHeaders = buildSecurityHeadersMap({
-      pathname: req.path,
+      pathname: strippedRechargePath,
       isHttps,
       isProduction,
       allowedRechargeFrameOrigins: allowedOrigins,
@@ -341,7 +413,7 @@ export function createPrompt11Middleware(
       return;
     }
 
-    const sec = await getLiveSecuritySettings(getBackendService);
+    const sec = await getLiveSecuritySettings(getBackendService, reqTenantId);
     const ip = getClientIp(req);
     const rl = sec.rateLimits;
 
@@ -432,7 +504,7 @@ export function createPrompt11Middleware(
           req.path === '/api/campaigns'));
 
     if (isMaintenanceBlockedRoute) {
-      const maint = await getLiveMaintenanceSettings(getBackendService);
+      const maint = await getLiveMaintenanceSettings(getBackendService, reqTenantId);
       if (maint.enabled) {
         sendMaintenanceBlocked(res, maint);
         return;
@@ -517,14 +589,21 @@ export function registerPrompt11Routes(params: {
   // ---------------------------------------------------------------------------
   // 1. Public Safe Client Security & Maintenance Config
   // ---------------------------------------------------------------------------
-  app.get('/api/public/security-client-config', async (_req: Request, res: Response) => {
+  app.get('/api/public/security-client-config', async (req: Request, res: Response) => {
     try {
+      const { db } = await getBackendService();
+      const reqCtx = await resolveRequestTenantContext(db, req);
+      if (reqCtx.notFoundSlug) {
+        res.status(404).json({ ok: false, errorCode: 'TENANT_NOT_FOUND', message: 'প্রোভাইডার পাওয়া যায়নি।' });
+        return;
+      }
       const [sec, maint] = await Promise.all([
-        getLiveSecuritySettings(getBackendService),
-        getLiveMaintenanceSettings(getBackendService),
+        getLiveSecuritySettings(getBackendService, reqCtx.tenantId),
+        getLiveMaintenanceSettings(getBackendService, reqCtx.tenantId),
       ]);
       res.json({
         ok: true,
+        tenantId: reqCtx.tenantId,
         captchaEnabled: Boolean(sec.captchaEnabled && sec.captchaSiteKey && sec.captchaSecretConfigured),
         captchaSiteKey: sec.captchaEnabled && sec.captchaSecretConfigured ? sec.captchaSiteKey : '',
         canonicalUrl: sec.canonicalUrl,
@@ -575,10 +654,12 @@ export function registerPrompt11Routes(params: {
       }
 
       const { db } = await getBackendService();
-      const sec = await getLiveSecuritySettings(getBackendService);
+      const reqCtx = await resolveRequestTenantContext(db, req);
+      const scopedTid = reqCtx.notFoundSlug ? null : reqCtx.tenantId;
+      const sec = await getLiveSecuritySettings(getBackendService, scopedTid);
       const ip = getClientIp(req);
 
-      const captchaOk = await verifyOptionalCaptcha(db, sec, captchaToken, ip);
+      const captchaOk = await verifyOptionalCaptcha(db, sec, captchaToken, ip, scopedTid);
       if (!captchaOk) {
         res.status(400).json({
           ok: false,
@@ -660,8 +741,10 @@ export function registerPrompt11Routes(params: {
     }
     try {
       const { db } = await getBackendService();
-      const sec = await getLiveSecuritySettings(getBackendService);
-      const captchaOk = await verifyOptionalCaptcha(db, sec, captchaToken, getClientIp(req));
+      const reqCtx = await resolveRequestTenantContext(db, req);
+      const scopedTid = reqCtx.notFoundSlug ? null : reqCtx.tenantId;
+      const sec = await getLiveSecuritySettings(getBackendService, scopedTid);
+      const captchaOk = await verifyOptionalCaptcha(db, sec, captchaToken, getClientIp(req), scopedTid);
       if (!captchaOk) {
         res.status(400).json({
           ok: false,
@@ -686,7 +769,9 @@ export function registerPrompt11Routes(params: {
       const ip = getClientIp(req);
       const maskedIp = maskIpAddress(ip);
       const { db } = await getBackendService();
-      const sec = await getLiveSecuritySettings(getBackendService);
+      const reqCtx = await resolveRequestTenantContext(db, req);
+      const scopedTid = reqCtx.notFoundSlug ? null : reqCtx.tenantId;
+      const sec = await getLiveSecuritySettings(getBackendService, scopedTid);
 
       const emailGuardId = email ? `email_${sha256Hex(email).slice(0, 24)}` : null;
       const ipGuardId = `ip_${sha256Hex(ip).slice(0, 24)}`;
@@ -723,6 +808,7 @@ export function registerPrompt11Routes(params: {
             lockedUntilMs: result.next.lockedUntilMs,
             lastFailedAtMs: result.next.lastFailedAtMs,
             portal,
+            tenantId: scopedTid,
             updatedAt: serverTimestamp(),
           });
           if (result.justLocked) {
@@ -731,6 +817,7 @@ export function registerPrompt11Routes(params: {
               action: 'login_lockout',
               detailBn: `একাধিক ব্যর্থ লগইনের কারণে সাময়িক লক (${kind === 'email' ? 'ইমেইল' : 'IP'}: ${maskedTarget}, পোর্টাল: /${portal === 'admin' ? 'admin' : 'login'}, ${sec.lockoutMinutes} মিনিট)।`,
               targetId: guardId,
+              tenantId: scopedTid,
               actorRole: 'owner',
               adminUid: 'system',
               adminName: 'সিস্টেম সুরক্ষা',
@@ -1065,10 +1152,17 @@ export function registerPrompt11Routes(params: {
     }
     try {
       const { db } = await getBackendService();
-      const brandSnap = await getDoc(doc(db, 'settings', 'branding'));
+      const [assign, userSnap, reqCtx] = await Promise.all([
+        getActorTenantAssignment(db, fbUser.uid),
+        getDoc(doc(db, 'users', fbUser.uid)),
+        resolveRequestTenantContext(db, req),
+      ]);
+      const userTid = assign.tenantId ?? (userSnap.exists() ? normalizeTenantId(userSnap.data().tenantId) : null);
+      const scopedTid = userTid ?? (reqCtx.notFoundSlug ? null : reqCtx.tenantId);
+      const brandData = await getTenantSettingDoc(db, scopedTid, 'branding');
       const issuer =
-        brandSnap.exists() && typeof brandSnap.data().brandName === 'string'
-          ? brandSnap.data().brandName.trim()
+        brandData && typeof brandData.brandName === 'string' && brandData.brandName.trim()
+          ? brandData.brandName.trim()
           : 'SendX BD';
 
       const secretBytes = crypto.randomBytes(20);
@@ -1365,16 +1459,19 @@ export function registerPrompt11Routes(params: {
     try {
       const { db } = await getBackendService();
       const [settings, guardsSnap, secSnap, staffSnap] = await Promise.all([
-        getLiveSecuritySettings(getBackendService),
+        getLiveSecuritySettings(getBackendService, actor.tenantId),
         getDocs(query(collection(db, 'loginGuards'), limit(100))),
         getDocs(query(collection(db, 'userSecurity'), limit(200))),
-        getDocs(query(collection(db, 'adminStaff'), limit(100))),
+        actor.tenantId
+          ? getDocs(query(collection(db, 'adminStaff'), where('tenantId', '==', actor.tenantId), limit(100)))
+          : getDocs(query(collection(db, 'adminStaff'), limit(100))),
       ]);
 
       const nowMs = Date.now();
       const lockedAccounts: LockedAccountEntry[] = [];
       for (const g of guardsSnap.docs) {
         const d = g.data();
+        if (!evaluateTenantBoundary(actor.tenantId, d.tenantId).allowed) continue;
         const lockedUntilMs = typeof d.lockedUntilMs === 'number' ? d.lockedUntilMs : 0;
         if (lockedUntilMs > nowMs) {
           lockedAccounts.push({
@@ -1389,10 +1486,17 @@ export function registerPrompt11Routes(params: {
       }
       lockedAccounts.sort((a, b) => b.lockedUntilMs - a.lockedUntilMs);
 
-      const twoFaUserIds = secSnap.docs
+      const scopedStaffDocs = staffSnap.docs.filter((s) =>
+        evaluateTenantBoundary(actor.tenantId, s.data().tenantId).allowed
+      );
+      const scopedStaffUids = new Set(scopedStaffDocs.map((s) => s.id));
+      const allTwoFaIds = secSnap.docs
         .filter((s) => s.data().totpEnabled === true)
         .map((s) => s.id);
-      const staffList = staffSnap.docs.map((s) => ({
+      const twoFaUserIds = actor.tenantId
+        ? allTwoFaIds.filter((uid) => uid === actor.uid || scopedStaffUids.has(uid))
+        : allTwoFaIds;
+      const staffList = scopedStaffDocs.map((s) => ({
         uid: s.id,
         name: String(s.data().name || ''),
         maskedEmail: maskEmailForAudit(String(s.data().email || '')),
@@ -1419,8 +1523,12 @@ export function registerPrompt11Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const prev = await getLiveSecuritySettings(getBackendService);
+      const prev = await getLiveSecuritySettings(getBackendService, actor.tenantId);
       const body = (req.body ?? {}) as Record<string, unknown>;
+
+      const secretRef = actor.tenantId
+        ? doc(db, 'serverSecrets', `tenant_${actor.tenantId}_securitySecrets`)
+        : doc(db, 'settings', 'securitySecrets');
 
       const rawCaptchaSecret =
         typeof body.captchaSecretKey === 'string' ? body.captchaSecretKey.trim() : '';
@@ -1428,14 +1536,16 @@ export function registerPrompt11Routes(params: {
       let captchaSecretMasked = prev.captchaSecretMasked;
 
       if (rawCaptchaSecret.length >= 6) {
-        await setDoc(doc(db, 'settings', 'securitySecrets'), {
+        await setDoc(secretRef, {
+          tenantId: actor.tenantId,
           captchaSecretKey: rawCaptchaSecret.slice(0, 256),
           updatedAt: serverTimestamp(),
         });
         captchaSecretConfigured = true;
         captchaSecretMasked = maskSecretValue(rawCaptchaSecret);
       } else if (body.clearCaptchaSecret === true) {
-        await setDoc(doc(db, 'settings', 'securitySecrets'), {
+        await setDoc(secretRef, {
+          tenantId: actor.tenantId,
           captchaSecretKey: '',
           updatedAt: serverTimestamp(),
         });
@@ -1468,17 +1578,18 @@ export function registerPrompt11Routes(params: {
         canonicalUrlLocked: Boolean(nextCanonical),
       });
 
-      await setDoc(doc(db, 'settings', 'security'), {
+      await setTenantSettingDoc(db, actor.tenantId, 'security', {
         ...next,
         updatedAt: serverTimestamp(),
       });
-      invalidateSecurityCache();
+      invalidateSecurityCache(actor.tenantId);
 
       await writeAdminAudit(db, {
         category: 'security',
         action: 'update_security_settings',
         detailBn: `নিরাপত্তা সেটিংস আপডেট করা হয়েছে (লকআউট: ${next.maxFailedAttempts} ব্যর্থতা / ${next.lockoutMinutes} মি., কাস্টম ডোমেইন: ${next.canonicalUrl || 'ডিফল্ট'})।`,
-        targetId: 'settings/security',
+        targetId: actor.tenantId ? `tenantSettings/${actor.tenantId}_security` : 'settings/security',
+        tenantId: actor.tenantId,
         actorRole: 'owner',
         adminUid: actor.uid,
         adminName: actor.name,
@@ -1509,6 +1620,19 @@ export function registerPrompt11Routes(params: {
       const { db } = await getBackendService();
       const ref = doc(db, 'loginGuards', guardId);
       const snap = await getDoc(ref);
+      if (snap.exists()) {
+        const boundary = evaluateTenantBoundary(actor.tenantId, snap.data().tenantId);
+        if (!boundary.allowed) {
+          await recordCrossTenantProbeAnd404(db, res, {
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            actorTenantId: actor.tenantId,
+            targetResource: `loginGuards/${guardId}`,
+            targetTenantId: normalizeTenantId(snap.data().tenantId),
+          });
+          return;
+        }
+      }
       const maskedTarget = snap.exists() ? String(snap.data().maskedTarget || guardId) : guardId;
       await deleteDoc(ref);
 
@@ -1517,6 +1641,7 @@ export function registerPrompt11Routes(params: {
         action: 'unlock_login_guard',
         detailBn: `মালিক সাময়িক লগইন লক খুলে দিয়েছেন (${maskedTarget})।`,
         targetId: guardId,
+        tenantId: actor.tenantId,
         actorRole: 'owner',
         adminUid: actor.uid,
         adminName: actor.name,
@@ -1557,6 +1682,31 @@ export function registerPrompt11Routes(params: {
 
     try {
       const { db } = await getBackendService();
+      const [userSnap, staffSnap, assign] = await Promise.all([
+        getDoc(doc(db, 'users', targetUid)),
+        getDoc(doc(db, 'adminStaff', targetUid)),
+        getActorTenantAssignment(db, targetUid),
+      ]);
+      const targetTenantId =
+        assign.tenantId ??
+        (staffSnap.exists()
+          ? normalizeTenantId(staffSnap.data().tenantId)
+          : userSnap.exists()
+            ? normalizeTenantId(userSnap.data().tenantId)
+            : null);
+
+      const boundary = evaluateTenantBoundary(actor.tenantId, targetTenantId);
+      if (!boundary.allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `userSecurity/${targetUid}`,
+          targetTenantId,
+        });
+        return;
+      }
+
       await setDoc(doc(db, 'userSecurity', targetUid), {
         uid: targetUid,
         totpEnabled: false,
@@ -1569,10 +1719,6 @@ export function registerPrompt11Routes(params: {
         updatedAt: serverTimestamp(),
       });
 
-      const [userSnap, staffSnap] = await Promise.all([
-        getDoc(doc(db, 'users', targetUid)),
-        getDoc(doc(db, 'adminStaff', targetUid)),
-      ]);
       const targetEmail = String(
         staffSnap.exists()
           ? staffSnap.data().email || ''
@@ -1587,6 +1733,7 @@ export function registerPrompt11Routes(params: {
         detailBn: `মালিক ${maskEmailForAudit(targetEmail)}-এর 2FA রিসেট করেছেন (পরিচয় যাচাই নিশ্চিত)।`,
         reason: reasonCheck.value,
         targetId: targetUid,
+        tenantId: actor.tenantId,
         actorRole: 'owner',
         adminUid: actor.uid,
         adminName: actor.name,
@@ -1600,18 +1747,18 @@ export function registerPrompt11Routes(params: {
   });
 
   // ---------------------------------------------------------------------------
-  // 6. Owner Backup Export, Preview & Safe Restore
+  // 6. Platform Owner Backup Export, Preview & Safe Restore (Strictly Platform Owner)
   // ---------------------------------------------------------------------------
   app.get('/api/admin/backup/meta', async (req: Request, res: Response) => {
     const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
-      ownerOnly: true,
+      platformOwnerOnly: true,
     });
     if (!actor) return;
     try {
       const { db } = await getBackendService();
       const [metaSnap, sec] = await Promise.all([
         getDoc(doc(db, 'settings', 'backupMeta')),
-        getLiveSecuritySettings(getBackendService),
+        getLiveSecuritySettings(getBackendService, null),
       ]);
       const d = metaSnap.exists() ? metaSnap.data() : {};
       const lastBackupAtMs = typeof d.lastBackupAtMs === 'number' ? d.lastBackupAtMs : null;
@@ -1634,7 +1781,7 @@ export function registerPrompt11Routes(params: {
 
   app.get('/api/admin/backup/export', async (req: Request, res: Response) => {
     const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
-      ownerOnly: true,
+      platformOwnerOnly: true,
     });
     if (!actor) return;
 
@@ -1766,7 +1913,7 @@ export function registerPrompt11Routes(params: {
 
   app.post('/api/admin/backup/preview', async (req: Request, res: Response) => {
     const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
-      ownerOnly: true,
+      platformOwnerOnly: true,
     });
     if (!actor) return;
 
@@ -1823,7 +1970,7 @@ export function registerPrompt11Routes(params: {
 
   app.post('/api/admin/backup/restore', async (req: Request, res: Response) => {
     const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
-      ownerOnly: true,
+      platformOwnerOnly: true,
     });
     if (!actor) return;
 
@@ -2117,8 +2264,10 @@ export function registerPrompt11Routes(params: {
       const { db } = await getBackendService();
       const userSnap = await getDoc(doc(db, 'users', fbUser.uid));
       const userName = userSnap.exists() ? String(userSnap.data().name || fbUser.email) : fbUser.email;
+      const userTenantId = userSnap.exists() ? normalizeTenantId(userSnap.data().tenantId) : null;
       const nowIso = new Date().toISOString();
       await setDoc(doc(db, 'dataDeletionRequests', fbUser.uid), {
+        tenantId: userTenantId,
         userId: fbUser.uid,
         userName,
         maskedEmail: maskEmailForAudit(fbUser.email),
@@ -2146,23 +2295,29 @@ export function registerPrompt11Routes(params: {
     if (!actor) return;
     try {
       const { db } = await getBackendService();
-      const snap = await getDocs(query(collection(db, 'dataDeletionRequests'), limit(100)));
-      const requests: DataDeletionRequestRecord[] = snap.docs.map((d) => ({
-        id: d.id,
-        userId: String(d.data().userId || d.id),
-        userName: String(d.data().userName || ''),
-        maskedEmail: String(d.data().maskedEmail || ''),
-        reason: String(d.data().reason || ''),
-        status:
-          d.data().status === 'approved' || d.data().status === 'rejected'
-            ? d.data().status
-            : 'pending',
-        requestedAtIso: String(d.data().requestedAtIso || ''),
-        processedAtIso:
-          typeof d.data().processedAtIso === 'string' ? d.data().processedAtIso : null,
-        processedByName:
-          typeof d.data().processedByName === 'string' ? d.data().processedByName : null,
-      }));
+      const snap = actor.tenantId
+        ? await getDocs(
+            query(collection(db, 'dataDeletionRequests'), where('tenantId', '==', actor.tenantId), limit(100))
+          )
+        : await getDocs(query(collection(db, 'dataDeletionRequests'), limit(100)));
+      const requests: DataDeletionRequestRecord[] = snap.docs
+        .filter((d) => evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed)
+        .map((d) => ({
+          id: d.id,
+          userId: String(d.data().userId || d.id),
+          userName: String(d.data().userName || ''),
+          maskedEmail: String(d.data().maskedEmail || ''),
+          reason: String(d.data().reason || ''),
+          status:
+            d.data().status === 'approved' || d.data().status === 'rejected'
+              ? d.data().status
+              : 'pending',
+          requestedAtIso: String(d.data().requestedAtIso || ''),
+          processedAtIso:
+            typeof d.data().processedAtIso === 'string' ? d.data().processedAtIso : null,
+          processedByName:
+            typeof d.data().processedByName === 'string' ? d.data().processedByName : null,
+        }));
       requests.sort((a, b) => (b.requestedAtIso > a.requestedAtIso ? 1 : -1));
       res.json({ ok: true, requests });
     } catch {
@@ -2185,7 +2340,25 @@ export function registerPrompt11Routes(params: {
       const { db } = await getBackendService();
       const anonTag = sha256Hex(targetUid).slice(0, 8);
       const userRef = doc(db, 'users', targetUid);
-      const userSnap = await getDoc(userRef);
+      const delRef = doc(db, 'dataDeletionRequests', targetUid);
+      const [userSnap, delSnap] = await Promise.all([getDoc(userRef), getDoc(delRef)]);
+
+      const targetTenantId = userSnap.exists()
+        ? normalizeTenantId(userSnap.data().tenantId)
+        : delSnap.exists()
+          ? normalizeTenantId(delSnap.data().tenantId)
+          : null;
+      const boundary = evaluateTenantBoundary(actor.tenantId, targetTenantId);
+      if (!boundary.allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `dataDeletionRequests/${targetUid}`,
+          targetTenantId,
+        });
+        return;
+      }
 
       if (userSnap.exists()) {
         await updateDoc(userRef, {
@@ -2236,7 +2409,7 @@ export function registerPrompt11Routes(params: {
         }).catch(() => {});
       }
 
-      await updateDoc(doc(db, 'dataDeletionRequests', targetUid), {
+      await updateDoc(delRef, {
         status: 'approved',
         processedAtIso: new Date().toISOString(),
         processedByName: actor.name,
@@ -2248,6 +2421,7 @@ export function registerPrompt11Routes(params: {
         action: 'approve_customer_deletion',
         detailBn: `গ্রাহক অ্যাকাউন্ট #${anonTag} অ্যানোনিমাইজ করা হয়েছে (ব্যক্তিগত ডেটা মুছে ফেলা হয়েছে; পেমেন্ট ও লেজার রেকর্ড মাস্কড পরিচয়ে সংরক্ষিত)।`,
         targetId: targetUid,
+        tenantId: actor.tenantId,
         actorRole: 'owner',
         adminUid: actor.uid,
         adminName: actor.name,
@@ -2266,30 +2440,68 @@ export function registerPrompt11Routes(params: {
   // ---------------------------------------------------------------------------
   // 8. Public Status Page API (/api/public/status — ZERO PII/Revenue/Numbers)
   // ---------------------------------------------------------------------------
-  app.get('/api/public/status', async (_req: Request, res: Response) => {
+  app.get('/api/public/status', async (req: Request, res: Response) => {
     const nowMs = Date.now();
     try {
       const { db } = await getBackendService();
-      const [maint, devicesSnap, pendingSnap, recentSentSnap] = await Promise.all([
-        getLiveMaintenanceSettings(getBackendService),
-        getDocs(query(collection(db, 'gatewayDevices'), where('status', '==', 'active'), limit(50))),
-        getDocs(query(collection(db, 'messages'), where('status', '==', 'pending'), limit(60))),
-        getDocs(query(collection(db, 'messages'), where('status', 'in', ['sent', 'delivered']), limit(50))),
+      const reqCtx = await resolveRequestTenantContext(db, req);
+      if (reqCtx.notFoundSlug) {
+        res.status(404).json({ ok: false, errorCode: 'TENANT_NOT_FOUND', message: 'প্রোভাইডার পাওয়া যায়নি।' });
+        return;
+      }
+      const scopedTid = reqCtx.tenantId;
+
+      const [maint, devicesSnap, tenantMessagesSnap, pendingSnap, recentSentSnap] = await Promise.all([
+        getLiveMaintenanceSettings(getBackendService, scopedTid),
+        scopedTid
+          ? getDocs(query(collection(db, 'gatewayDevices'), where('tenantId', '==', scopedTid), limit(50)))
+          : getDocs(query(collection(db, 'gatewayDevices'), where('status', '==', 'active'), limit(50))),
+        scopedTid
+          ? getDocs(query(collection(db, 'messages'), where('tenantId', '==', scopedTid), limit(200)))
+          : Promise.resolve(null),
+        scopedTid
+          ? Promise.resolve(null)
+          : getDocs(query(collection(db, 'messages'), where('status', '==', 'pending'), limit(60))),
+        scopedTid
+          ? Promise.resolve(null)
+          : getDocs(query(collection(db, 'messages'), where('status', 'in', ['sent', 'delivered']), limit(50))),
       ]);
 
       let onlineGatewayCount = 0;
       for (const d of devicesSnap.docs) {
-        const lastSeenMs = toMillis(d.data().lastSeenAt);
+        const dd = d.data();
+        if (dd.status !== 'active') continue;
+        if (!evaluateTenantBoundary(scopedTid, dd.tenantId).allowed) continue;
+        const lastSeenMs = toMillis(dd.lastSeenAt);
         if (isDeviceOnline('active', lastSeenMs, nowMs)) {
           onlineGatewayCount += 1;
         }
       }
 
+      let pendingCount = 0;
       let latestSentMs: number | null = null;
-      for (const m of recentSentSnap.docs) {
-        const ts = toMillis(m.data().deliveredAt) ?? toMillis(m.data().sentAt) ?? toMillis(m.data().updatedAt);
-        if (ts && (!latestSentMs || ts > latestSentMs)) {
-          latestSentMs = ts;
+      if (scopedTid && tenantMessagesSnap) {
+        for (const m of tenantMessagesSnap.docs) {
+          const md = m.data();
+          if (md.status === 'pending') pendingCount += 1;
+          if (md.status === 'sent' || md.status === 'delivered') {
+            const ts = toMillis(md.deliveredAt) ?? toMillis(md.sentAt) ?? toMillis(md.updatedAt);
+            if (ts && (!latestSentMs || ts > latestSentMs)) {
+              latestSentMs = ts;
+            }
+          }
+        }
+      } else {
+        const scopedPending = (pendingSnap?.docs ?? []).filter((d) =>
+          evaluateTenantBoundary(null, d.data().tenantId).allowed
+        );
+        pendingCount = scopedPending.length;
+        for (const m of recentSentSnap?.docs ?? []) {
+          if (!evaluateTenantBoundary(null, m.data().tenantId).allowed) continue;
+          const ts = toMillis(m.data().deliveredAt) ?? toMillis(m.data().sentAt) ?? toMillis(m.data().updatedAt);
+          if (ts && (!latestSentMs || ts > latestSentMs)) {
+            latestSentMs = ts;
+          }
         }
       }
 
@@ -2298,7 +2510,7 @@ export function registerPrompt11Routes(params: {
         statusPagePublished: maint.statusPagePublished,
         websiteApiStatus: 'operational',
         onlineGatewayCount,
-        queueWaitingBand: getQueueWaitingBand(pendingSnap.size),
+        queueWaitingBand: getQueueWaitingBand(pendingCount),
         lastSmsSentAtIso: latestSentMs ? new Date(latestSentMs).toISOString() : null,
         maintenance: {
           enabled: maint.enabled,
@@ -2359,18 +2571,24 @@ export function registerPrompt11Routes(params: {
     try {
       const { db } = await getBackendService();
       const t0 = Date.now();
-      await setDoc(doc(db, 'serverMeta', 'healthCheck'), {
+      const healthDocId = actor.tenantId ? `healthCheck_${actor.tenantId}` : 'healthCheck';
+      await setDoc(doc(db, 'serverMeta', healthDocId), {
+        tenantId: actor.tenantId,
         lastCheckedAtMs: nowMs,
         updatedAt: serverTimestamp(),
       });
       writeOk = true;
-      const checkSnap = await getDoc(doc(db, 'serverMeta', 'healthCheck'));
+      const checkSnap = await getDoc(doc(db, 'serverMeta', healthDocId));
       readOk = checkSnap.exists();
       latencyMs = Date.now() - t0;
 
+      const scopedCol = (colName: string, lim: number) =>
+        actor.tenantId
+          ? getDocs(query(collection(db, colName), where('tenantId', '==', actor.tenantId), limit(lim)))
+          : getDocs(query(collection(db, colName), limit(lim)));
+
       const [
         devicesSnap,
-        pendingSnap,
         messagesSnap,
         webhookRejSnap,
         backupMetaSnap,
@@ -2380,19 +2598,38 @@ export function registerPrompt11Routes(params: {
         plansSnap,
         contactsSnap,
       ] = await Promise.all([
-        getDocs(query(collection(db, 'gatewayDevices'), limit(50))),
-        getDocs(query(collection(db, 'messages'), where('status', '==', 'pending'), limit(200))),
-        getDocs(query(collection(db, 'messages'), limit(500))),
-        getDocs(query(collection(db, 'webhookRejections'), limit(200))),
-        getDoc(doc(db, 'settings', 'backupMeta')),
-        getLiveSecuritySettings(getBackendService),
-        getLiveMaintenanceSettings(getBackendService),
-        getDocs(query(collection(db, 'users'), limit(500))),
-        getDocs(query(collection(db, 'plans'), limit(100))),
-        getDocs(query(collection(db, 'contacts'), limit(1000))),
+        scopedCol('gatewayDevices', 50),
+        scopedCol('messages', 500),
+        scopedCol('webhookRejections', 200),
+        actor.tenantId ? Promise.resolve(null) : getDoc(doc(db, 'settings', 'backupMeta')),
+        getLiveSecuritySettings(getBackendService, actor.tenantId),
+        getLiveMaintenanceSettings(getBackendService, actor.tenantId),
+        scopedCol('users', 500),
+        scopedCol('plans', 100),
+        scopedCol('contacts', 1000),
       ]);
 
-      const phones = devicesSnap.docs
+      const scopedDevices = devicesSnap.docs.filter((d) =>
+        evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed
+      );
+      const scopedMessages = messagesSnap.docs.filter((d) =>
+        evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed
+      );
+      const scopedPending = scopedMessages.filter((d) => d.data().status === 'pending');
+      const scopedWebhooks = webhookRejSnap.docs.filter((d) =>
+        evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed
+      );
+      const scopedUsers = usersSnap.docs.filter((d) =>
+        evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed
+      );
+      const scopedPlans = plansSnap.docs.filter((d) =>
+        evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed
+      );
+      const scopedContacts = contactsSnap.docs.filter((d) =>
+        evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed
+      );
+
+      const phones = scopedDevices
         .filter((d) => d.data().status === 'active')
         .map((d) => {
           const data = d.data();
@@ -2407,7 +2644,7 @@ export function registerPrompt11Routes(params: {
         });
 
       let oldestWaitingMs: number | null = null;
-      for (const m of pendingSnap.docs) {
+      for (const m of scopedPending) {
         const createdMs = toMillis(m.data().createdAt);
         if (createdMs && (!oldestWaitingMs || createdMs < oldestWaitingMs)) {
           oldestWaitingMs = createdMs;
@@ -2420,7 +2657,7 @@ export function registerPrompt11Routes(params: {
       const todayKey = getTodayDateKey(new Date(nowMs));
       let totalTodayCount = 0;
       let failedTodayCount = 0;
-      for (const m of messagesSnap.docs) {
+      for (const m of scopedMessages) {
         const createdMs = toMillis(m.data().createdAt);
         if (!createdMs || getTodayDateKey(new Date(createdMs)) !== todayKey) continue;
         totalTodayCount += 1;
@@ -2430,7 +2667,7 @@ export function registerPrompt11Routes(params: {
         totalTodayCount > 0 ? Math.round((failedTodayCount / totalTodayCount) * 1000) / 10 : null;
 
       let webhookFailuresToday = 0;
-      for (const wr of webhookRejSnap.docs) {
+      for (const wr of scopedWebhooks) {
         const ts = toMillis(wr.data().createdAt);
         if (ts && getTodayDateKey(new Date(ts)) === todayKey) {
           webhookFailuresToday += 1;
@@ -2438,7 +2675,7 @@ export function registerPrompt11Routes(params: {
       }
 
       const lastBackupAtMs =
-        backupMetaSnap.exists() && typeof backupMetaSnap.data().lastBackupAtMs === 'number'
+        backupMetaSnap && backupMetaSnap.exists() && typeof backupMetaSnap.data().lastBackupAtMs === 'number'
           ? backupMetaSnap.data().lastBackupAtMs
           : null;
       const backupAgeDays = lastBackupAtMs
@@ -2455,7 +2692,7 @@ export function registerPrompt11Routes(params: {
           checkedAtIso: new Date(nowMs).toISOString(),
         },
         phones,
-        queueDepth: pendingSnap.size,
+        queueDepth: scopedPending.length,
         oldestWaitingAgeSec,
         failedRateTodayPct,
         failedTodayCount,
@@ -2463,13 +2700,15 @@ export function registerPrompt11Routes(params: {
         webhookFailuresToday,
         backupAgeDays,
         lastBackupAtIso: lastBackupAtMs ? new Date(lastBackupAtMs).toISOString() : null,
-        backupOverdue: isBackupOverdue(lastBackupAtMs, sec.backupReminderInterval, nowMs),
+        backupOverdue: actor.tenantId
+          ? false
+          : isBackupOverdue(lastBackupAtMs, sec.backupReminderInterval, nowMs),
         storageUsageEstimate: 'জানা যায়নি',
         documentCounts: {
-          users: usersSnap.size,
-          plans: plansSnap.size,
-          messages: messagesSnap.size,
-          contacts: contactsSnap.size,
+          users: scopedUsers.length,
+          plans: scopedPlans.length,
+          messages: scopedMessages.length,
+          contacts: scopedContacts.length,
         },
         maintenance: maint,
       };
@@ -2497,7 +2736,7 @@ export function registerPrompt11Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const prev = await getLiveMaintenanceSettings(getBackendService);
+      const prev = await getLiveMaintenanceSettings(getBackendService, actor.tenantId);
       const body = (req.body ?? {}) as Record<string, unknown>;
 
       const next: MaintenanceSettings = {
@@ -2535,17 +2774,18 @@ export function registerPrompt11Routes(params: {
         updatedAt: null,
       };
 
-      await setDoc(doc(db, 'settings', 'maintenance'), {
+      await setTenantSettingDoc(db, actor.tenantId, 'maintenance', {
         ...next,
         updatedAt: serverTimestamp(),
       });
-      invalidateMaintenanceCache();
+      invalidateMaintenanceCache(actor.tenantId);
 
       await writeAdminAudit(db, {
         category: 'security',
         action: 'update_maintenance_status',
         detailBn: `রক্ষণাবেক্ষণ মোড: ${next.enabled ? 'চালু' : 'বন্ধ'}, পাবলিক স্ট্যাটাস পেজ: ${next.statusPagePublished ? 'প্রকাশিত' : 'অপ্রকাশিত'}।`,
-        targetId: 'settings/maintenance',
+        targetId: actor.tenantId ? `tenantSettings/${actor.tenantId}_maintenance` : 'settings/maintenance',
+        tenantId: actor.tenantId,
         actorRole: 'owner',
         adminUid: actor.uid,
         adminName: actor.name,
@@ -2574,48 +2814,57 @@ export function registerPrompt11Routes(params: {
     try {
       const { db } = await getBackendService();
       const nowMs = Date.now();
+      const scopedCol = (colName: string, lim: number) =>
+        actor.tenantId
+          ? getDocs(query(collection(db, colName), where('tenantId', '==', actor.tenantId), limit(lim)))
+          : getDocs(query(collection(db, colName), limit(lim)));
+
       const [
-        brandSnap,
+        brandDataRaw,
         plansSnap,
-        payCfgSnap,
+        payDataRaw,
         devicesSnap,
         simSnap,
-        sentMsgSnap,
+        messagesSnap,
         adminAuditSnap,
         backupMetaSnap,
         maint,
-        cmsSnap,
+        cmsDataRaw,
         sec,
         ownerSecSnap,
+        tenantCtx,
       ] = await Promise.all([
-        getDoc(doc(db, 'settings', 'branding')),
-        getDocs(query(collection(db, 'plans'), limit(50))),
-        getDoc(doc(db, 'settings', 'paymentConfig')),
-        getDocs(query(collection(db, 'gatewayDevices'), where('status', '==', 'active'), limit(50))),
-        getDocs(query(collection(db, 'simStock'), limit(5))),
-        getDocs(query(collection(db, 'messages'), where('status', 'in', ['sent', 'delivered']), limit(5))),
-        getDocs(query(collection(db, 'adminAudits'), where('category', '==', 'auth'), limit(20))),
-        getDoc(doc(db, 'settings', 'backupMeta')),
-        getLiveMaintenanceSettings(getBackendService),
-        getDoc(doc(db, 'settings', 'publicSite')),
-        getLiveSecuritySettings(getBackendService),
+        getTenantSettingDoc(db, actor.tenantId, 'branding'),
+        scopedCol('plans', 50),
+        getTenantSettingDoc(db, actor.tenantId, 'paymentConfig'),
+        scopedCol('gatewayDevices', 50),
+        scopedCol('simStock', 10),
+        scopedCol('messages', 200),
+        scopedCol('adminAudits', 50),
+        actor.tenantId ? Promise.resolve(null) : getDoc(doc(db, 'settings', 'backupMeta')),
+        getLiveMaintenanceSettings(getBackendService, actor.tenantId),
+        getTenantSettingDoc(db, actor.tenantId, 'publicSite'),
+        getLiveSecuritySettings(getBackendService, actor.tenantId),
         getDoc(doc(db, 'userSecurity', actor.uid)),
+        actor.tenantId ? getTenantAndLicenceContext(db, actor.tenantId) : Promise.resolve(null),
       ]);
 
-      const brandData = brandSnap.exists() ? brandSnap.data() : {};
+      const brandData = brandDataRaw ?? {};
       const brandingConfigured = Boolean(
-        brandSnap.exists() &&
+        brandDataRaw &&
           typeof brandData.brandName === 'string' &&
           brandData.brandName.trim().length >= 2 &&
           (brandData.updatedAt || brandData.logoUrl || brandData.supportPhone || brandData.supportEmail)
       );
 
-      const hasPricedActivePlan = plansSnap.docs.some((p) => {
-        const d = p.data();
-        return d.isActive !== false && Number(d.priceBdt || 0) > 0 && Number(d.smsCount || 0) > 0;
-      });
+      const hasPricedActivePlan = plansSnap.docs
+        .filter((p) => evaluateTenantBoundary(actor.tenantId, p.data().tenantId).allowed)
+        .some((p) => {
+          const d = p.data();
+          return d.isActive !== false && Number(d.priceBdt || 0) > 0 && Number(d.smsCount || 0) > 0;
+        });
 
-      const payData = payCfgSnap.exists() ? payCfgSnap.data() : {};
+      const payData = payDataRaw ?? {};
       const payverifyConfiguredAndVerified = Boolean(
         payData.baseUrl &&
           payData.storeKeyMasked &&
@@ -2623,22 +2872,31 @@ export function registerPrompt11Routes(params: {
           (payData.lastTestOk === true || payData.lastTestVerifiedAt || payData.lastWebhookAt)
       );
 
-      const gatewayPairedAndOnline = devicesSnap.docs.some((d) =>
-        isDeviceOnline('active', toMillis(d.data().lastSeenAt), nowMs)
-      );
+      const gatewayPairedAndOnline = devicesSnap.docs
+        .filter((d) => evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed && d.data().status === 'active')
+        .some((d) => isDeviceOnline('active', toMillis(d.data().lastSeenAt), nowMs));
 
-      const simStockEntered = !simSnap.empty;
-      const testSmsDelivered = !sentMsgSnap.empty;
+      const simStockEntered = simSnap.docs.some((d) =>
+        evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed
+      );
+      const testSmsDelivered = messagesSnap.docs.some(
+        (d) =>
+          evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed &&
+          (d.data().status === 'sent' || d.data().status === 'delivered')
+      );
 
       const separateAdminVerified =
-        adminAuditSnap.docs.some((a) => a.data().action === 'admin_portal_login_success') ||
-        Boolean(actor.uid);
+        adminAuditSnap.docs.some(
+          (a) =>
+            evaluateTenantBoundary(actor.tenantId, a.data().tenantId).allowed &&
+            a.data().action === 'admin_portal_login_success'
+        ) || Boolean(actor.uid);
 
-      const backupTaken = Boolean(
-        backupMetaSnap.exists() && Number(backupMetaSnap.data().lastBackupAtMs || 0) > 0
-      );
+      const backupTaken = actor.tenantId
+        ? true
+        : Boolean(backupMetaSnap && backupMetaSnap.exists() && Number(backupMetaSnap.data().lastBackupAtMs || 0) > 0);
 
-      const cms = cmsSnap.exists() ? cmsSnap.data() : {};
+      const cms = cmsDataRaw ?? {};
       const legalAndFaqFilled = Boolean(
         Array.isArray(cms.faqs) &&
           cms.faqs.length > 0 &&
@@ -2651,7 +2909,10 @@ export function registerPrompt11Routes(params: {
       );
 
       const reqHost = req.get('host') || '';
-      const customDomainConnected = isCustomDomainHostConnected(sec.canonicalUrl, reqHost);
+      const effectiveCanonical =
+        sec.canonicalUrl ||
+        (tenantCtx?.tenant?.boundDomain ? `https://${tenantCtx.tenant.boundDomain}` : '');
+      const customDomainConnected = isCustomDomainHostConnected(effectiveCanonical, reqHost);
       const owner2faEnabled = Boolean(ownerSecSnap.exists() && ownerSecSnap.data().totpEnabled === true);
 
       const checklist = evaluateLaunchChecklist({
@@ -2673,15 +2934,17 @@ export function registerPrompt11Routes(params: {
         ok: true,
         checklist,
         hiddenWhenComplete: sec.checklistHiddenWhenComplete,
-        canonicalUrl: sec.canonicalUrl,
+        canonicalUrl: effectiveCanonical,
         currentHost: reqHost,
-        backupOverdue: isBackupOverdue(
-          backupMetaSnap.exists() ? Number(backupMetaSnap.data().lastBackupAtMs || 0) : null,
-          sec.backupReminderInterval,
-          nowMs
-        ),
+        backupOverdue: actor.tenantId
+          ? false
+          : isBackupOverdue(
+              backupMetaSnap && backupMetaSnap.exists() ? Number(backupMetaSnap.data().lastBackupAtMs || 0) : null,
+              sec.backupReminderInterval,
+              nowMs
+            ),
         lastBackupAtIso:
-          backupMetaSnap.exists() && typeof backupMetaSnap.data().lastBackupAtMs === 'number'
+          !actor.tenantId && backupMetaSnap && backupMetaSnap.exists() && typeof backupMetaSnap.data().lastBackupAtMs === 'number'
             ? new Date(backupMetaSnap.data().lastBackupAtMs).toISOString()
             : null,
       });

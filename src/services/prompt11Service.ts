@@ -16,6 +16,7 @@ import {
   type BackupCollectionName,
   type RestoreCollectionPreview,
 } from '../utils/prompt11Rules';
+import { getTenantRequestHeaders } from './prompt13Service';
 
 const SESSION_ID_KEY = 'sendx_session_id';
 
@@ -47,6 +48,7 @@ async function getAuthHeaders(includeJson: boolean = true): Promise<Record<strin
   const token = await user.getIdToken();
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
+    ...getTenantRequestHeaders(),
   };
   const sid = getStoredSessionId();
   if (sid) headers['x-sendx-session'] = sid;
@@ -75,16 +77,22 @@ export interface PublicSecurityClientConfig {
 }
 
 export async function fetchPublicSecurityClientConfig(): Promise<PublicSecurityClientConfig> {
-  const res = await fetch('/api/public/security-client-config');
+  const res = await fetch('/api/public/security-client-config', {
+    headers: { ...getTenantRequestHeaders() },
+  });
   const data = (await res.json()) as PublicSecurityClientConfig;
   return data;
 }
 
 export function subscribeMaintenanceSettings(
-  onChange: (settings: MaintenanceSettings) => void
+  onChange: (settings: MaintenanceSettings) => void,
+  tenantId: string | null = null
 ): () => void {
+  const ref = tenantId
+    ? doc(db, 'tenantSettings', `${tenantId}_maintenance`)
+    : doc(db, 'settings', 'maintenance');
   return onSnapshot(
-    doc(db, 'settings', 'maintenance'),
+    ref,
     (snap) => {
       if (!snap.exists()) {
         onChange({ ...DEFAULT_MAINTENANCE_SETTINGS });
@@ -127,7 +135,7 @@ export async function loginPrecheckApi(params: {
 }): Promise<{ ok: boolean; allowed: boolean; message?: string; messageEn?: string }> {
   const res = await fetch('/api/auth/login-precheck', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
     body: JSON.stringify(params),
   });
   const data = (await res.json()) as {
@@ -149,7 +157,7 @@ export async function botCheckApi(params: {
 }): Promise<void> {
   const res = await fetch('/api/auth/bot-check', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
     body: JSON.stringify(params),
   });
   const data = (await res.json()) as { ok?: boolean; message?: string };
@@ -165,7 +173,7 @@ export async function recordLoginFailureApi(params: {
   try {
     const res = await fetch('/api/auth/login-record', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
       body: JSON.stringify({ outcome: 'failure', ...params }),
     });
     const data = (await res.json()) as { locked?: boolean; message?: string | null };
@@ -668,7 +676,9 @@ export async function approveDeletionRequestApi(targetUid: string): Promise<stri
 // =============================================================================
 
 export async function fetchPublicStatusApi(): Promise<PublicStatusPayload> {
-  const res = await fetch('/api/public/status');
+  const res = await fetch('/api/public/status', {
+    headers: { ...getTenantRequestHeaders() },
+  });
   return (await res.json()) as PublicStatusPayload;
 }
 

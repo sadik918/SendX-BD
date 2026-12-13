@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from 'express';
-import { collection, doc, getDoc, getDocs, limit, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, limit, query, serverTimestamp, setDoc, updateDoc, where } from 'firebase/firestore';
 import {
   PROJECT_OWNER_GOOGLE_EMAIL,
   SUPER_ADMIN_EMAILS,
@@ -16,11 +16,17 @@ import {
   sanitizeStaffPermissions,
 } from '../utils/prompt09Rules';
 import { isSessionIdleExpired } from '../utils/prompt11Rules';
+import { normalizeTenantId } from '../utils/prompt13Rules';
 import type { StaffRolePreset } from '../types/models';
 import { getEditionModeAndOwner, type BackendSvcContext } from './licenceAndBrandingRoutes';
 import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { writeAdminAudit } from './prompt05Routes';
 import { getLiveSecuritySettings } from './prompt11Routes';
+import {
+  checkTenantCustomerRegistrationGate,
+  getActorTenantAssignment,
+  resolveRequestTenantContext,
+} from './prompt13Routes';
 
 export function getEffectiveSuperAdminEmails(): string[] {
   const fromEnv = (process.env.SUPER_ADMIN_EMAILS ?? '')
@@ -116,17 +122,23 @@ export function registerPortalAuthRoutes(params: {
       const validSessionId =
         rawSessionId && /^[a-zA-Z0-9_-]{8,80}$/.test(rawSessionId) ? rawSessionId : '';
 
-      const [userSnap, staffSnap, edition, userSecSnap, sessionSnap, secSettings] = await Promise.all([
-        getDoc(doc(db, 'users', fbUser.uid)),
-        getDoc(doc(db, 'adminStaff', fbUser.uid)),
-        getEditionModeAndOwner(db),
-        getDoc(doc(db, 'userSecurity', fbUser.uid)),
-        validSessionId ? getDoc(doc(db, 'userSessions', validSessionId)) : Promise.resolve(null),
-        getLiveSecuritySettings(getBackendService),
-      ]);
+      const [userSnap, staffSnap, assignment, reqTenantCtx, userSecSnap, sessionSnap, secSettings] =
+        await Promise.all([
+          getDoc(doc(db, 'users', fbUser.uid)),
+          getDoc(doc(db, 'adminStaff', fbUser.uid)),
+          getActorTenantAssignment(db, fbUser.uid),
+          resolveRequestTenantContext(db, req),
+          getDoc(doc(db, 'userSecurity', fbUser.uid)),
+          validSessionId ? getDoc(doc(db, 'userSessions', validSessionId)) : Promise.resolve(null),
+          getLiveSecuritySettings(getBackendService),
+        ]);
 
       const userData = userSnap.exists() ? userSnap.data() : null;
       const storedRole = userData && typeof userData.role === 'string' ? userData.role : null;
+      const userTenantId = normalizeTenantId(userData?.tenantId);
+      const effectivePortalTid = reqTenantCtx.tenantId ?? assignment.tenantId ?? userTenantId;
+      const edition = await getEditionModeAndOwner(db, effectivePortalTid);
+
       const isActive = userData ? userData.isActive !== false : true;
       const sessionInvalidBeforeMs =
         userData && typeof userData.sessionInvalidBeforeMs === 'number'
@@ -143,8 +155,12 @@ export function registerPortalAuthRoutes(params: {
         tokenAuthTimeMs: fbUser.authTimeMs,
       });
 
-      // Evaluate Staff access (ONLY when not Owner)
+      // Evaluate Staff / Tenant Owner access (strictly separate from Platform Owner)
       let isStaff = false;
+      let isTenantOwner = false;
+      let adminTenantId: string | null = null;
+      let adminTenantSlug: string | null = null;
+      let tenantSetupCompleted = true;
       let staffId: string | null = null;
       let staffName: string | null = null;
       let staffRole: StaffRolePreset | null = null;
@@ -155,11 +171,39 @@ export function registerPortalAuthRoutes(params: {
 
       if (ownerEval.allowed) {
         staffPermissions = createAllStaffPermissions();
+        // Platform owner cannot silently enter a tenant's /t/:slug/admin without support grant
+        if (reqTenantCtx.tenantId) {
+          adminAllowed = false;
+          adminRejectedReasonBn = 'মূল প্ল্যাটফর্ম মালিক টেন্যান্ট অ্যাডমিনে সরাসরি প্রবেশ করতে পারবেন না।';
+        }
+      } else if (assignment.isTenantOwner && assignment.tenantId) {
+        const tSnap = await getDoc(doc(db, 'tenants', assignment.tenantId));
+        if (!tSnap.exists() || tSnap.data().status === 'deleted') {
+          adminAllowed = false;
+          adminRejectedReasonBn = 'এই প্রোভাইডার অ্যাকাউন্টটি আর সক্রিয় নেই।';
+        } else if (isSessionRevokedByTimestamp(fbUser.authTimeMs, sessionInvalidBeforeMs)) {
+          staffSessionRevoked = true;
+          adminAllowed = false;
+          adminRejectedReasonBn =
+            'আপনার সেশন সব ডিভাইস থেকে লগআউট করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।';
+        } else if (reqTenantCtx.tenantId && reqTenantCtx.tenantId !== assignment.tenantId) {
+          adminAllowed = false;
+          adminRejectedReasonBn = 'এই পোর্টালের জন্য আপনার অ্যাকাউন্ট অনুমোদিত নয়।';
+        } else {
+          isTenantOwner = true;
+          adminTenantId = assignment.tenantId;
+          adminTenantSlug = String(tSnap.data().slug || '');
+          tenantSetupCompleted = Boolean(tSnap.data().setupCompleted);
+          staffPermissions = createAllStaffPermissions();
+          adminAllowed = true;
+          adminRejectedReasonBn = null;
+        }
       } else if (staffSnap.exists()) {
         const sd = staffSnap.data();
         const staffEmail = typeof sd.email === 'string' ? sd.email.trim().toLowerCase() : '';
         const staffInvalidBefore =
           typeof sd.sessionInvalidBeforeMs === 'number' ? sd.sessionInvalidBeforeMs : null;
+        const staffTenantId = normalizeTenantId(sd.tenantId);
 
         if (
           isSessionRevokedByTimestamp(fbUser.authTimeMs, staffInvalidBefore) ||
@@ -170,22 +214,42 @@ export function registerPortalAuthRoutes(params: {
           adminRejectedReasonBn =
             'আপনার সেশন সব ডিভাইস থেকে লগআউট করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।';
         } else if (sd.status === 'active' && (!staffEmail || staffEmail === fbUser.email)) {
-          isStaff = true;
-          staffId = staffSnap.id;
-          staffName = typeof sd.name === 'string' && sd.name.trim() ? sd.name.trim() : fbUser.email;
-          const rawPreset = String(sd.rolePreset || 'custom');
-          staffRole =
-            rawPreset === 'support' || rawPreset === 'operations' || rawPreset === 'accounts'
-              ? rawPreset
-              : 'custom';
-          staffPermissions = sanitizeStaffPermissions(sd.permissions);
-          adminAllowed = true;
-          adminRejectedReasonBn = null;
+          if (reqTenantCtx.tenantId && reqTenantCtx.tenantId !== staffTenantId) {
+            adminAllowed = false;
+            adminRejectedReasonBn = 'এই পোর্টালের জন্য আপনার স্টাফ অ্যাকাউন্ট অনুমোদিত নয়।';
+          } else {
+            let tenantAlive = true;
+            if (staffTenantId) {
+              const tSnap = await getDoc(doc(db, 'tenants', staffTenantId));
+              if (!tSnap.exists() || tSnap.data().status === 'deleted') {
+                tenantAlive = false;
+              } else {
+                adminTenantSlug = String(tSnap.data().slug || '');
+                tenantSetupCompleted = Boolean(tSnap.data().setupCompleted);
+              }
+            }
+            if (!tenantAlive) {
+              adminAllowed = false;
+              adminRejectedReasonBn = 'এই প্রোভাইডার অ্যাকাউন্টটি আর সক্রিয় নেই।';
+            } else {
+              isStaff = true;
+              adminTenantId = staffTenantId;
+              staffId = staffSnap.id;
+              staffName = typeof sd.name === 'string' && sd.name.trim() ? sd.name.trim() : fbUser.email;
+              const rawPreset = String(sd.rolePreset || 'custom');
+              staffRole =
+                rawPreset === 'support' || rawPreset === 'operations' || rawPreset === 'accounts'
+                  ? rawPreset
+                  : 'custom';
+              staffPermissions = sanitizeStaffPermissions(sd.permissions);
+              adminAllowed = true;
+              adminRejectedReasonBn = null;
 
-          // Update lastLoginAt quietly when checking session from /admin
-          void updateDoc(doc(db, 'adminStaff', fbUser.uid), {
-            lastLoginAt: serverTimestamp(),
-          }).catch(() => {});
+              void updateDoc(doc(db, 'adminStaff', fbUser.uid), {
+                lastLoginAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+          }
         } else if (sd.status === 'disabled') {
           adminAllowed = false;
           adminRejectedReasonBn =
@@ -193,16 +257,26 @@ export function registerPortalAuthRoutes(params: {
         }
       }
 
-      // Merchant eligibility is strictly separate — staff role NEVER grants special merchant access
+      // Merchant eligibility is strictly separate — staff/cross-tenant role NEVER leaks across portals
       const merchantEval = evaluateServerMerchantEligibility({
         isActive,
         editionMode: edition.mode,
         ownerUid: edition.ownerUid,
         uid: fbUser.uid,
-        isSuperAdmin: ownerEval.allowed,
+        isSuperAdmin: ownerEval.allowed || isTenantOwner,
         sessionInvalidBeforeMs,
         tokenAuthTimeMs: fbUser.authTimeMs,
       });
+
+      let merchantAllowed = merchantEval.allowed;
+      let merchantRejectedReasonBn = merchantEval.messageBn;
+      if (merchantAllowed && reqTenantCtx.tenantId !== userTenantId) {
+        // Customer belongs to a different tenant (or platform vs tenant mismatch)
+        if (userSnap.exists()) {
+          merchantAllowed = false;
+          merchantRejectedReasonBn = 'এই পোর্টালে আপনার গ্রাহক অ্যাকাউন্ট পাওয়া যায়নি।';
+        }
+      }
 
       // Per-session revocation, idle timeout & TOTP 2FA gate
       const totpEnabled = Boolean(userSecSnap.exists() && userSecSnap.data().totpEnabled === true);
@@ -241,7 +315,11 @@ export function registerPortalAuthRoutes(params: {
         uid: fbUser.uid,
         email: fbUser.email,
         isSuperAdmin: ownerEval.allowed,
-        isOwner: ownerEval.allowed,
+        isOwner: ownerEval.allowed || isTenantOwner,
+        isTenantOwner,
+        tenantId: adminTenantId ?? userTenantId,
+        tenantSlug: adminTenantSlug ?? reqTenantCtx.tenantSlug,
+        tenantSetupCompleted,
         isStaff,
         staffId,
         staffName,
@@ -258,9 +336,9 @@ export function registerPortalAuthRoutes(params: {
         totpRequired,
         adminAllowed,
         adminRejectedReasonBn,
-        merchantAllowed: merchantEval.allowed,
+        merchantAllowed,
         singleUserBlockedForMerchant: merchantEval.singleUserBlocked,
-        merchantRejectedReasonBn: merchantEval.messageBn,
+        merchantRejectedReasonBn,
         editionMode: edition.mode,
       });
     } catch {
@@ -380,6 +458,117 @@ export function registerPortalAuthRoutes(params: {
         errorCode: 'LOGOUT_ALL_FAILED',
         message: 'সব ডিভাইস থেকে লগআউট করা সম্ভব হয়নি।',
       });
+    }
+  });
+
+  app.post('/api/public/registration-check', async (req: Request, res: Response) => {
+    try {
+      const { db } = await getBackendService();
+      const ctx = await resolveRequestTenantContext(db, req);
+      if (ctx.notFoundSlug) {
+        res.status(404).json({ ok: false, errorCode: 'TENANT_NOT_FOUND', message: 'পোর্টাল পাওয়া যায়নি।' });
+        return;
+      }
+
+      const edition = await getEditionModeAndOwner(db, ctx.tenantId);
+      if (edition.mode === 'single_user') {
+        res.json({
+          ok: true,
+          allowed: false,
+          errorCode: 'SINGLE_USER_MODE',
+          message: 'Single-User মোডে নতুন গ্রাহক নিবন্ধন বন্ধ আছে।',
+        });
+        return;
+      }
+
+      const gate = await checkTenantCustomerRegistrationGate(db, ctx.tenantId);
+      res.json({
+        ok: true,
+        allowed: gate.allowed,
+        errorCode: gate.errorCode || null,
+        message: gate.messageBn || null,
+      });
+    } catch {
+      res.status(500).json({ ok: false, errorCode: 'REG_CHECK_FAILED', message: 'নিবন্ধন যাচাই করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/auth/register-tenant-customer', async (req: Request, res: Response) => {
+    const token = extractBearer(req);
+    const fbUser = await lookupFirebaseTokenUser(firebaseConfig, token);
+    if (!fbUser) {
+      res.status(401).json({ ok: false, errorCode: 'UNAUTHORIZED', message: 'লগইন সেশন পাওয়া যায়নি।' });
+      return;
+    }
+
+    const name =
+      typeof req.body?.name === 'string' && req.body.name.trim()
+        ? req.body.name.trim().slice(0, 80)
+        : fbUser.email.split('@')[0] || 'গ্রাহক';
+
+    try {
+      const { db } = await getBackendService();
+      const ctx = await resolveRequestTenantContext(db, req);
+      if (ctx.notFoundSlug) {
+        res.status(404).json({ ok: false, errorCode: 'TENANT_NOT_FOUND', message: 'পোর্টাল পাওয়া যায়নি।' });
+        return;
+      }
+
+      const userRef = doc(db, 'users', fbUser.uid);
+      const existingSnap = await getDoc(userRef);
+      if (existingSnap.exists()) {
+        const existingTid = normalizeTenantId(existingSnap.data().tenantId);
+        if (existingTid !== ctx.tenantId) {
+          res.status(403).json({
+            ok: false,
+            errorCode: 'TENANT_MISMATCH',
+            message: 'এই ইমেইলটি ভিন্ন একটি পোর্টালে নিবন্ধিত আছে।',
+          });
+          return;
+        }
+        res.json({ ok: true, tenantId: existingTid, alreadyRegistered: true });
+        return;
+      }
+
+      const edition = await getEditionModeAndOwner(db, ctx.tenantId);
+      if (edition.mode === 'single_user') {
+        res.status(403).json({
+          ok: false,
+          errorCode: 'SINGLE_USER_MODE',
+          message: 'Single-User মোডে নতুন গ্রাহক নিবন্ধন বন্ধ আছে।',
+        });
+        return;
+      }
+
+      const gate = await checkTenantCustomerRegistrationGate(db, ctx.tenantId);
+      if (!gate.allowed) {
+        res.status(403).json({
+          ok: false,
+          errorCode: gate.errorCode || 'REG_BLOCKED',
+          message: gate.messageBn || 'এই মুহূর্তে নতুন নিবন্ধন বন্ধ আছে।',
+        });
+        return;
+      }
+
+      await setDoc(userRef, {
+        uid: fbUser.uid,
+        tenantId: ctx.tenantId,
+        name,
+        email: fbUser.email,
+        role: 'customer',
+        smsBalance: 0,
+        totalSent: 0,
+        totalFailed: 0,
+        totalPending: 0,
+        totalCreditsGiven: 0,
+        isActive: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      res.status(201).json({ ok: true, tenantId: ctx.tenantId });
+    } catch {
+      res.status(500).json({ ok: false, errorCode: 'REG_FAILED', message: 'অ্যাকাউন্ট তৈরি করা যায়নি।' });
     }
   });
 }

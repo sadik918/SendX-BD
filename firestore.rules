@@ -64,14 +64,41 @@ service cloud.firestore {
         get(/databases/$(database)/documents/serverMeta/serviceIdentity).data.serviceUid == request.auth.uid;
     }
 
-    function isActiveStaff() {
+    function docTenantId(data) {
+      return ('tenantId' in data && data.tenantId is string && data.tenantId.size() > 0) ? data.tenantId : null;
+    }
+
+    function isPlatformStaff() {
       return isSignedIn() &&
         exists(/databases/$(database)/documents/adminStaff/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/adminStaff/$(request.auth.uid)).data.status == 'active';
+        get(/databases/$(database)/documents/adminStaff/$(request.auth.uid)).data.status == 'active' &&
+        docTenantId(get(/databases/$(database)/documents/adminStaff/$(request.auth.uid)).data) == null;
+    }
+
+    function isActiveStaff() {
+      return isPlatformStaff();
     }
 
     function hasStaffPerm(perm) {
-      return isActiveStaff() &&
+      return isPlatformStaff() &&
+        get(/databases/$(database)/documents/adminStaff/$(request.auth.uid)).data.permissions[perm] == true;
+    }
+
+    function isTenantAdminFor(tid) {
+      return isSignedIn() &&
+        tid is string &&
+        tid.size() > 0 &&
+        exists(/databases/$(database)/documents/tenantAdmins/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/tenantAdmins/$(request.auth.uid)).data.tenantId == tid;
+    }
+
+    function isTenantStaffWithPerm(tid, perm) {
+      return isSignedIn() &&
+        tid is string &&
+        tid.size() > 0 &&
+        exists(/databases/$(database)/documents/adminStaff/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/adminStaff/$(request.auth.uid)).data.status == 'active' &&
+        get(/databases/$(database)/documents/adminStaff/$(request.auth.uid)).data.tenantId == tid &&
         get(/databases/$(database)/documents/adminStaff/$(request.auth.uid)).data.permissions[perm] == true;
     }
 
@@ -94,6 +121,10 @@ service cloud.firestore {
     // =========================================================================
     // Validation Blueprints
     // =========================================================================
+    function isValidOptionalTenantId(data) {
+      return !('tenantId' in data) || data.tenantId == null || (data.tenantId is string && data.tenantId.size() <= 128);
+    }
+
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll([
           'uid', 'name', 'email', 'role', 'isActive',
@@ -103,7 +134,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'name', 'email', 'role', 'isActive',
           'planId', 'planName', 'smsBalance', 'totalCreditsGiven',
-          'totalSent', 'totalPending', 'sessionInvalidBeforeMs', 'createdAt', 'updatedAt'
+          'totalSent', 'totalPending', 'sessionInvalidBeforeMs', 'tenantId', 'createdAt', 'updatedAt'
         ]) &&
         data.uid is string && data.uid == userId && data.uid.size() >= 1 && data.uid.size() <= 128 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
@@ -117,31 +148,34 @@ service cloud.firestore {
         data.totalSent is int && data.totalSent >= 0 &&
         data.totalPending is int && data.totalPending >= 0 &&
         (!('sessionInvalidBeforeMs' in data) || data.sessionInvalidBeforeMs == null || (data.sessionInvalidBeforeMs is int && data.sessionInvalidBeforeMs >= 0)) &&
+        isValidOptionalTenantId(data) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
     function isValidPlan(data, planId) {
       return data.keys().hasAll(['id', 'name', 'smsCount', 'priceBdt', 'isPopular', 'sortOrder', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'name', 'smsCount', 'priceBdt', 'isPopular', 'sortOrder', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'smsCount', 'priceBdt', 'isPopular', 'sortOrder', 'tenantId', 'updatedAt']) &&
         data.id is string && data.id == planId && isValidId(data.id) && data.id.size() <= 64 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
         data.smsCount is int && data.smsCount > 0 && data.smsCount <= 10000000 &&
         data.priceBdt is int && data.priceBdt > 0 && data.priceBdt <= 10000000 &&
         data.isPopular is bool &&
         data.sortOrder is int && data.sortOrder >= 1 && data.sortOrder <= 100 &&
+        isValidOptionalTenantId(data) &&
         data.updatedAt is timestamp;
     }
 
     function isValidLedgerEntry(data, userId) {
       return data.keys().hasAll(['userId', 'type', 'amount', 'balanceAfter', 'reason', 'createdBy', 'createdAt']) &&
-        data.keys().hasOnly(['userId', 'type', 'amount', 'balanceAfter', 'reason', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'type', 'amount', 'balanceAfter', 'reason', 'createdBy', 'tenantId', 'createdAt']) &&
         data.userId is string && data.userId == userId && data.userId.size() >= 1 && data.userId.size() <= 128 &&
         (data.type == 'credit' || data.type == 'debit') &&
         data.amount is int && data.amount > 0 && data.amount <= 10000000 &&
         data.balanceAfter is int && data.balanceAfter >= 0 &&
         data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 200 &&
         data.createdBy is string && data.createdBy == request.auth.uid && data.createdBy.size() <= 128 &&
+        isValidOptionalTenantId(data) &&
         data.createdAt is timestamp;
     }
 
@@ -152,7 +186,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'userId', 'userName', 'userEmail', 'planId', 'planName',
-          'smsCount', 'priceBdt', 'status', 'createdAt'
+          'smsCount', 'priceBdt', 'status', 'tenantId', 'createdAt'
         ]) &&
         data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
         data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100 &&
@@ -162,27 +196,30 @@ service cloud.firestore {
         data.smsCount is int && data.smsCount > 0 &&
         data.priceBdt is int && data.priceBdt > 0 &&
         (data.status == 'payment_pending' || data.status == 'approved' || data.status == 'cancelled') &&
+        isValidOptionalTenantId(data) &&
         data.createdAt is timestamp;
     }
 
     function isValidApiKeyRecord(data, userId) {
       return data.keys().hasAll(['userId', 'maskedKey', 'keyHash', 'status', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['userId', 'maskedKey', 'keyHash', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'maskedKey', 'keyHash', 'status', 'tenantId', 'createdAt', 'updatedAt']) &&
         data.userId is string && data.userId == userId && data.userId.size() >= 1 && data.userId.size() <= 128 &&
         data.maskedKey is string && data.maskedKey.size() >= 10 && data.maskedKey.size() <= 32 &&
         data.keyHash is string && data.keyHash.size() == 64 && data.keyHash.matches('^[a-f0-9]{64}$') &&
         data.status == 'active' &&
+        isValidOptionalTenantId(data) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
     function isValidWebsite(data) {
       return data.keys().hasAll(['userId', 'name', 'domain', 'createdAt']) &&
-        data.keys().hasOnly(['userId', 'name', 'domain', 'rechargeToken', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'name', 'domain', 'rechargeToken', 'tenantId', 'createdAt', 'updatedAt']) &&
         data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
         data.domain is string && data.domain.size() >= 3 && data.domain.size() <= 120 &&
         (!('rechargeToken' in data) || data.rechargeToken == null || (data.rechargeToken is string && data.rechargeToken.size() >= 16 && data.rechargeToken.size() <= 128)) &&
+        isValidOptionalTenantId(data) &&
         data.createdAt is timestamp &&
         (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp);
     }
@@ -198,7 +235,7 @@ service cloud.firestore {
           'claimedByDeviceId', 'claimedByDeviceName', 'claimedAt',
           'sentAt', 'deliveredAt', 'failedAt',
           'simSlot', 'simNumber', 'failureReason', 'failureCategory',
-          'refunded', 'stuckReturnCount', 'lastStuckNote',
+          'refunded', 'stuckReturnCount', 'lastStuckNote', 'tenantId',
           'createdAt', 'updatedAt'
         ]) &&
         data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
@@ -230,6 +267,7 @@ service cloud.firestore {
         (!('refunded' in data) || data.refunded is bool) &&
         (!('stuckReturnCount' in data) || (data.stuckReturnCount is int && data.stuckReturnCount >= 0 && data.stuckReturnCount <= 5)) &&
         (!('lastStuckNote' in data) || data.lastStuckNote == null || (data.lastStuckNote is string && data.lastStuckNote.size() <= 240)) &&
+        isValidOptionalTenantId(data) &&
         data.createdAt is timestamp &&
         (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp);
     }
@@ -242,7 +280,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'simNumber', 'operator', 'totalSmsBought',
           'sentSmsCount', 'expiryDate', 'pricePaidBdt', 'boughtDate',
-          'boughtFromNote', 'costUpdatedAt', 'createdBy', 'createdAt'
+          'boughtFromNote', 'costUpdatedAt', 'createdBy', 'tenantId', 'createdAt'
         ]) &&
         data.simNumber is string && data.simNumber.size() >= 11 && data.simNumber.size() <= 15 &&
         data.simNumber.matches('^(\\+?88)?01[3-9][0-9]{8}$') &&
@@ -255,17 +293,19 @@ service cloud.firestore {
         (!('boughtFromNote' in data) || data.boughtFromNote == null || (data.boughtFromNote is string && data.boughtFromNote.size() <= 160)) &&
         (!('costUpdatedAt' in data) || data.costUpdatedAt == null || data.costUpdatedAt is timestamp) &&
         data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+        isValidOptionalTenantId(data) &&
         data.createdAt is timestamp;
     }
 
     function isValidPairingCode(data) {
       return data.keys().hasAll(['codeHint', 'status', 'expiresAt', 'createdBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['codeHint', 'status', 'expiresAt', 'createdBy', 'usedByDeviceUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['codeHint', 'status', 'expiresAt', 'createdBy', 'usedByDeviceUid', 'tenantId', 'createdAt', 'updatedAt']) &&
         data.codeHint is string && data.codeHint.size() >= 2 && data.codeHint.size() <= 16 &&
         (data.status == 'active' || data.status == 'used' || data.status == 'revoked') &&
         data.expiresAt is timestamp &&
         data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
         (!('usedByDeviceUid' in data) || data.usedByDeviceUid == null || (data.usedByDeviceUid is string && data.usedByDeviceUid.size() <= 128)) &&
+        isValidOptionalTenantId(data) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -282,7 +322,7 @@ service cloud.firestore {
           'remotePaused', 'remotePauseUpdatedAt',
           'licenceId', 'licenceEdition', 'licenceStatus', 'licenceExpiryIso', 'deviceFingerprint',
           'sims', 'todaySentCount', 'todayDate',
-          'lastAlertLevel', 'pairedAt', 'lastSeenAt', 'updatedAt'
+          'lastAlertLevel', 'pairedAt', 'lastSeenAt', 'tenantId', 'updatedAt'
         ]) &&
         data.uid is string && data.uid == deviceUid && data.uid.size() <= 128 &&
         data.deviceId is string && data.deviceId.size() >= 4 && data.deviceId.size() <= 64 &&
@@ -308,18 +348,20 @@ service cloud.firestore {
         (data.lastAlertLevel == 'ok' || data.lastAlertLevel == 'high' || data.lastAlertLevel == 'medium' || data.lastAlertLevel == 'low' || data.lastAlertLevel == 'empty') &&
         data.pairedAt is timestamp &&
         data.lastSeenAt is timestamp &&
+        isValidOptionalTenantId(data) &&
         data.updatedAt is timestamp;
     }
 
     function isValidGatewayAlert(data) {
       return data.keys().hasAll(['deviceId', 'deviceName', 'level', 'bundleRemaining', 'threshold', 'messageBn', 'createdAt']) &&
-        data.keys().hasOnly(['deviceId', 'deviceName', 'level', 'bundleRemaining', 'threshold', 'messageBn', 'createdAt']) &&
+        data.keys().hasOnly(['deviceId', 'deviceName', 'level', 'bundleRemaining', 'threshold', 'messageBn', 'tenantId', 'createdAt']) &&
         data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 128 &&
         data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 100 &&
         (data.level == 'high' || data.level == 'medium' || data.level == 'low' || data.level == 'empty') &&
         data.bundleRemaining is int && data.bundleRemaining >= 0 &&
         data.threshold is int && data.threshold >= 0 &&
         data.messageBn is string && data.messageBn.size() >= 1 && data.messageBn.size() <= 240 &&
+        isValidOptionalTenantId(data) &&
         data.createdAt is timestamp;
     }
 
@@ -379,16 +421,29 @@ service cloud.firestore {
     // Collection Rules
     // =========================================================================
 
-    // 1. Users (strict PII & per-customer isolation)
+    // 1. Users (strict PII & per-customer + per-tenant isolation)
     match /users/{userId} {
       allow get: if isValidId(userId) && (
-        isOwner(userId) || isAdmin() || isActiveGatewayDevice() || isBackendService() ||
-        hasStaffPerm('viewCustomers') || hasStaffPerm('viewReports') || hasStaffPerm('viewProfitCost') ||
-        hasStaffPerm('viewDashboard') || hasStaffPerm('replySupportTickets')
+        isOwner(userId) ||
+        isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewCustomers') || hasStaffPerm('viewReports') || hasStaffPerm('viewProfitCost') ||
+          hasStaffPerm('viewDashboard') || hasStaffPerm('replySupportTickets')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewCustomers') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewReports') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'replySupportTickets')
       );
       allow list: if isAdmin() || isBackendService() ||
         hasStaffPerm('viewCustomers') || hasStaffPerm('viewReports') || hasStaffPerm('viewProfitCost') ||
-        hasStaffPerm('viewDashboard') || hasStaffPerm('replySupportTickets');
+        hasStaffPerm('viewDashboard') || hasStaffPerm('replySupportTickets') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewCustomers') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewReports') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'replySupportTickets');
 
       allow create: if isValidId(userId) &&
         isOwner(userId) &&
@@ -463,20 +518,21 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 2. Plans (public read for landing page; Super Admin only write)
+    // 2. Plans (public read for landing page; Super Admin / Tenant Admin write)
     match /plans/{planId} {
       allow get: if isValidId(planId);
       allow list: if true;
 
       allow create: if isValidId(planId) &&
-        (isAdmin() || isBackendService()) &&
+        ((isAdmin() && docTenantId(incoming()) == null) || isBackendService() || isTenantAdminFor(docTenantId(incoming())) || isTenantStaffWithPerm(docTenantId(incoming()), 'managePlans')) &&
         isValidPlan(incoming(), planId) &&
         incoming().updatedAt == request.time;
 
       allow update: if isValidId(planId) &&
-        (isAdmin() || isBackendService()) &&
+        ((isAdmin() && docTenantId(existing()) == null) || isBackendService() || isTenantAdminFor(docTenantId(existing())) || isTenantStaffWithPerm(docTenantId(existing()), 'managePlans')) &&
         isValidPlan(incoming(), planId) &&
         incoming().id == existing().id &&
+        docTenantId(incoming()) == docTenantId(existing()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'smsCount', 'priceBdt', 'isPopular', 'sortOrder', 'updatedAt'
         ]) &&
@@ -543,12 +599,18 @@ service cloud.firestore {
     // 4b. Unified PayVerify Purchases (written exclusively by trusted backend service)
     match /purchases/{purchaseId} {
       allow get: if isValidId(purchaseId) && isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService() ||
-        hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost')
+        existing().userId == request.auth.uid || isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewPayments') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost')
       );
       allow list: if isSignedIn() && (
         existing().userId == request.auth.uid || isAdmin() || isBackendService() ||
-        hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost')
+        hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewPayments') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost')
       );
       allow create, update: if isValidId(purchaseId) && isBackendService();
       allow delete: if false;
@@ -562,16 +624,32 @@ service cloud.firestore {
 
     // 4d. Payment Audit Log (immutable; Super Admin & permitted staff read, backend creates on manual mark-as-paid)
     match /paymentAudits/{auditId} {
-      allow get: if isValidId(auditId) && (isAdmin() || isBackendService() || hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost'));
-      allow list: if isAdmin() || isBackendService() || hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost');
+      allow get: if isValidId(auditId) && (
+        isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewPayments') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost')
+      );
+      allow list: if isAdmin() || isBackendService() || hasStaffPerm('viewPayments') || hasStaffPerm('viewProfitCost') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewPayments') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost');
       allow create: if isValidId(auditId) && isBackendService();
       allow update, delete: if false;
     }
 
     // 4e. Webhook Rejections Log (Super Admin & permitted staff read, backend writes without leaking secrets)
     match /webhookRejections/{rejectionId} {
-      allow get: if isValidId(rejectionId) && (isAdmin() || isBackendService() || hasStaffPerm('viewPayments'));
-      allow list: if isAdmin() || isBackendService() || hasStaffPerm('viewPayments');
+      allow get: if isValidId(rejectionId) && (
+        isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewPayments')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewPayments')
+      );
+      allow list: if isAdmin() || isBackendService() || hasStaffPerm('viewPayments') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewPayments');
       allow create: if isValidId(rejectionId) && isBackendService();
       allow update, delete: if false;
     }
@@ -632,46 +710,75 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 6. Websites (strict per-customer isolation + rechargeToken rotation)
+    // 6. Websites (strict per-customer + per-tenant isolation + rechargeToken rotation)
     match /websites/{websiteId} {
       allow get: if isValidId(websiteId) && isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+        existing().userId == request.auth.uid ||
+        (isAdmin() && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isBackendService()
       );
       allow list: if isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+        existing().userId == request.auth.uid || isAdmin() || isTenantAdminFor(docTenantId(existing())) || isBackendService()
       );
 
       allow create: if isValidId(websiteId) &&
         isSignedIn() &&
-        isValidWebsite(incoming()) &&
-        incoming().userId == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        isActiveUser(request.auth.uid);
+        (
+          isBackendService() ||
+          (
+            isValidWebsite(incoming()) &&
+            incoming().userId == request.auth.uid &&
+            incoming().createdAt == request.time &&
+            isActiveUser(request.auth.uid)
+          )
+        );
 
       allow update: if isValidId(websiteId) &&
         isSignedIn() &&
-        isValidWebsite(incoming()) &&
-        existing().userId == request.auth.uid &&
-        isActiveUser(request.auth.uid) &&
-        incoming().userId == existing().userId &&
-        incoming().name == existing().name &&
-        incoming().domain == existing().domain &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['rechargeToken', 'updatedAt']) &&
-        incoming().updatedAt == request.time;
+        (
+          isBackendService() ||
+          (
+            isValidWebsite(incoming()) &&
+            existing().userId == request.auth.uid &&
+            isActiveUser(request.auth.uid) &&
+            incoming().userId == existing().userId &&
+            incoming().name == existing().name &&
+            incoming().domain == existing().domain &&
+            incoming().createdAt == existing().createdAt &&
+            docTenantId(incoming()) == docTenantId(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['rechargeToken', 'updatedAt']) &&
+            incoming().updatedAt == request.time
+          )
+        );
 
-      allow delete: if isValidId(websiteId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow delete: if isValidId(websiteId) && isSignedIn() && (
+        existing().userId == request.auth.uid ||
+        (isAdmin() && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isBackendService()
+      );
     }
 
-    // 7. Messages / Queue (strict per-customer isolation + Super Admin + permitted staff + active gateway phone + backend API)
+    // 7. Messages / Queue (strict per-customer + per-tenant isolation)
     match /messages/{messageId} {
       allow get: if isValidId(messageId) && isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isActiveGatewayDevice() || isBackendService() ||
-        hasStaffPerm('viewReports') || hasStaffPerm('viewDashboard') || hasStaffPerm('viewProfitCost') || hasStaffPerm('viewCustomers')
+        existing().userId == request.auth.uid || isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewReports') || hasStaffPerm('viewDashboard') || hasStaffPerm('viewProfitCost') || hasStaffPerm('viewCustomers')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewReports') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewCustomers')
       );
       allow list: if isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isActiveGatewayDevice() || isBackendService() ||
-        hasStaffPerm('viewReports') || hasStaffPerm('viewDashboard') || hasStaffPerm('viewProfitCost') || hasStaffPerm('viewCustomers')
+        existing().userId == request.auth.uid || isAdmin() || isBackendService() ||
+        hasStaffPerm('viewReports') || hasStaffPerm('viewDashboard') || hasStaffPerm('viewProfitCost') || hasStaffPerm('viewCustomers') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewReports') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewCustomers')
       );
 
       allow create: if isValidId(messageId) &&
@@ -740,41 +847,50 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 8. SIM Stock (Super Admin + backend service; permitted staff read-only)
+    // 8. SIM Stock (Super Admin / Tenant Admin + backend service; permitted staff read-only)
     match /simStock/{stockId} {
       allow get: if isValidId(stockId) && (
-        isAdmin() || isBackendService() ||
-        hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard')
+        isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard')
       );
       allow list: if isAdmin() || isBackendService() ||
-        hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard');
+        hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard');
 
       allow create: if isValidId(stockId) &&
-        (isAdmin() || isBackendService()) &&
+        (isBackendService() || (isAdmin() && docTenantId(incoming()) == null) || isTenantAdminFor(docTenantId(incoming()))) &&
         isValidSimStockEntry(incoming()) &&
         incoming().sentSmsCount == 0 &&
         incoming().createdAt == request.time;
 
       allow update: if isValidId(stockId) &&
-        (isAdmin() || isBackendService()) &&
+        (isBackendService() || (isAdmin() && docTenantId(existing()) == null) || isTenantAdminFor(docTenantId(existing()))) &&
         isValidSimStockEntry(incoming()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
+        docTenantId(incoming()) == docTenantId(existing()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'totalSmsBought', 'sentSmsCount', 'expiryDate',
           'pricePaidBdt', 'boughtDate', 'boughtFromNote', 'costUpdatedAt'
         ]);
 
-      allow delete: if isValidId(stockId) && (isAdmin() || isBackendService());
+      allow delete: if isValidId(stockId) && (isBackendService() || (isAdmin() && docTenantId(existing()) == null) || isTenantAdminFor(docTenantId(existing())));
     }
 
     // 9. Pairing Codes
     match /pairingCodes/{pairingToken} {
       allow get: if isValidId(pairingToken) && isSignedIn();
-      allow list: if isAdmin() || isBackendService();
+      allow list: if isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(existing()));
 
       allow create: if isValidId(pairingToken) &&
-        (isAdmin() || isBackendService()) &&
+        (isBackendService() || (isAdmin() && docTenantId(incoming()) == null) || isTenantAdminFor(docTenantId(incoming()))) &&
         isValidPairingCode(incoming()) &&
         incoming().status == 'active' &&
         incoming().createdAt == request.time &&
@@ -787,10 +903,11 @@ service cloud.firestore {
         incoming().expiresAt == existing().expiresAt &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
+        docTenantId(incoming()) == docTenantId(existing()) &&
         incoming().updatedAt == request.time &&
         (
           (
-            (isAdmin() || isBackendService()) &&
+            (isBackendService() || (isAdmin() && docTenantId(existing()) == null) || isTenantAdminFor(docTenantId(existing()))) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           ) ||
           (
@@ -809,13 +926,23 @@ service cloud.firestore {
     // 10. Gateway Devices
     match /gatewayDevices/{deviceUid} {
       allow get: if isValidId(deviceUid) && (
-        isAdmin() || isOwner(deviceUid) || isBackendService() ||
-        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('remotePhoneCommands') ||
-        hasStaffPerm('pairDisconnectPhone') || hasStaffPerm('viewDashboard')
+        isOwner(deviceUid) || isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('remotePhoneCommands') ||
+          hasStaffPerm('pairDisconnectPhone') || hasStaffPerm('viewDashboard')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'remotePhoneCommands') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'pairDisconnectPhone') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard')
       );
       allow list: if isAdmin() || isBackendService() ||
         hasStaffPerm('viewGatewayPhones') || hasStaffPerm('remotePhoneCommands') ||
-        hasStaffPerm('pairDisconnectPhone') || hasStaffPerm('viewDashboard');
+        hasStaffPerm('pairDisconnectPhone') || hasStaffPerm('viewDashboard') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'remotePhoneCommands') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'pairDisconnectPhone') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard');
 
       allow create: if isValidId(deviceUid) &&
         isOwner(deviceUid) &&
@@ -840,10 +967,11 @@ service cloud.firestore {
         incoming().keyHash == existing().keyHash &&
         incoming().pairingToken == existing().pairingToken &&
         incoming().pairedAt == existing().pairedAt &&
+        docTenantId(incoming()) == docTenantId(existing()) &&
         incoming().updatedAt == request.time &&
         (
           (
-            isAdmin() &&
+            ((isAdmin() && docTenantId(existing()) == null) || isTenantAdminFor(docTenantId(existing()))) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paused', 'deviceName', 'updatedAt'])
           ) ||
           (
@@ -873,19 +1001,25 @@ service cloud.firestore {
     // 11. Gateway Alerts
     match /gatewayAlerts/{alertId} {
       allow get: if isValidId(alertId) && (
-        isAdmin() || isBackendService() ||
-        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard')
+        isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard')
       );
       allow list: if isAdmin() || isBackendService() ||
-        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard');
+        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('viewDashboard') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard');
 
       allow create: if isValidId(alertId) &&
-        (isActiveGatewayDevice() || isAdmin() || isBackendService()) &&
+        (isActiveGatewayDevice() || isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(incoming()))) &&
         isValidGatewayAlert(incoming()) &&
         incoming().createdAt == request.time;
 
       allow update: if false;
-      allow delete: if isValidId(alertId) && (isAdmin() || isBackendService());
+      allow delete: if isValidId(alertId) && (isBackendService() || (isAdmin() && docTenantId(existing()) == null) || isTenantAdminFor(docTenantId(existing())));
     }
 
     // 12. Settings
@@ -959,9 +1093,9 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // 14. Prompt 04: Licences & Licence Audits (Strictly Super Admin + Backend ONLY)
+    // 14. Prompt 04: Licences & Licence Audits (Strictly Platform Super Admin + Backend ONLY; tenant owner can read own licence doc)
     match /licences/{licenceId} {
-      allow get: if isValidId(licenceId) && (isAdmin() || isBackendService());
+      allow get: if isValidId(licenceId) && (isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(existing())));
       allow list: if isAdmin() || isBackendService();
       allow create, update: if isValidId(licenceId) && isBackendService();
       allow delete: if false;
@@ -974,14 +1108,22 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // 15. Prompt 04: Gateway Phone Remote Control Commands (Super Admin + permitted staff read; backend writes)
+    // 15. Prompt 04: Gateway Phone Remote Control Commands (Super Admin / Tenant Admin + permitted staff read; backend writes)
     match /gatewayCommands/{commandId} {
       allow get: if isValidId(commandId) && (
-        isAdmin() || isBackendService() ||
-        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('remotePhoneCommands') || hasStaffPerm('pairDisconnectPhone')
+        isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('remotePhoneCommands') || hasStaffPerm('pairDisconnectPhone')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'remotePhoneCommands') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'pairDisconnectPhone')
       );
       allow list: if isAdmin() || isBackendService() ||
-        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('remotePhoneCommands') || hasStaffPerm('pairDisconnectPhone');
+        hasStaffPerm('viewGatewayPhones') || hasStaffPerm('remotePhoneCommands') || hasStaffPerm('pairDisconnectPhone') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'remotePhoneCommands') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'pairDisconnectPhone');
       allow create, update: if isValidId(commandId) && isBackendService();
       allow delete: if false;
     }
@@ -1099,12 +1241,18 @@ service cloud.firestore {
     // Campaigns: strict owner/admin/permitted staff read, backend-only transactional writes (wallet & schedule safety)
     match /campaigns/{campaignId} {
       allow get: if isValidId(campaignId) && isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService() ||
-        hasStaffPerm('campaignApproval') || hasStaffPerm('viewReports')
+        existing().userId == request.auth.uid || isBackendService() ||
+        ((isAdmin() || hasStaffPerm('campaignApproval') || hasStaffPerm('viewReports')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'campaignApproval') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewReports')
       );
       allow list: if isSignedIn() && (
         existing().userId == request.auth.uid || isAdmin() || isBackendService() ||
-        hasStaffPerm('campaignApproval') || hasStaffPerm('viewReports')
+        hasStaffPerm('campaignApproval') || hasStaffPerm('viewReports') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'campaignApproval') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewReports')
       );
       allow create, update: if isValidId(campaignId) && isBackendService();
       allow delete: if false;
@@ -1113,11 +1261,19 @@ service cloud.firestore {
     // Owner proactive alerts + configurable thresholds
     match /ownerAlerts/{alertId} {
       allow get: if isValidId(alertId) && (
-        isAdmin() || isBackendService() ||
-        hasStaffPerm('viewDashboard') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('campaignApproval')
+        isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewDashboard') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('campaignApproval')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'campaignApproval')
       );
       allow list: if isAdmin() || isBackendService() ||
-        hasStaffPerm('viewDashboard') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('campaignApproval');
+        hasStaffPerm('viewDashboard') || hasStaffPerm('viewGatewayPhones') || hasStaffPerm('campaignApproval') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewDashboard') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'campaignApproval');
       allow create, update: if isValidId(alertId) && isBackendService();
       allow delete: if false;
     }
@@ -1131,8 +1287,12 @@ service cloud.firestore {
 
     // Unified immutable Admin Audit Log
     match /adminAudits/{auditId} {
-      allow get: if isValidId(auditId) && (isAdmin() || isBackendService());
-      allow list: if isAdmin() || isBackendService();
+      allow get: if isValidId(auditId) && (
+        isBackendService() ||
+        (isAdmin() && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing()))
+      );
+      allow list: if isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(existing()));
       allow create: if isValidId(auditId) && isBackendService();
       allow update, delete: if false;
     }
@@ -1160,26 +1320,39 @@ service cloud.firestore {
     // Per-Customer Abuse Limits & Suspension State
     match /customerAbuseLimits/{userId} {
       allow get: if isValidId(userId) && (
-        isOwner(userId) || isAdmin() || isBackendService() ||
-        hasStaffPerm('viewCustomers') || hasStaffPerm('manageBlockedWordsOptOut')
+        isOwner(userId) || isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewCustomers') || hasStaffPerm('manageBlockedWordsOptOut')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewCustomers') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'manageBlockedWordsOptOut')
       );
       allow list: if isAdmin() || isBackendService() ||
-        hasStaffPerm('viewCustomers') || hasStaffPerm('manageBlockedWordsOptOut');
+        hasStaffPerm('viewCustomers') || hasStaffPerm('manageBlockedWordsOptOut') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewCustomers') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'manageBlockedWordsOptOut');
       allow create, update: if isValidId(userId) && isBackendService();
       allow delete: if false;
     }
 
     // Global Complaint-Based Opt-Out List (Admin, backend, or permitted staff ONLY — never customer readable)
     match /globalOptOuts/{entryId} {
-      allow get: if isValidId(entryId) && (isAdmin() || isBackendService() || hasStaffPerm('manageBlockedWordsOptOut'));
-      allow list: if isAdmin() || isBackendService() || hasStaffPerm('manageBlockedWordsOptOut');
+      allow get: if isValidId(entryId) && (
+        isBackendService() ||
+        ((isAdmin() || hasStaffPerm('manageBlockedWordsOptOut')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'manageBlockedWordsOptOut')
+      );
+      allow list: if isAdmin() || isBackendService() || hasStaffPerm('manageBlockedWordsOptOut') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'manageBlockedWordsOptOut');
       allow create, update, delete: if isValidId(entryId) && isBackendService();
     }
 
     // Per-Customer Notifications (owner read & mark-read; backend creates)
     match /customerNotifications/{notificationId} {
       allow get: if isValidId(notificationId) && isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService()
+        existing().userId == request.auth.uid || (isAdmin() && docTenantId(existing()) == null) || isBackendService()
       );
       allow list: if isSignedIn() && (
         existing().userId == request.auth.uid || isAdmin() || isBackendService()
@@ -1197,13 +1370,18 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Support Tickets (strict per-customer isolation; backend handles creation/replies/reopen rules)
+    // Support Tickets (strict per-customer & per-tenant isolation; backend handles creation/replies/reopen rules)
     match /supportTickets/{ticketId} {
       allow get: if isValidId(ticketId) && isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService() || hasStaffPerm('replySupportTickets')
+        existing().userId == request.auth.uid || isBackendService() ||
+        ((isAdmin() || hasStaffPerm('replySupportTickets')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'replySupportTickets')
       );
       allow list: if isSignedIn() && (
-        existing().userId == request.auth.uid || isAdmin() || isBackendService() || hasStaffPerm('replySupportTickets')
+        existing().userId == request.auth.uid || isAdmin() || isBackendService() || hasStaffPerm('replySupportTickets') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'replySupportTickets')
       );
       allow create, update: if isValidId(ticketId) && isBackendService();
       allow delete: if false;
@@ -1211,25 +1389,34 @@ service cloud.firestore {
       match /messages/{messageId} {
         allow get: if isValidId(ticketId) && isValidId(messageId) && isSignedIn() && (
           get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.userId == request.auth.uid ||
-          isAdmin() ||
           isBackendService() ||
-          hasStaffPerm('replySupportTickets')
+          ((isAdmin() || hasStaffPerm('replySupportTickets')) && docTenantId(get(/databases/$(database)/documents/supportTickets/$(ticketId)).data) == null) ||
+          isTenantAdminFor(docTenantId(get(/databases/$(database)/documents/supportTickets/$(ticketId)).data)) ||
+          isTenantStaffWithPerm(docTenantId(get(/databases/$(database)/documents/supportTickets/$(ticketId)).data), 'replySupportTickets')
         );
         allow list: if isValidId(ticketId) && isSignedIn() && (
           get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.userId == request.auth.uid ||
-          isAdmin() ||
           isBackendService() ||
-          hasStaffPerm('replySupportTickets')
+          ((isAdmin() || hasStaffPerm('replySupportTickets')) && docTenantId(get(/databases/$(database)/documents/supportTickets/$(ticketId)).data) == null) ||
+          isTenantAdminFor(docTenantId(get(/databases/$(database)/documents/supportTickets/$(ticketId)).data)) ||
+          isTenantStaffWithPerm(docTenantId(get(/databases/$(database)/documents/supportTickets/$(ticketId)).data), 'replySupportTickets')
         );
         allow create: if isValidId(ticketId) && isValidId(messageId) && isBackendService();
         allow update, delete: if false;
       }
     }
 
-    // Support Internal Notes (Admin, backend, or support staff ONLY — strictly isolated from customers!)
+    // Support Internal Notes (Admin/Tenant Admin or support staff ONLY — strictly isolated from customers!)
     match /supportInternalNotes/{noteId} {
-      allow get: if isValidId(noteId) && (isAdmin() || isBackendService() || hasStaffPerm('replySupportTickets'));
-      allow list: if isAdmin() || isBackendService() || hasStaffPerm('replySupportTickets');
+      allow get: if isValidId(noteId) && (
+        isBackendService() ||
+        ((isAdmin() || hasStaffPerm('replySupportTickets')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'replySupportTickets')
+      );
+      allow list: if isAdmin() || isBackendService() || hasStaffPerm('replySupportTickets') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'replySupportTickets');
       allow create, update, delete: if isValidId(noteId) && isBackendService();
     }
 
@@ -1237,10 +1424,14 @@ service cloud.firestore {
     // 18. Prompt 09: Admin Staff Accounts, Single-Use Invites & Pending Phone Bundles
     // =========================================================================
 
-    // Admin Staff Accounts (Owner + Backend full; staff can only read their own doc)
+    // Admin Staff Accounts (Owner/Tenant Owner + Backend full; staff can only read their own doc)
     match /adminStaff/{staffId} {
-      allow get: if isValidId(staffId) && (isAdmin() || isBackendService() || isOwner(staffId));
-      allow list: if isAdmin() || isBackendService();
+      allow get: if isValidId(staffId) && (
+        isBackendService() || isOwner(staffId) ||
+        (isAdmin() && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing()))
+      );
+      allow list: if isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(existing()));
       allow create, update, delete: if isValidId(staffId) && isBackendService();
     }
 
@@ -1252,11 +1443,17 @@ service cloud.firestore {
     // Phone-Reported SIM Bundles awaiting confirmation before entering simStock
     match /pendingPhoneBundles/{bundleId} {
       allow get: if isValidId(bundleId) && (
-        isAdmin() || isBackendService() ||
-        hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones')
+        isBackendService() ||
+        ((isAdmin() || hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones')) && docTenantId(existing()) == null) ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones')
       );
       allow list: if isAdmin() || isBackendService() ||
-        hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones');
+        hasStaffPerm('viewProfitCost') || hasStaffPerm('viewGatewayPhones') ||
+        isTenantAdminFor(docTenantId(existing())) ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewProfitCost') ||
+        isTenantStaffWithPerm(docTenantId(existing()), 'viewGatewayPhones');
       allow create, update, delete: if isValidId(bundleId) && isBackendService();
     }
 
@@ -1403,6 +1600,44 @@ service cloud.firestore {
       allow list: if false;
       allow create, update: if isBackendService();
       allow delete: if false;
+    }
+
+    // =========================================================================
+    // 22. Prompt 13: Provider Tenants, Tenant Admins, Settings & Licence Payments
+    // =========================================================================
+
+    match /tenants/{tenantId} {
+      allow get: if isValidId(tenantId) && (
+        isAdmin() || isBackendService() || isTenantAdminFor(tenantId)
+      );
+      allow list: if isAdmin() || isBackendService();
+      allow create, update, delete: if isValidId(tenantId) && isBackendService();
+    }
+
+    match /tenantAdmins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create, update, delete: if isValidId(uid) && isBackendService();
+    }
+
+    match /tenantSettings/{settingId} {
+      allow get: if isValidId(settingId) && (
+        isBackendService() ||
+        (
+          'tenantId' in existing() &&
+          (isTenantAdminFor(existing().tenantId) || isTenantStaffWithPerm(existing().tenantId, 'viewDashboard'))
+        )
+      );
+      allow list: if isBackendService();
+      allow create, update, delete: if isValidId(settingId) && isBackendService();
+    }
+
+    match /licencePayments/{paymentId} {
+      allow get: if isValidId(paymentId) && (
+        isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(existing()))
+      );
+      allow list: if isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(existing()));
+      allow create, update, delete: if isValidId(paymentId) && isBackendService();
     }
   }
 }

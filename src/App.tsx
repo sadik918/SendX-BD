@@ -16,6 +16,7 @@ import { OfflineProvider } from './components/OfflineContext';
 import { PreferencesProvider, usePreferences } from './components/PreferencesContext';
 import { PublicRechargePage } from './components/PublicRechargePage';
 import { PublicStatusPage } from './components/PublicStatusPage';
+import { TenantSetupWizardPage } from './components/TenantSetupWizardPage';
 import { TotpChallengeScreen } from './components/TotpChallengeScreen';
 import { AdminAuthPage, AdminRejectedScreen } from './components/admin/AdminAuthPage';
 import { AdminInviteAcceptPage } from './components/admin/AdminInviteAcceptPage';
@@ -42,6 +43,11 @@ import {
   setStoredSessionId,
   subscribeMaintenanceSettings,
 } from './services/prompt11Service';
+import {
+  fetchPublicTenantContextApi,
+  setActiveTenantRequestContext,
+  type PublicTenantContextResponse,
+} from './services/prompt13Service';
 import type {
   BrandingSettings,
   EditionSettings,
@@ -54,6 +60,7 @@ import type {
 import {
   buildAdminTabPath,
   buildMerchantTabPath,
+  buildTenantPrefixedPath,
   isEmailInSuperAdminList,
   isSafePortalRedirectPath,
   resolvePortalFromLocation,
@@ -89,7 +96,6 @@ interface SendXAppProps {
 }
 
 function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
-  const { branding, edition } = useBrand();
   const { effectiveTheme, language, tr } = usePreferences();
 
   const [locationState, setLocationState] = useState(() => ({
@@ -123,67 +129,12 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
   }, []);
 
   const resolved = resolvePortalFromLocation(locationState.pathname, locationState.search);
+  const urlTenantSlug = resolved.tenantSlug;
 
-  // Sync dynamic brand CSS tokens for BOTH light & dark themes + SEO metadata
-  useEffect(() => {
-    applyBrandCssVariables(branding, effectiveTheme);
-    const resolvedTitle =
-      branding.seoTitle?.trim() ||
-      (language === 'en'
-        ? `${branding.brandName} — Bulk SMS & OTP Gateway for Bangladesh`
-        : `${branding.brandName} — বাংলাদেশের Bulk SMS ও OTP গেটওয়ে`);
-    const resolvedDesc =
-      branding.seoDescription?.trim() ||
-      (language === 'en'
-        ? `${branding.brandName} — Bulk SMS & OTP API gateway platform for Bangladeshi businesses and websites.`
-        : `${branding.brandName} — বাংলাদেশের ব্যবসা ও ওয়েবসাইটের জন্য Bulk SMS ও OTP API গেটওয়ে প্ল্যাটফর্ম।`);
-    document.title = resolvedTitle;
-    upsertMetaTag('name', 'description', resolvedDesc);
-    upsertMetaTag('property', 'og:title', resolvedTitle);
-    upsertMetaTag('property', 'og:description', resolvedDesc);
-    if (branding.ogImageUrl?.trim()) {
-      upsertMetaTag('property', 'og:image', branding.ogImageUrl.trim());
-    }
-  }, [branding, effectiveTheme, language]);
-
-  // Keep <link rel="manifest"> and apple-mobile-web-app-title synced to active portal + language
-  useEffect(() => {
-    const manifestPath =
-      resolved.portal === 'admin'
-        ? `/manifest-admin.webmanifest?lang=${language}`
-        : resolved.portal === 'merchant'
-          ? `/manifest-merchant.webmanifest?lang=${language}`
-          : `/manifest-public.webmanifest?lang=${language}`;
-
-    let linkEl = document.getElementById('app-manifest-link') as HTMLLinkElement | null;
-    if (!linkEl) {
-      linkEl = document.head.querySelector('link[rel="manifest"]') as HTMLLinkElement | null;
-    }
-    if (!linkEl) {
-      linkEl = document.createElement('link');
-      linkEl.id = 'app-manifest-link';
-      linkEl.rel = 'manifest';
-      document.head.appendChild(linkEl);
-    }
-    if (linkEl.getAttribute('href') !== manifestPath) {
-      linkEl.setAttribute('href', manifestPath);
-    }
-
-    const appTitle =
-      resolved.portal === 'admin'
-        ? `${branding.brandName} Admin`
-        : branding.brandName;
-    upsertMetaTag('name', 'apple-mobile-web-app-title', appTitle);
-  }, [resolved.portal, language, branding.brandName]);
-
-  // Dynamic noindex meta tag whenever inside /admin portal
-  useEffect(() => {
-    if (resolved.portal === 'admin') {
-      upsertMetaTag('name', 'robots', 'noindex, nofollow');
-    } else {
-      removeMetaTag('name', 'robots');
-    }
-  }, [resolved.portal]);
+  const [branding, setBranding] = useState<BrandingSettings>(DEFAULT_BRANDING_SETTINGS);
+  const [edition, setEdition] = useState<EditionSettings>(DEFAULT_EDITION_SETTINGS);
+  const [tenantCtx, setTenantCtx] = useState<PublicTenantContextResponse | null>(null);
+  const [tenantCtxLoading, setTenantCtxLoading] = useState<boolean>(Boolean(urlTenantSlug));
 
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
@@ -212,39 +163,214 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
     ...DEFAULT_MAINTENANCE_SETTINGS,
   });
 
-  // Public subscriptions
+  // Resolve tenant context by /t/:slug or custom domain host
   useEffect(() => {
-    const unsubPlans = subscribePlans(
-      (items) => {
-        setPlans(items);
-        setPlansError(null);
-        setPlansLoading(false);
-      },
-      (err) => {
-        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-        const code =
-          typeof err === 'object' && err && 'code' in err
-            ? String((err as { code?: unknown }).code ?? '').toLowerCase()
-            : '';
-        setPlans([]);
-        setPlansError(
-          code.includes('permission-denied') || msg.includes('missing or insufficient permissions')
-            ? 'permission-denied'
-            : 'unavailable'
-        );
-        setPlansLoading(false);
-      }
-    );
-    const unsubPublic = subscribePublicSettings(setPublicSettings);
-    const unsubCms = subscribePublicSiteContent(setPublicSiteContent);
-    const unsubMaint = subscribeMaintenanceSettings(setMaintenance);
+    let cancelled = false;
+    setTenantCtxLoading(true);
+    setActiveTenantRequestContext({
+      tenantId: null,
+      tenantSlug: urlTenantSlug,
+    });
+
+    void fetchPublicTenantContextApi({ tenantSlug: urlTenantSlug })
+      .then((ctx) => {
+        if (cancelled) return;
+        setTenantCtx(ctx);
+        setActiveTenantRequestContext({
+          tenantId: ctx.tenantId ?? null,
+          tenantSlug: urlTenantSlug ?? ctx.tenantSlug ?? null,
+        });
+        if (ctx.isTenant && ctx.tenantId) {
+          if (ctx.branding) {
+            setBranding({
+              ...DEFAULT_BRANDING_SETTINGS,
+              ...ctx.branding,
+              logoUrl: ctx.branding.logoUrl ?? null,
+              logoSavedAt: null,
+              updatedAt: null,
+            });
+          }
+          if (ctx.edition) {
+            setEdition({
+              mode: ctx.edition === 'single_user' ? 'single_user' : 'provider',
+              ownerUid: null,
+              updatedBy: null,
+              updatedAt: null,
+            });
+          }
+          if (ctx.publicSettings) {
+            setPublicSettings(ctx.publicSettings);
+          }
+          if (ctx.publicSite) {
+            setPublicSiteContent({
+              ...ctx.publicSite,
+              updatedAt: null,
+            });
+          }
+          if (ctx.maintenance) {
+            setMaintenance({
+              ...ctx.maintenance,
+              updatedAt: null,
+            });
+          }
+          if (Array.isArray(ctx.plans)) {
+            setPlans(ctx.plans);
+            setPlansError(null);
+            setPlansLoading(false);
+          }
+        } else if (!urlTenantSlug) {
+          setBranding(DEFAULT_BRANDING_SETTINGS);
+          setEdition(DEFAULT_EDITION_SETTINGS);
+        }
+        setTenantCtxLoading(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setTenantCtx(null);
+        setTenantCtxLoading(false);
+      });
+
     return () => {
-      unsubPlans();
-      unsubPublic();
-      unsubCms();
-      unsubMaint();
+      cancelled = true;
     };
-  }, []);
+  }, [urlTenantSlug]);
+
+  const resolvedTenantId = tenantCtx?.tenantId ?? null;
+  const effectiveTenantId = resolvedTenantId ?? portalSession?.tenantId ?? null;
+  const effectiveTenantSlugHeader =
+    urlTenantSlug ?? tenantCtx?.tenantSlug ?? portalSession?.tenantSlug ?? null;
+
+  // Keep global API client tenant headers synchronously aligned
+  setActiveTenantRequestContext({
+    tenantId: effectiveTenantId,
+    tenantSlug: effectiveTenantSlugHeader,
+  });
+
+  // Sync dynamic brand CSS tokens for BOTH light & dark themes + SEO metadata
+  useEffect(() => {
+    applyBrandCssVariables(branding, effectiveTheme);
+    const resolvedTitle =
+      branding.seoTitle?.trim() ||
+      (language === 'en'
+        ? `${branding.brandName} — Bulk SMS & OTP Gateway for Bangladesh`
+        : `${branding.brandName} — বাংলাদেশের Bulk SMS ও OTP গেটওয়ে`);
+    const resolvedDesc =
+      branding.seoDescription?.trim() ||
+      (language === 'en'
+        ? `${branding.brandName} — Bulk SMS & OTP API gateway platform for Bangladeshi businesses and websites.`
+        : `${branding.brandName} — বাংলাদেশের ব্যবসা ও ওয়েবসাইটের জন্য Bulk SMS ও OTP API গেটওয়ে প্ল্যাটফর্ম।`);
+    document.title = resolvedTitle;
+    upsertMetaTag('name', 'description', resolvedDesc);
+    upsertMetaTag('property', 'og:title', resolvedTitle);
+    upsertMetaTag('property', 'og:description', resolvedDesc);
+    if (branding.ogImageUrl?.trim()) {
+      upsertMetaTag('property', 'og:image', branding.ogImageUrl.trim());
+    }
+  }, [branding, effectiveTheme, language]);
+
+  // Keep <link rel="manifest"> and apple-mobile-web-app-title synced to active portal + language + tenant
+  useEffect(() => {
+    const tenantQs = effectiveTenantSlugHeader
+      ? `&tenant=${encodeURIComponent(effectiveTenantSlugHeader)}`
+      : '';
+    const manifestPath =
+      resolved.portal === 'admin'
+        ? `/manifest-admin.webmanifest?lang=${language}${tenantQs}`
+        : resolved.portal === 'merchant'
+          ? `/manifest-merchant.webmanifest?lang=${language}${tenantQs}`
+          : `/manifest-public.webmanifest?lang=${language}${tenantQs}`;
+
+    let linkEl = document.getElementById('app-manifest-link') as HTMLLinkElement | null;
+    if (!linkEl) {
+      linkEl = document.head.querySelector('link[rel="manifest"]') as HTMLLinkElement | null;
+    }
+    if (!linkEl) {
+      linkEl = document.createElement('link');
+      linkEl.id = 'app-manifest-link';
+      linkEl.rel = 'manifest';
+      document.head.appendChild(linkEl);
+    }
+    if (linkEl.getAttribute('href') !== manifestPath) {
+      linkEl.setAttribute('href', manifestPath);
+    }
+
+    const appTitle =
+      resolved.portal === 'admin'
+        ? `${branding.brandName} Admin`
+        : branding.brandName;
+    upsertMetaTag('name', 'apple-mobile-web-app-title', appTitle);
+  }, [resolved.portal, language, branding.brandName, effectiveTenantSlugHeader]);
+
+  // Dynamic noindex meta tag whenever inside /admin portal
+  useEffect(() => {
+    if (resolved.portal === 'admin') {
+      upsertMetaTag('name', 'robots', 'noindex, nofollow');
+    } else {
+      removeMetaTag('name', 'robots');
+    }
+  }, [resolved.portal]);
+
+  // Public plans + scoped settings subscriptions (platform reads settings/*, tenant admins live-read tenantSettings/*)
+  useEffect(() => {
+    if (tenantCtxLoading || tenantCtx?.notFoundSlug) return;
+
+    const unsubs: Array<() => void> = [];
+    unsubs.push(
+      subscribePlans(
+        (items) => {
+          setPlans(items);
+          setPlansError(null);
+          setPlansLoading(false);
+        },
+        (err) => {
+          const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+          const code =
+            typeof err === 'object' && err && 'code' in err
+              ? String((err as { code?: unknown }).code ?? '').toLowerCase()
+              : '';
+          setPlans([]);
+          setPlansError(
+            code.includes('permission-denied') || msg.includes('missing or insufficient permissions')
+              ? 'permission-denied'
+              : 'unavailable'
+          );
+          setPlansLoading(false);
+        },
+        resolvedTenantId
+      )
+    );
+
+    const isVerifiedTenantAdmin =
+      Boolean(resolvedTenantId) &&
+      Boolean(portalSession?.adminAllowed) &&
+      portalSession?.tenantId === resolvedTenantId;
+
+    if (!resolvedTenantId || isVerifiedTenantAdmin) {
+      unsubs.push(
+        subscribeBrandingSettings(setBranding, resolvedTenantId),
+        subscribeEditionSettings(setEdition, resolvedTenantId),
+        subscribePublicSettings(setPublicSettings, resolvedTenantId),
+        subscribePublicSiteContent(setPublicSiteContent, resolvedTenantId),
+        subscribeMaintenanceSettings(setMaintenance, resolvedTenantId)
+      );
+    }
+
+    return () => {
+      for (const unsub of unsubs) {
+        try {
+          unsub();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [
+    tenantCtxLoading,
+    tenantCtx?.notFoundSlug,
+    resolvedTenantId,
+    portalSession?.adminAllowed,
+    portalSession?.tenantId,
+  ]);
 
   // Reset auth-scoped state on sign-out
   useEffect(() => {
@@ -263,28 +389,34 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
   // Signed-out deep-link capture & redirect to portal login route
   useEffect(() => {
-    if (!authReady || firebaseUser) return;
+    if (!authReady || firebaseUser || tenantCtxLoading || tenantCtx?.notFoundSlug) return;
+
+    const baseAdminPath = buildTenantPrefixedPath('/admin', urlTenantSlug);
+    const baseMerchantPath = buildTenantPrefixedPath('/login', urlTenantSlug);
 
     if (resolved.portal === 'admin' && !resolved.adminInviteToken) {
-      const cleanPath = locationState.pathname.replace(/\/+$/, '') || '/admin';
-      if (cleanPath !== '/admin') {
+      const cleanPath = locationState.pathname.replace(/\/+$/, '') || '/';
+      if (cleanPath !== baseAdminPath) {
         if (isSafePortalRedirectPath(cleanPath, 'admin')) {
           sessionStorage.setItem(ADMIN_NEXT_KEY, cleanPath);
         }
-        navigateTo('/admin', true);
+        navigateTo(baseAdminPath, true);
       }
     } else if (resolved.portal === 'merchant') {
-      const cleanPath = locationState.pathname.replace(/\/+$/, '') || '/login';
-      if (cleanPath !== '/login') {
+      const cleanPath = locationState.pathname.replace(/\/+$/, '') || '/';
+      if (cleanPath !== baseMerchantPath) {
         if (isSafePortalRedirectPath(cleanPath, 'merchant')) {
           sessionStorage.setItem(MERCHANT_NEXT_KEY, cleanPath + locationState.search);
         }
-        navigateTo('/login', true);
+        navigateTo(baseMerchantPath, true);
       }
     }
   }, [
     authReady,
     firebaseUser,
+    tenantCtxLoading,
+    tenantCtx?.notFoundSlug,
+    urlTenantSlug,
     resolved.portal,
     resolved.adminInviteToken,
     locationState.pathname,
@@ -305,8 +437,8 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
   // Strict server-side portal gate verification (Zero-flash before mounting either shell)
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
-    if (resolved.adminInviteToken) return;
+    if (!authReady || !firebaseUser || tenantCtxLoading || tenantCtx?.notFoundSlug) return;
+    if (resolved.adminInviteToken || resolved.portal === 'setup') return;
 
     let cancelled = false;
     setVerifyState('checking');
@@ -316,7 +448,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
       try {
         const shouldBootstrap =
           resolved.portal === 'merchant' ||
-          isEmailInSuperAdminList(firebaseUser.email, SUPER_ADMIN_EMAILS);
+          (!resolvedTenantId && isEmailInSuperAdminList(firebaseUser.email, SUPER_ADMIN_EMAILS));
 
         if (shouldBootstrap) {
           await ensureOrBootstrapUserProfile(firebaseUser);
@@ -359,7 +491,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
           }
 
           let needsTotp = Boolean(status.totpRequired);
-          const sessionKey = `admin:${firebaseUser.uid}`;
+          const sessionKey = `admin:${firebaseUser.uid}:${resolvedTenantId || 'platform'}`;
           if (registeredSessionKeyRef.current !== sessionKey) {
             registeredSessionKeyRef.current = sessionKey;
             try {
@@ -409,7 +541,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
           }
 
           let needsTotp = Boolean(status.totpRequired);
-          const sessionKey = `merchant:${firebaseUser.uid}`;
+          const sessionKey = `merchant:${firebaseUser.uid}:${resolvedTenantId || 'platform'}`;
           if (registeredSessionKeyRef.current !== sessionKey) {
             registeredSessionKeyRef.current = sessionKey;
             try {
@@ -435,7 +567,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
               navigateTo(savedNext, true);
             }
           } else if (resolved.authMode === 'login' && locationState.search.includes('mode=')) {
-            navigateTo('/login', true);
+            navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
           }
           return;
         }
@@ -462,7 +594,20 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
     return () => {
       cancelled = true;
     };
-  }, [authReady, firebaseUser, resolved.portal, resolved.adminInviteToken, navigateTo, language]);
+  }, [
+    authReady,
+    firebaseUser,
+    tenantCtxLoading,
+    tenantCtx?.notFoundSlug,
+    resolvedTenantId,
+    urlTenantSlug,
+    resolved.portal,
+    resolved.adminInviteToken,
+    resolved.authMode,
+    locationState.search,
+    navigateTo,
+    language,
+  ]);
 
   // Periodic active-session heartbeat to enforce idle timeouts & remote revocations
   useEffect(() => {
@@ -494,23 +639,111 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
     }
   }, [resolved.portal, adminRejectedReason, merchantExternalError]);
 
-  const scopeKey = `${resolved.portal}_${firebaseUser?.uid ?? 'anon'}`;
+  const scopeKey = `${effectiveTenantId || 'platform'}_${resolved.portal}_${firebaseUser?.uid ?? 'anon'}`;
+
+  const registrationBlockedReason =
+    tenantCtx?.isTenant && tenantCtx?.lifecycle && !tenantCtx.lifecycle.allowNewRegistrations
+      ? tenantCtx.lifecycle.bannerBn ||
+        tr(
+          'এই মুহূর্তে এই প্রোভাইডারে নতুন অ্যাকাউন্ট খোলা বন্ধ আছে।',
+          'New account registration is currently disabled for this provider.'
+        )
+      : null;
 
   const renderContent = () => {
+    if (tenantCtxLoading) {
+      return (
+        <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-[#FAF6F0] text-[#5A6A65]">
+          <BrandWordmark size="lg" />
+          <p className="text-sm font-medium">{tr('লোড হচ্ছে...', 'Loading...')}</p>
+        </div>
+      );
+    }
+
+    if (tenantCtx?.notFoundSlug) {
+      return (
+        <div
+          className="min-h-screen flex flex-col items-center justify-center gap-4 bg-[#FAF6F0] text-[#1A2421] px-4 text-center"
+          data-testid="tenant-not-found-page"
+        >
+          <BrandWordmark size="lg" />
+          <div className="card-surface p-6 max-w-md space-y-3 border border-[#E8E2D9]">
+            <h1 className="text-xl font-bold">
+              {tr('প্রোভাইডার সাইটটি পাওয়া যায়নি', 'Provider site not found')}
+            </h1>
+            <p className="text-sm text-[#5A6A65]">
+              {tr(
+                'এই লিংকটির কোনো সক্রিয় প্রোভাইডার অ্যাকাউন্ট নেই। সঠিক লিংক যাচাই করুন অথবা মূল সাইটে ফিরে যান।',
+                'No active provider exists at this link. Please check the URL or return to the main site.'
+              )}
+            </p>
+            <button
+              type="button"
+              onClick={() => navigateTo('/', true)}
+              className="min-h-[44px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer"
+            >
+              {tr('মূল পেজে যান', 'Go to Main Site')}
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    // 0. Guided Provider Setup Wizard (/setup/:token)
+    if (resolved.portal === 'setup' && resolved.setupToken) {
+      return <TenantSetupWizardPage token={resolved.setupToken} />;
+    }
+
+    // 0b. Unconfigured tenant Coming Soon gate (public & merchant routes only — admin & setup stay accessible)
+    if (tenantCtx?.isTenant && tenantCtx?.comingSoon && resolved.portal !== 'admin') {
+      return (
+        <div
+          className="min-h-screen flex flex-col items-center justify-center gap-4 bg-[#FAF6F0] text-[#1A2421] px-4 text-center"
+          data-testid="tenant-coming-soon-page"
+        >
+          <BrandWordmark size="lg" />
+          <div className="card-surface p-6 sm:p-8 max-w-md space-y-3 border border-[#E8E2D9]">
+            <h1 className="text-xl font-bold">
+              {tr('সাইটটি শীঘ্রই চালু হচ্ছে', 'Coming Soon')}
+            </h1>
+            <p className="text-sm text-[#5A6A65] leading-relaxed">
+              {tr(
+                `${branding.brandName} বর্তমানে প্রাথমিক সেটআপের অধীনে রয়েছে। সেটআপ সম্পন্ন হলেই এখানে সেবা শুরু হবে।`,
+                `${branding.brandName} is currently completing initial setup and will launch shortly.`
+              )}
+            </p>
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={() => navigateTo(buildTenantPrefixedPath('/admin', urlTenantSlug))}
+                className="min-h-[40px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#2A3A35] hover:bg-[#FAF6F0] cursor-pointer"
+              >
+                {tr('প্রোভাইডার অ্যাডমিন লগইন', 'Provider Admin Login')}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     // 1. Public Status Page (/status) & Developer Docs (/docs)
     if (resolved.portal === 'status') {
-      return <PublicStatusPage onNavigateHome={() => navigateTo('/')} />;
+      return (
+        <PublicStatusPage
+          onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
+        />
+      );
     }
 
     if (resolved.portal === 'docs') {
       return (
         <DeveloperDocsPage
-          onNavigateHome={() => navigateTo('/')}
+          onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
           onOpenPortal={(mode) => {
-            if (mode === 'register' && edition.mode !== 'single_user') {
-              navigateTo('/login?mode=register');
+            if (mode === 'register' && edition.mode !== 'single_user' && !registrationBlockedReason) {
+              navigateTo(buildTenantPrefixedPath('/login?mode=register', urlTenantSlug));
             } else {
-              navigateTo('/login');
+              navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug));
             }
           }}
         />
@@ -527,8 +760,8 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
       return (
         <AdminInviteAcceptPage
           token={resolved.adminInviteToken}
-          onAccepted={() => navigateTo('/admin', true)}
-          onGoToAdminLogin={() => navigateTo('/admin', true)}
+          onAccepted={() => navigateTo(buildTenantPrefixedPath('/admin', urlTenantSlug), true)}
+          onGoToAdminLogin={() => navigateTo(buildTenantPrefixedPath('/admin', urlTenantSlug), true)}
         />
       );
     }
@@ -572,7 +805,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             reasonBn={adminRejectedReason}
             onGoToMerchantLogin={() => {
               setAdminRejectedReason(null);
-              navigateTo('/login');
+              navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug));
             }}
           />
         );
@@ -585,7 +818,10 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             externalError={adminExternalError}
             onClearExternalError={() => setAdminExternalError(null)}
             onSyncModeUrl={(mode) => {
-              navigateTo(mode === 'reset' ? '/admin?mode=reset' : '/admin', true);
+              navigateTo(
+                buildTenantPrefixedPath(mode === 'reset' ? '/admin?mode=reset' : '/admin', urlTenantSlug),
+                true
+              );
             }}
           />
         );
@@ -601,7 +837,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
               onCancelSignOut={() => {
                 void logoutAccount().finally(() => {
                   setTotpChallengePortal(null);
-                  navigateTo('/admin', true);
+                  navigateTo(buildTenantPrefixedPath('/admin', urlTenantSlug), true);
                 });
               }}
             />
@@ -635,10 +871,10 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             initialTab={resolved.adminTab}
             loginSecurityNotice={loginSecurityNotice}
             onDismissLoginSecurityNotice={() => setLoginSecurityNotice(null)}
-            onNavigateTab={(tab: AdminTabId) => navigateTo(buildAdminTabPath(tab))}
+            onNavigateTab={(tab: AdminTabId) => navigateTo(buildAdminTabPath(tab, urlTenantSlug))}
             onAfterSignOut={() => {
               sessionStorage.removeItem(ADMIN_NEXT_KEY);
-              navigateTo('/admin', true);
+              navigateTo(buildTenantPrefixedPath('/admin', urlTenantSlug), true);
             }}
           />
         );
@@ -649,7 +885,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
           reasonBn="এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই"
           onGoToMerchantLogin={() => {
             setAdminRejectedReason(null);
-            navigateTo('/login');
+            navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug));
           }}
         />
       );
@@ -662,8 +898,9 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
           <MerchantAuthPage
             initialMode={resolved.authMode}
             externalError={merchantExternalError}
+            registrationBlockedReason={registrationBlockedReason}
             onClearExternalError={() => setMerchantExternalError(null)}
-            onNavigateHome={() => navigateTo('/')}
+            onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
             onSyncModeUrl={(mode) => {
               const target =
                 mode === 'register'
@@ -671,7 +908,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
                   : mode === 'reset'
                     ? '/login?mode=reset'
                     : '/login';
-              navigateTo(target, true);
+              navigateTo(buildTenantPrefixedPath(target, urlTenantSlug), true);
             }}
           />
         );
@@ -687,7 +924,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
               onCancelSignOut={() => {
                 void logoutAccount().finally(() => {
                   setTotpChallengePortal(null);
-                  navigateTo('/login', true);
+                  navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
                 });
               }}
             />
@@ -705,14 +942,14 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             initialTab={resolved.merchantTab}
             initialApiSubTab={resolved.merchantApiSubTab}
             onNavigateTab={(tab: MerchantTabId) => {
-              const next = buildMerchantTabPath(tab);
+              const next = buildMerchantTabPath(tab, urlTenantSlug);
               const search = resolved.paymentReturnRef ? locationState.search : '';
               navigateTo(next + search);
             }}
-            onBackHome={() => navigateTo('/')}
+            onBackHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
             onAfterSignOut={() => {
               sessionStorage.removeItem(MERCHANT_NEXT_KEY);
-              navigateTo('/login', true);
+              navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
             }}
           />
         );
@@ -722,10 +959,14 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         <MerchantAuthPage
           initialMode="login"
           externalError={merchantExternalError}
+          registrationBlockedReason={registrationBlockedReason}
           onClearExternalError={() => setMerchantExternalError(null)}
-          onNavigateHome={() => navigateTo('/')}
+          onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
           onSyncModeUrl={(mode) =>
-            navigateTo(mode === 'reset' ? '/login?mode=reset' : '/login', true)
+            navigateTo(
+              buildTenantPrefixedPath(mode === 'reset' ? '/login?mode=reset' : '/login', urlTenantSlug),
+              true
+            )
           }
         />
       );
@@ -743,38 +984,44 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         currentUser={userProfile}
         initialLegalDoc={resolved.legalDoc}
         onOpenAuth={(mode) => {
-          if (mode === 'register' && edition.mode !== 'single_user') {
-            navigateTo('/login?mode=register');
+          if (mode === 'register' && edition.mode !== 'single_user' && !registrationBlockedReason) {
+            navigateTo(buildTenantPrefixedPath('/login?mode=register', urlTenantSlug));
           } else {
-            navigateTo('/login');
+            navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug));
           }
         }}
-        onEnterPanel={() => navigateTo('/login')}
-        onNavigateStatus={() => navigateTo('/status')}
-        onNavigateDocs={() => navigateTo('/docs')}
+        onEnterPanel={() => navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug))}
+        onNavigateStatus={() => navigateTo(buildTenantPrefixedPath('/status', urlTenantSlug))}
+        onNavigateDocs={() => navigateTo(buildTenantPrefixedPath('/docs', urlTenantSlug))}
       />
     );
   };
 
-  return <OfflineProvider scopeKey={scopeKey}>{renderContent()}</OfflineProvider>;
+  return (
+    <BrandContext.Provider
+      value={{
+        branding,
+        edition,
+        tenantId: effectiveTenantId,
+        tenantSlug: urlTenantSlug,
+        isTenant: Boolean(effectiveTenantId),
+      }}
+    >
+      <OfflineProvider scopeKey={scopeKey}>{renderContent()}</OfflineProvider>
+    </BrandContext.Provider>
+  );
 }
 
 export default function App() {
-  const [branding, setBranding] = useState<BrandingSettings>(DEFAULT_BRANDING_SETTINGS);
-  const [edition, setEdition] = useState<EditionSettings>(DEFAULT_EDITION_SETTINGS);
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
 
   useEffect(() => {
-    const unsubBrand = subscribeBrandingSettings(setBranding);
-    const unsubEdition = subscribeEditionSettings(setEdition);
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
       setFirebaseUser(fbUser);
       setAuthReady(true);
     });
     return () => {
-      unsubBrand();
-      unsubEdition();
       unsubAuth();
     };
   }, []);
@@ -792,9 +1039,7 @@ export default function App() {
   return (
     <ErrorBoundary>
       <PreferencesProvider uid={firebaseUser?.uid ?? null}>
-        <BrandContext.Provider value={{ branding, edition }}>
-          <SendXApp authReady={authReady} firebaseUser={firebaseUser} />
-        </BrandContext.Provider>
+        <SendXApp authReady={authReady} firebaseUser={firebaseUser} />
       </PreferencesProvider>
     </ErrorBoundary>
   );

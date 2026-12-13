@@ -20,6 +20,7 @@ import type {
   PublicSiteContent,
   UserProfile,
 } from '../types/models';
+import { buildTenantPrefixedPath } from '../utils/portalRules';
 import { formatNumber } from '../utils/smsUtils';
 import { useBrand } from './BrandContext';
 import { BrandWordmark } from './BrandWordmark';
@@ -58,7 +59,7 @@ export function LandingPage({
   onNavigateStatus,
   onNavigateDocs,
 }: LandingPageProps) {
-  const { branding, edition } = useBrand();
+  const { branding, edition, tenantSlug } = useBrand();
   const { language, tr } = usePreferences();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [openFaqId, setOpenFaqId] = useState<string | null>(
@@ -70,10 +71,14 @@ export function LandingPage({
     setActiveLegalDoc(initialLegalDoc);
   }, [initialLegalDoc]);
 
+  const docsHref = buildTenantPrefixedPath('/docs', tenantSlug);
+  const statusHref = buildTenantPrefixedPath('/status', tenantSlug);
+  const homeHref = buildTenantPrefixedPath('/', tenantSlug);
+
   const openLegalModal = (docType: LegalDocType) => {
     setActiveLegalDoc(docType);
     try {
-      window.history.pushState({}, '', `/${docType}`);
+      window.history.pushState({}, '', buildTenantPrefixedPath(`/${docType}`, tenantSlug));
     } catch {
       // ignore
     }
@@ -81,9 +86,9 @@ export function LandingPage({
 
   const closeLegalModal = () => {
     setActiveLegalDoc(null);
-    if (/^\/(terms|privacy|refund)\/?$/.test(window.location.pathname)) {
+    if (/(^|\/)(terms|privacy|refund)\/?$/.test(window.location.pathname)) {
       try {
-        window.history.pushState({}, '', '/');
+        window.history.pushState({}, '', homeHref);
       } catch {
         // ignore
       }
@@ -161,7 +166,7 @@ export function LandingPage({
               জিজ্ঞাসা
             </a>
             <a
-              href="/docs"
+              href={docsHref}
               onClick={(e) => {
                 if (onNavigateDocs) {
                   e.preventDefault();
@@ -251,7 +256,7 @@ export function LandingPage({
               জিজ্ঞাসা
             </a>
             <a
-              href="/docs"
+              href={docsHref}
               onClick={(e) => {
                 if (onNavigateDocs) {
                   e.preventDefault();
@@ -626,7 +631,7 @@ export function LandingPage({
                 রিফান্ড নীতি
               </button>
               <a
-                href="/status"
+                href={statusHref}
                 onClick={(e) => {
                   if (onNavigateStatus) {
                     e.preventDefault();
@@ -639,7 +644,7 @@ export function LandingPage({
                 {tr('সিস্টেম স্ট্যাটাস', 'System Status')}
               </a>
               <a
-                href="/docs"
+                href={docsHref}
                 onClick={(e) => {
                   if (onNavigateDocs) {
                     e.preventDefault();

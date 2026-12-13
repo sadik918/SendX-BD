@@ -36,7 +36,7 @@ import {
   SUPER_ADMIN_EMAILS,
   type BdOperator,
 } from '../config/appConfig';
-import { isEmailInSuperAdminList } from '../utils/portalRules';
+import { buildTenantPrefixedPath, isEmailInSuperAdminList } from '../utils/portalRules';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import type {
   AdminAuditCategory,
@@ -111,6 +111,11 @@ import {
   validateBdPhone,
 } from '../utils/smsUtils';
 
+import {
+  getActiveTenantRequestContext,
+  getTenantRequestHeaders,
+} from './prompt13Service';
+
 function createRandomDocId(prefix: string): string {
   const bytes = new Uint8Array(10);
   crypto.getRandomValues(bytes);
@@ -118,6 +123,34 @@ function createRandomDocId(prefix: string): string {
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
   return `${prefix}_${hex}`;
+}
+
+async function tenantFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const mergedHeaders: Record<string, string> = { ...getTenantRequestHeaders() };
+  if (init.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((v, k) => {
+        mergedHeaders[k] = v;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (const [k, v] of init.headers) {
+        mergedHeaders[k] = v;
+      }
+    } else {
+      Object.assign(mergedHeaders, init.headers);
+    }
+  }
+  return fetch(input, { ...init, headers: mergedHeaders });
+}
+
+function getTsMs(val: unknown): number {
+  if (val && typeof val === 'object' && 'toMillis' in val) {
+    const fn = (val as { toMillis?: unknown }).toMillis;
+    if (typeof fn === 'function') {
+      return Number(fn.call(val)) || 0;
+    }
+  }
+  return 0;
 }
 
 export async function ensureOrBootstrapUserProfile(
@@ -135,11 +168,13 @@ export async function ensureOrBootstrapUserProfile(
   const cleanName = (fallbackName || fbUser.displayName || cleanEmail.split('@')[0] || 'ব্যবহারকারী')
     .trim()
     .slice(0, 100);
+  const { tenantId: activeTenantId } = getActiveTenantRequestContext();
 
   const isConfiguredOwner =
-    cleanEmail === OWNER_EMAIL.trim().toLowerCase() ||
-    (isEmailInSuperAdminList(cleanEmail, SUPER_ADMIN_EMAILS) &&
-      (cleanEmail !== PROJECT_OWNER_GOOGLE_EMAIL.trim().toLowerCase() || fbUser.emailVerified));
+    !activeTenantId &&
+    (cleanEmail === OWNER_EMAIL.trim().toLowerCase() ||
+      (isEmailInSuperAdminList(cleanEmail, SUPER_ADMIN_EMAILS) &&
+        (cleanEmail !== PROJECT_OWNER_GOOGLE_EMAIL.trim().toLowerCase() || fbUser.emailVerified)));
 
   let assignedRole: 'customer' | 'super_admin' = 'customer';
 
@@ -166,6 +201,7 @@ export async function ensureOrBootstrapUserProfile(
     totalCreditsGiven: 0,
     totalSent: 0,
     totalPending: 0,
+    ...(activeTenantId ? { tenantId: activeTenantId } : {}),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -211,15 +247,40 @@ export async function registerAccount(
     throw new Error('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
   }
 
-  // Respect Single-User mode cleanly before creating an Auth account
-  try {
-    const editionSnap = await getDoc(doc(db, 'settings', 'edition'));
-    if (editionSnap.exists() && editionSnap.data().mode === 'single_user') {
+  // Respect Single-User & Tenant lifecycle mode cleanly before creating an Auth account
+  const activeTenant = getActiveTenantRequestContext();
+  if (activeTenant.tenantId || activeTenant.tenantSlug) {
+    const qs = new URLSearchParams();
+    if (activeTenant.tenantSlug) qs.set('tenantSlug', activeTenant.tenantSlug);
+    else if (activeTenant.tenantId) qs.set('tenantId', activeTenant.tenantId);
+    const res = await tenantFetch(`/api/public/tenant-context?${qs.toString()}`);
+    if (!res.ok) {
+      throw new Error('এই প্রোভাইডার সাইটটি খুঁজে পাওয়া যায়নি।');
+    }
+    const ctx = (await res.json()) as {
+      comingSoon?: boolean;
+      edition?: string;
+      lifecycle?: { allowNewRegistrations?: boolean; bannerBn?: string | null };
+    };
+    if (ctx.comingSoon) {
+      throw new Error('এই প্রোভাইডার সাইটটি এখনো চালু হয়নি — এখন নতুন অ্যাকাউন্ট খোলা যাবে না।');
+    }
+    if (ctx.edition === 'single_user') {
       throw new Error('এই সিস্টেমটি Single-User মোডে চালু আছে — নতুন পাবলিক অ্যাকাউন্ট খোলা বন্ধ রয়েছে।');
     }
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('Single-User')) {
-      throw err;
+    if (ctx.lifecycle && ctx.lifecycle.allowNewRegistrations === false) {
+      throw new Error(ctx.lifecycle.bannerBn || 'এই মুহূর্তে নতুন অ্যাকাউন্ট খোলা বন্ধ আছে।');
+    }
+  } else {
+    try {
+      const editionSnap = await getDoc(doc(db, 'settings', 'edition'));
+      if (editionSnap.exists() && editionSnap.data().mode === 'single_user') {
+        throw new Error('এই সিস্টেমটি Single-User মোডে চালু আছে — নতুন পাবলিক অ্যাকাউন্ট খোলা বন্ধ রয়েছে।');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Single-User')) {
+        throw err;
+      }
     }
   }
 
@@ -272,7 +333,10 @@ export async function sendPortalPasswordResetEmail(
     throw new Error('সঠিক ইমেইল ঠিকানা লিখুন।');
   }
 
-  const returnPath = portal === 'admin' ? '/admin' : '/login';
+  const returnPath = buildTenantPrefixedPath(
+    portal === 'admin' ? '/admin' : '/login',
+    getActiveTenantRequestContext().tenantSlug
+  );
   const continueUrl = `${window.location.origin}${returnPath}`;
   try {
     await sendPasswordResetEmail(auth, cleanEmail, {
@@ -388,13 +452,22 @@ export async function seedInitialAdminDataIfEmpty(): Promise<void> {
 
 export function subscribePlans(
   onChange: (plans: PlanRecord[]) => void,
-  onError?: (error: unknown) => void
+  onError?: (error: unknown) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'plans'), orderBy('sortOrder', 'asc'), limit(10));
+  const q = tenantId
+    ? query(collection(db, 'plans'), where('tenantId', '==', tenantId), limit(30))
+    : query(collection(db, 'plans'), orderBy('sortOrder', 'asc'), limit(50));
   return onSnapshot(
     q,
     (snap) => {
-      const items = snap.docs.map((d) => d.data() as PlanRecord);
+      const items = snap.docs
+        .map((d) => ({ ...(d.data() as PlanRecord), id: d.id }))
+        .filter((p) => {
+          const pTenant = (p as PlanRecord & { tenantId?: string | null }).tenantId;
+          return tenantId ? pTenant === tenantId : !pTenant;
+        })
+        .sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
       onChange(items);
     },
     (error) => {
@@ -419,9 +492,15 @@ export async function fetchPublicSettings(): Promise<PublicSettings> {
   }
 }
 
-export function subscribePublicSettings(onChange: (settings: PublicSettings) => void): Unsubscribe {
+export function subscribePublicSettings(
+  onChange: (settings: PublicSettings) => void,
+  tenantId: string | null = null
+): Unsubscribe {
+  const targetRef = tenantId
+    ? doc(db, 'tenantSettings', `${tenantId}_public`)
+    : doc(db, 'settings', 'public');
   return onSnapshot(
-    doc(db, 'settings', 'public'),
+    targetRef,
     (snap) => {
       if (snap.exists()) {
         onChange(snap.data() as PublicSettings);
@@ -526,7 +605,7 @@ export function subscribeCustomerWebsites(
   );
 }
 
-export async function addCustomerWebsite(uid: string, name: string, domain: string): Promise<void> {
+export async function addCustomerWebsite(_uid: string, name: string, domain: string): Promise<void> {
   const cleanName = name.trim().slice(0, 80);
   if (!cleanName) {
     throw new Error('ওয়েবসাইটের নাম লিখুন।');
@@ -536,19 +615,21 @@ export async function addCustomerWebsite(uid: string, name: string, domain: stri
     throw new Error('সঠিক ডোমেইন লিখুন (যেমন: myshop.com)।');
   }
 
-  const websiteId = createRandomDocId('web');
-  const rechargeToken = generateRechargeTokenBrowser();
-  try {
-    await setDoc(doc(db, 'websites', websiteId), {
-      userId: uid,
+  const token = await getAuthBearerToken();
+  const res = await tenantFetch('/api/customer/websites', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
       name: cleanName,
       domain: domainCheck.normalized,
-      rechargeToken,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `websites/${websiteId}`);
+    }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ওয়েবসাইট যোগ করা সম্ভব হয়নি।');
   }
 }
 
@@ -770,12 +851,21 @@ export async function queueCustomerSms(
 // Super Admin Operations
 // =============================================================================
 
-export function subscribeAllUsers(onChange: (users: UserProfile[]) => void): Unsubscribe {
-  const q = query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(200));
+export function subscribeAllUsers(
+  onChange: (users: UserProfile[]) => void,
+  tenantId: string | null = null
+): Unsubscribe {
+  const q = tenantId
+    ? query(collection(db, 'users'), where('tenantId', '==', tenantId), limit(300))
+    : query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(400));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(snap.docs.map((d) => d.data() as UserProfile));
+      const list = snap.docs
+        .map((d) => d.data() as UserProfile)
+        .filter((u) => (tenantId ? u.tenantId === tenantId : !u.tenantId))
+        .sort((a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt));
+      onChange(list);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, 'users');
@@ -784,20 +874,21 @@ export function subscribeAllUsers(onChange: (users: UserProfile[]) => void): Uns
 }
 
 export function subscribeAllPendingMessages(
-  onChange: (messages: SmsMessageRecord[]) => void
+  onChange: (messages: SmsMessageRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(
-    collection(db, 'messages'),
-    where('status', '==', 'pending'),
-    limit(200)
-  );
+  const q = tenantId
+    ? query(collection(db, 'messages'), where('tenantId', '==', tenantId), limit(300))
+    : query(collection(db, 'messages'), where('status', '==', 'pending'), limit(300));
   return onSnapshot(
     q,
     (snap) => {
-      const items = snap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<SmsMessageRecord, 'id'>),
-      }));
+      const items = snap.docs
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SmsMessageRecord, 'id'>),
+        }))
+        .filter((m) => m.status === 'pending' && (tenantId ? m.tenantId === tenantId : !m.tenantId));
       onChange(sortByCreatedAtDesc(items));
     },
     (error) => {
@@ -806,17 +897,24 @@ export function subscribeAllPendingMessages(
   );
 }
 
-export function subscribeSimStock(onChange: (entries: SimStockEntry[]) => void): Unsubscribe {
-  const q = query(collection(db, 'simStock'), orderBy('createdAt', 'desc'), limit(100));
+export function subscribeSimStock(
+  onChange: (entries: SimStockEntry[]) => void,
+  tenantId: string | null = null
+): Unsubscribe {
+  const q = tenantId
+    ? query(collection(db, 'simStock'), where('tenantId', '==', tenantId), limit(150))
+    : query(collection(db, 'simStock'), orderBy('createdAt', 'desc'), limit(200));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<SimStockEntry, 'id'>),
         }))
-      );
+        .filter((s) => (tenantId ? s.tenantId === tenantId : !s.tenantId))
+        .sort((a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt));
+      onChange(items);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, 'simStock');
@@ -825,10 +923,15 @@ export function subscribeSimStock(onChange: (entries: SimStockEntry[]) => void):
 }
 
 export function subscribeSimAlertSettings(
-  onChange: (settings: SimAlertSettings) => void
+  onChange: (settings: SimAlertSettings) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
+  const refPath = tenantId ? `tenantSettings/${tenantId}_simAlerts` : 'settings/simAlerts';
+  const targetRef = tenantId
+    ? doc(db, 'tenantSettings', `${tenantId}_simAlerts`)
+    : doc(db, 'settings', 'simAlerts');
   return onSnapshot(
-    doc(db, 'settings', 'simAlerts'),
+    targetRef,
     (snap) => {
       if (snap.exists()) {
         onChange(snap.data() as SimAlertSettings);
@@ -837,7 +940,7 @@ export function subscribeSimAlertSettings(
       }
     },
     (error) => {
-      handleFirestoreError(error, OperationType.GET, 'settings/simAlerts');
+      handleFirestoreError(error, OperationType.GET, refPath);
     }
   );
 }
@@ -1032,15 +1135,22 @@ export async function savePublicContactSettings(settings: {
   contactEmail: string;
   contactAddress: string;
 }): Promise<void> {
-  try {
-    await setDoc(doc(db, 'settings', 'public'), {
+  const token = await getAuthBearerToken();
+  const res = await tenantFetch('/api/admin/public-contact', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
       contactPhone: settings.contactPhone.trim().slice(0, 40),
       contactEmail: settings.contactEmail.trim().slice(0, 120),
       contactAddress: settings.contactAddress.trim().slice(0, 200),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'settings/public');
+    }),
+  });
+  const data = (await res.json()) as { ok?: boolean; message?: string };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'যোগাযোগের তথ্য সংরক্ষণ করা যায়নি।');
   }
 }
 
@@ -1092,18 +1202,23 @@ export async function fetchCustomerDetailsForAdmin(targetUserId: string): Promis
 // =============================================================================
 
 export function subscribeAllMessagesForAdmin(
-  onChange: (messages: SmsMessageRecord[]) => void
+  onChange: (messages: SmsMessageRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'messages'), orderBy('createdAt', 'desc'), limit(300));
+  const q = tenantId
+    ? query(collection(db, 'messages'), where('tenantId', '==', tenantId), limit(300))
+    : query(collection(db, 'messages'), orderBy('createdAt', 'desc'), limit(400));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<SmsMessageRecord, 'id'>),
         }))
-      );
+        .filter((m) => (tenantId ? m.tenantId === tenantId : !m.tenantId))
+        .sort((a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt));
+      onChange(items);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, 'messages');
@@ -1112,18 +1227,23 @@ export function subscribeAllMessagesForAdmin(
 }
 
 export function subscribeGatewayDevices(
-  onChange: (devices: GatewayDeviceRecord[]) => void
+  onChange: (devices: GatewayDeviceRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'gatewayDevices'), orderBy('pairedAt', 'desc'), limit(50));
+  const q = tenantId
+    ? query(collection(db, 'gatewayDevices'), where('tenantId', '==', tenantId), limit(80))
+    : query(collection(db, 'gatewayDevices'), orderBy('pairedAt', 'desc'), limit(100));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<GatewayDeviceRecord, 'id'>),
         }))
-      );
+        .filter((d) => (tenantId ? d.tenantId === tenantId : !d.tenantId))
+        .sort((a, b) => (getTsMs(b.pairedAt) || getTsMs(b.updatedAt)) - (getTsMs(a.pairedAt) || getTsMs(a.updatedAt)));
+      onChange(items);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, 'gatewayDevices');
@@ -1132,18 +1252,23 @@ export function subscribeGatewayDevices(
 }
 
 export function subscribeGatewayAlerts(
-  onChange: (alerts: GatewayAlertRecord[]) => void
+  onChange: (alerts: GatewayAlertRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'gatewayAlerts'), orderBy('createdAt', 'desc'), limit(30));
+  const q = tenantId
+    ? query(collection(db, 'gatewayAlerts'), where('tenantId', '==', tenantId), limit(60))
+    : query(collection(db, 'gatewayAlerts'), orderBy('createdAt', 'desc'), limit(80));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<GatewayAlertRecord, 'id'>),
         }))
-      );
+        .filter((a) => (tenantId ? a.tenantId === tenantId : !a.tenantId))
+        .sort((a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt));
+      onChange(items);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, 'gatewayAlerts');
@@ -1170,7 +1295,7 @@ export async function requestPairingCode(_adminUid?: string): Promise<GeneratedP
   }
 
   const idToken = await currentUser.getIdToken();
-  const res = await fetch('/api/admin/pairing-code', {
+  const res = await tenantFetch('/api/admin/pairing-code', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1252,10 +1377,14 @@ async function getAuthBearerToken(): Promise<string> {
 }
 
 export function subscribePaymentPublicSettings(
-  onChange: (settings: PaymentPublicSettings) => void
+  onChange: (settings: PaymentPublicSettings) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
+  const targetRef = tenantId
+    ? doc(db, 'tenantSettings', `${tenantId}_paymentPublic`)
+    : doc(db, 'settings', 'paymentPublic');
   return onSnapshot(
-    doc(db, 'settings', 'paymentPublic'),
+    targetRef,
     (snap) => {
       if (snap.exists()) {
         const d = snap.data();
@@ -1308,18 +1437,23 @@ export function subscribeCustomerPurchases(
 }
 
 export function subscribeAllPurchasesForAdmin(
-  onChange: (purchases: PurchaseRecord[]) => void
+  onChange: (purchases: PurchaseRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'purchases'), orderBy('createdAt', 'desc'), limit(200));
+  const q = tenantId
+    ? query(collection(db, 'purchases'), where('tenantId', '==', tenantId), limit(250))
+    : query(collection(db, 'purchases'), orderBy('createdAt', 'desc'), limit(300));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<PurchaseRecord, 'id'>),
         }))
-      );
+        .filter((p) => (tenantId ? p.tenantId === tenantId : !p.tenantId))
+        .sort((a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt));
+      onChange(items);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, 'purchases');
@@ -1328,18 +1462,23 @@ export function subscribeAllPurchasesForAdmin(
 }
 
 export function subscribePaymentAudits(
-  onChange: (audits: PaymentAuditRecord[]) => void
+  onChange: (audits: PaymentAuditRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'paymentAudits'), orderBy('createdAt', 'desc'), limit(100));
+  const q = tenantId
+    ? query(collection(db, 'paymentAudits'), where('tenantId', '==', tenantId), limit(150))
+    : query(collection(db, 'paymentAudits'), orderBy('createdAt', 'desc'), limit(150));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<PaymentAuditRecord, 'id'>),
         }))
-      );
+        .filter((a) => (tenantId ? a.tenantId === tenantId : !a.tenantId))
+        .sort((a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt));
+      onChange(items);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, 'paymentAudits');
@@ -1348,18 +1487,23 @@ export function subscribePaymentAudits(
 }
 
 export function subscribeWebhookRejections(
-  onChange: (logs: WebhookRejectionRecord[]) => void
+  onChange: (logs: WebhookRejectionRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'webhookRejections'), orderBy('createdAt', 'desc'), limit(50));
+  const q = tenantId
+    ? query(collection(db, 'webhookRejections'), where('tenantId', '==', tenantId), limit(80))
+    : query(collection(db, 'webhookRejections'), orderBy('createdAt', 'desc'), limit(80));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<WebhookRejectionRecord, 'id'>),
         }))
-      );
+        .filter((r) => (tenantId ? r.tenantId === tenantId : !r.tenantId))
+        .sort((a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt));
+      onChange(items);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, 'webhookRejections');
@@ -1422,7 +1566,7 @@ export async function fetchAdminPaymentSettings(): Promise<{
   webhookEndpointUrl: string;
 }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/payment-settings', {
+  const res = await tenantFetch('/api/admin/payment-settings', {
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = (await res.json()) as {
@@ -1448,7 +1592,7 @@ export async function saveAdminPaymentSettings(payload: {
   minTopUpSms?: number;
 }): Promise<{ config: AdminPaymentSettingsDto; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/payment-settings', {
+  const res = await tenantFetch('/api/admin/payment-settings', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1482,7 +1626,7 @@ export async function testAdminPayVerifyConnection(): Promise<{
   };
 }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/payment-settings/test', {
+  const res = await tenantFetch('/api/admin/payment-settings/test', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1517,7 +1661,7 @@ export async function markPurchasePaidManually(
   reason: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/purchases/${encodeURIComponent(purchaseId)}/mark-paid`, {
+  const res = await tenantFetch(`/api/admin/purchases/${encodeURIComponent(purchaseId)}/mark-paid`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1549,7 +1693,7 @@ export async function createCustomerCheckout(
   payload: { type: 'plan'; planId: string } | { type: 'topup'; smsCount: number }
 ): Promise<CheckoutCreateResult> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/payments/create-checkout', {
+  const res = await tenantFetch('/api/payments/create-checkout', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1584,7 +1728,7 @@ export async function saveCustomerWebhookConfig(payload: {
   message: string;
 }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/customer/webhook', {
+  const res = await tenantFetch('/api/customer/webhook', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1624,7 +1768,7 @@ export async function sendCustomerTestWebhook(
   messageBn: string;
 }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/customer/webhook/test', {
+  const res = await tenantFetch('/api/customer/webhook/test', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1672,7 +1816,7 @@ export interface PublicRechargeInfo {
 }
 
 export async function fetchPublicRechargeInfo(token: string): Promise<PublicRechargeInfo> {
-  const res = await fetch(`/api/public/recharge/${encodeURIComponent(token)}`);
+  const res = await tenantFetch(`/api/public/recharge/${encodeURIComponent(token)}`);
   const data = (await res.json()) as Partial<PublicRechargeInfo> & {
     ok?: boolean;
     message?: string;
@@ -1687,7 +1831,7 @@ export async function createPublicRechargeCheckout(
   token: string,
   payload: { type: 'plan'; planId: string } | { type: 'topup'; smsCount: number }
 ): Promise<CheckoutCreateResult> {
-  const res = await fetch(`/api/public/recharge/${encodeURIComponent(token)}/checkout`, {
+  const res = await tenantFetch(`/api/public/recharge/${encodeURIComponent(token)}/checkout`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -1716,7 +1860,7 @@ export interface PublicPurchaseStatus {
 export async function fetchPublicPurchaseStatus(
   reference: string
 ): Promise<PublicPurchaseStatus> {
-  const res = await fetch(`/api/public/purchases/${encodeURIComponent(reference)}/status`);
+  const res = await tenantFetch(`/api/public/purchases/${encodeURIComponent(reference)}/status`);
   const data = (await res.json()) as Partial<PublicPurchaseStatus> & {
     ok?: boolean;
     message?: string;
@@ -1732,7 +1876,8 @@ export async function fetchPublicPurchaseStatus(
 // =============================================================================
 
 export function subscribeBrandingSettings(
-  onChange: (branding: BrandingSettings) => void
+  onChange: (branding: BrandingSettings) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
   const defaultVal: BrandingSettings = {
     brandName: DEFAULT_BRAND_NAME,
@@ -1751,8 +1896,12 @@ export function subscribeBrandingSettings(
     updatedAt: null,
   };
 
+  const targetRef = tenantId
+    ? doc(db, 'tenantSettings', `${tenantId}_branding`)
+    : doc(db, 'settings', 'branding');
+
   return onSnapshot(
-    doc(db, 'settings', 'branding'),
+    targetRef,
     (snap) => {
       if (snap.exists()) {
         const d = snap.data();
@@ -1793,7 +1942,8 @@ export function subscribeBrandingSettings(
 }
 
 export function subscribeEditionSettings(
-  onChange: (edition: EditionSettings) => void
+  onChange: (edition: EditionSettings) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
   const defaultVal: EditionSettings = {
     mode: 'provider',
@@ -1802,8 +1952,12 @@ export function subscribeEditionSettings(
     updatedAt: null,
   };
 
+  const targetRef = tenantId
+    ? doc(db, 'tenantSettings', `${tenantId}_edition`)
+    : doc(db, 'settings', 'edition');
+
   return onSnapshot(
-    doc(db, 'settings', 'edition'),
+    targetRef,
     (snap) => {
       if (snap.exists()) {
         const d = snap.data();
@@ -1824,18 +1978,23 @@ export function subscribeEditionSettings(
 }
 
 export function subscribeEditionAudits(
-  onChange: (audits: EditionAuditRecord[]) => void
+  onChange: (audits: EditionAuditRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'editionAudits'), orderBy('createdAt', 'desc'), limit(40));
+  const q = tenantId
+    ? query(collection(db, 'editionAudits'), where('tenantId', '==', tenantId), limit(60))
+    : query(collection(db, 'editionAudits'), orderBy('createdAt', 'desc'), limit(60));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<EditionAuditRecord, 'id'>),
         }))
-      );
+        .filter((a) => (tenantId ? a.tenantId === tenantId : !a.tenantId))
+        .sort((a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt));
+      onChange(items);
     },
     () => {
       onChange([]);
@@ -1884,18 +2043,23 @@ export function subscribeLicenceAudits(
 }
 
 export function subscribeGatewayCommands(
-  onChange: (commands: GatewayRemoteCommandRecord[]) => void
+  onChange: (commands: GatewayRemoteCommandRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'gatewayCommands'), orderBy('createdAt', 'desc'), limit(150));
+  const q = tenantId
+    ? query(collection(db, 'gatewayCommands'), where('tenantId', '==', tenantId), limit(150))
+    : query(collection(db, 'gatewayCommands'), orderBy('createdAt', 'desc'), limit(200));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<GatewayRemoteCommandRecord, 'id'>),
         }))
-      );
+        .filter((c) => (tenantId ? c.tenantId === tenantId : !c.tenantId))
+        .sort((a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt));
+      onChange(items);
     },
     () => {
       onChange([]);
@@ -1926,7 +2090,7 @@ export async function createAdminLicence(payload: {
   note?: string;
 }): Promise<CreatedLicenceResult> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/licences', {
+  const res = await tenantFetch('/api/admin/licences', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1949,7 +2113,7 @@ export async function extendAdminLicence(
   payload: { isLifetime: boolean; expiryDate?: string; reason?: string }
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/extend`, {
+  const res = await tenantFetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/extend`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1969,7 +2133,7 @@ export async function revokeAdminLicence(
   reason: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/revoke`, {
+  const res = await tenantFetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/revoke`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1989,7 +2153,7 @@ export async function reactivateAdminLicence(
   reason?: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/reactivate`, {
+  const res = await tenantFetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/reactivate`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2009,7 +2173,7 @@ export async function resetAdminLicenceBinding(
   reason: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/reset-binding`, {
+  const res = await tenantFetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/reset-binding`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2029,7 +2193,7 @@ export async function updateAdminLicenceNote(
   note: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/note`, {
+  const res = await tenantFetch(`/api/admin/licences/${encodeURIComponent(licenceId)}/note`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2057,7 +2221,7 @@ export async function saveAdminBranding(payload: {
   ogImageUrl?: string;
 }): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/branding', {
+  const res = await tenantFetch('/api/admin/branding', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2074,7 +2238,7 @@ export async function saveAdminBranding(payload: {
 
 export async function resetAdminBranding(): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/branding/reset', {
+  const res = await tenantFetch('/api/admin/branding/reset', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2093,7 +2257,7 @@ export async function setAdminEditionMode(
   mode: EditionMode
 ): Promise<{ mode: EditionMode; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/edition', {
+  const res = await tenantFetch('/api/admin/edition', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2116,7 +2280,7 @@ export async function sendGatewayRemoteCommand(
   payload: { command: RemoteCommandType; testNumber?: string }
 ): Promise<{ commandId: string; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/gateway/${encodeURIComponent(deviceUid)}/commands`, {
+  const res = await tenantFetch(`/api/admin/gateway/${encodeURIComponent(deviceUid)}/commands`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2140,7 +2304,7 @@ export async function resendGatewayRemoteCommand(
   testNumber?: string
 ): Promise<{ commandId: string; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(
+  const res = await tenantFetch(
     `/api/admin/gateway/${encodeURIComponent(deviceUid)}/commands/${encodeURIComponent(oldCommandId)}/resend`,
     {
       method: 'POST',
@@ -2168,7 +2332,7 @@ export async function sendOwnerSingleUserSms(payload: {
   priority?: MessagePriority;
 }): Promise<{ messageId: string; parts: number; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/owner/single-user-send', {
+  const res = await tenantFetch('/api/owner/single-user-send', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2414,18 +2578,23 @@ export function subscribeUserCampaigns(
 }
 
 export function subscribeAllCampaignsForAdmin(
-  onChange: (campaigns: CampaignRecord[]) => void
+  onChange: (campaigns: CampaignRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'campaigns'), orderBy('createdAt', 'desc'), limit(150));
+  const q = tenantId
+    ? query(collection(db, 'campaigns'), where('tenantId', '==', tenantId), limit(150))
+    : query(collection(db, 'campaigns'), orderBy('createdAt', 'desc'), limit(200));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<CampaignRecord, 'id'>),
         }))
-      );
+        .filter((c) => (tenantId ? c.tenantId === tenantId : !c.tenantId))
+        .sort((a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt));
+      onChange(items);
     },
     () => onChange([])
   );
@@ -2449,7 +2618,7 @@ export async function createCampaignApi(payload: {
   message: string;
 }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/campaigns', {
+  const res = await tenantFetch('/api/campaigns', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2491,7 +2660,7 @@ export async function updateScheduledCampaignApi(
   }
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/campaigns/${encodeURIComponent(campaignId)}`, {
+  const res = await tenantFetch(`/api/campaigns/${encodeURIComponent(campaignId)}`, {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
@@ -2510,7 +2679,7 @@ export async function cancelScheduledCampaignApi(
   campaignId: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/campaigns/${encodeURIComponent(campaignId)}/cancel`, {
+  const res = await tenantFetch(`/api/campaigns/${encodeURIComponent(campaignId)}/cancel`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2526,25 +2695,31 @@ export async function cancelScheduledCampaignApi(
 }
 
 export function subscribeOwnerAlerts(
-  onChange: (alerts: OwnerAlertRecord[]) => void
+  onChange: (alerts: OwnerAlertRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'ownerAlerts'), orderBy('updatedAt', 'desc'), limit(100));
+  const q = tenantId
+    ? query(collection(db, 'ownerAlerts'), where('tenantId', '==', tenantId), limit(120))
+    : query(collection(db, 'ownerAlerts'), orderBy('updatedAt', 'desc'), limit(150));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<OwnerAlertRecord, 'id'>),
         }))
-      );
+        .filter((a) => (tenantId ? a.tenantId === tenantId : !a.tenantId))
+        .sort((a, b) => (getTsMs(b.updatedAt) || getTsMs(b.createdAt)) - (getTsMs(a.updatedAt) || getTsMs(a.createdAt)));
+      onChange(items);
     },
     () => onChange([])
   );
 }
 
 export function subscribeOwnerAlertRules(
-  onChange: (rules: OwnerAlertRuleSettings) => void
+  onChange: (rules: OwnerAlertRuleSettings) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
   const defaults: OwnerAlertRuleSettings = {
     offlineMinutesThreshold: 15,
@@ -2552,8 +2727,11 @@ export function subscribeOwnerAlertRules(
     licenceExpiryWarningDays: 7,
     updatedAt: null,
   };
+  const targetRef = tenantId
+    ? doc(db, 'tenantSettings', `${tenantId}_ownerAlertRules`)
+    : doc(db, 'settings', 'ownerAlertRules');
   return onSnapshot(
-    doc(db, 'settings', 'ownerAlertRules'),
+    targetRef,
     (snap) => {
       if (!snap.exists()) {
         onChange(defaults);
@@ -2578,7 +2756,7 @@ export function subscribeOwnerAlertRules(
 
 export async function evaluateOwnerAlertsApi(): Promise<void> {
   const token = await getAuthBearerToken();
-  await fetch('/api/admin/alerts/evaluate', {
+  await tenantFetch('/api/admin/alerts/evaluate', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2590,7 +2768,7 @@ export async function evaluateOwnerAlertsApi(): Promise<void> {
 
 export async function markOwnerAlertReadApi(alertId: string): Promise<void> {
   const token = await getAuthBearerToken();
-  await fetch(`/api/admin/alerts/${encodeURIComponent(alertId)}/read`, {
+  await tenantFetch(`/api/admin/alerts/${encodeURIComponent(alertId)}/read`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2602,7 +2780,7 @@ export async function markOwnerAlertReadApi(alertId: string): Promise<void> {
 
 export async function markAllOwnerAlertsReadApi(): Promise<void> {
   const token = await getAuthBearerToken();
-  await fetch('/api/admin/alerts/mark-all-read', {
+  await tenantFetch('/api/admin/alerts/mark-all-read', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2618,7 +2796,7 @@ export async function saveOwnerAlertRulesApi(payload: {
   licenceExpiryWarningDays: number;
 }): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/alert-rules', {
+  const res = await tenantFetch('/api/admin/alert-rules', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2634,18 +2812,23 @@ export async function saveOwnerAlertRulesApi(payload: {
 }
 
 export function subscribeAdminAudits(
-  onChange: (audits: AdminAuditRecord[]) => void
+  onChange: (audits: AdminAuditRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'adminAudits'), orderBy('createdAt', 'desc'), limit(200));
+  const q = tenantId
+    ? query(collection(db, 'adminAudits'), where('tenantId', '==', tenantId), limit(200))
+    : query(collection(db, 'adminAudits'), orderBy('createdAt', 'desc'), limit(250));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<AdminAuditRecord, 'id'>),
         }))
-      );
+        .filter((a) => (tenantId ? a.tenantId === tenantId : !a.tenantId))
+        .sort((a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt));
+      onChange(items);
     },
     () => onChange([])
   );
@@ -2660,7 +2843,7 @@ export async function recordAdminAuditApi(payload: {
 }): Promise<void> {
   try {
     const token = await getAuthBearerToken();
-    await fetch('/api/admin/audit', {
+    await tenantFetch('/api/admin/audit', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -2674,10 +2857,14 @@ export async function recordAdminAuditApi(payload: {
 }
 
 export function subscribePublicSiteContent(
-  onChange: (content: PublicSiteContent) => void
+  onChange: (content: PublicSiteContent) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
+  const targetRef = tenantId
+    ? doc(db, 'tenantSettings', `${tenantId}_publicSite`)
+    : doc(db, 'settings', 'publicSite');
   return onSnapshot(
-    doc(db, 'settings', 'publicSite'),
+    targetRef,
     (snap) => {
       if (!snap.exists()) {
         onChange({ ...DEFAULT_PUBLIC_SITE_CONTENT, updatedAt: null });
@@ -2726,7 +2913,7 @@ export async function savePublicSiteContentApi(payload: {
   refundText: string;
 }): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/public-site', {
+  const res = await tenantFetch('/api/admin/public-site', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2746,6 +2933,10 @@ export interface PortalSessionStatus {
   email: string;
   isSuperAdmin: boolean;
   isOwner?: boolean;
+  isTenantOwner?: boolean;
+  tenantId?: string | null;
+  tenantSlug?: string | null;
+  tenantSetupCompleted?: boolean;
   isStaff?: boolean;
   staffId?: string | null;
   staffName?: string | null;
@@ -2781,7 +2972,7 @@ export async function fetchPortalSessionStatus(
   } catch {
     // ignore storage access issues
   }
-  const res = await fetch('/api/auth/portal-session', {
+  const res = await tenantFetch('/api/auth/portal-session', {
     method: 'GET',
     headers,
   });
@@ -2794,7 +2985,7 @@ export async function fetchPortalSessionStatus(
 
 export async function logoutAllDevicesApi(): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/auth/logout-all', {
+  const res = await tenantFetch('/api/auth/logout-all', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -2848,7 +3039,7 @@ export async function sendCustomerPanelSmsApi(payload: {
   message: string;
 }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/customer/sms/send', {
+  const res = await tenantFetch('/api/customer/sms/send', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2883,7 +3074,7 @@ export async function sendCustomerPanelSmsApi(payload: {
 
 export async function fetchCustomerAbuseStatusApi(): Promise<CustomerAbuseStatusPayload> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/customer/abuse-status', {
+  const res = await tenantFetch('/api/customer/abuse-status', {
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = (await res.json()) as CustomerAbuseStatusPayload & { message?: string };
@@ -2923,7 +3114,7 @@ export function subscribeCustomerNotifications(
 
 export async function markCustomerNotificationReadApi(notifId: string): Promise<void> {
   const token = await getAuthBearerToken();
-  await fetch(`/api/customer/notifications/${encodeURIComponent(notifId)}/read`, {
+  await tenantFetch(`/api/customer/notifications/${encodeURIComponent(notifId)}/read`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2935,7 +3126,7 @@ export async function markCustomerNotificationReadApi(notifId: string): Promise<
 
 export async function confirmReducedCampaignApi(campaignId: string): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/customer/campaigns/${encodeURIComponent(campaignId)}/confirm-reduce`, {
+  const res = await tenantFetch(`/api/customer/campaigns/${encodeURIComponent(campaignId)}/confirm-reduce`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2952,7 +3143,7 @@ export async function confirmReducedCampaignApi(campaignId: string): Promise<{ m
 
 export async function declineReducedCampaignApi(campaignId: string): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/customer/campaigns/${encodeURIComponent(campaignId)}/decline-reduce`, {
+  const res = await tenantFetch(`/api/customer/campaigns/${encodeURIComponent(campaignId)}/decline-reduce`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2993,18 +3184,23 @@ export function subscribeCustomerSupportTickets(
 }
 
 export function subscribeAdminSupportTickets(
-  onChange: (tickets: SupportTicketRecord[]) => void
+  onChange: (tickets: SupportTicketRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(collection(db, 'supportTickets'), orderBy('updatedAt', 'desc'), limit(200));
+  const q = tenantId
+    ? query(collection(db, 'supportTickets'), where('tenantId', '==', tenantId), limit(200))
+    : query(collection(db, 'supportTickets'), orderBy('updatedAt', 'desc'), limit(250));
   return onSnapshot(
     q,
     (snap) => {
-      onChange(
-        snap.docs.map((d) => ({
+      const items = snap.docs
+        .map((d) => ({
           id: d.id,
           ...(d.data() as Omit<SupportTicketRecord, 'id'>),
         }))
-      );
+        .filter((t) => (tenantId ? t.tenantId === tenantId : !t.tenantId))
+        .sort((a, b) => (getTsMs(b.updatedAt) || getTsMs(b.createdAt)) - (getTsMs(a.updatedAt) || getTsMs(a.createdAt)));
+      onChange(items);
     },
     () => onChange([])
   );
@@ -3065,7 +3261,7 @@ export async function createSupportTicketApi(payload: {
   relatedTicketId?: string | null;
 }): Promise<{ ticketId: string; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/customer/tickets', {
+  const res = await tenantFetch('/api/customer/tickets', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3085,7 +3281,7 @@ export async function replySupportTicketCustomerApi(
   message: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/customer/tickets/${encodeURIComponent(ticketId)}/reply`, {
+  const res = await tenantFetch(`/api/customer/tickets/${encodeURIComponent(ticketId)}/reply`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3102,7 +3298,7 @@ export async function replySupportTicketCustomerApi(
 
 export async function markSupportTicketCustomerReadApi(ticketId: string): Promise<void> {
   const token = await getAuthBearerToken();
-  await fetch(`/api/customer/tickets/${encodeURIComponent(ticketId)}/read`, {
+  await tenantFetch(`/api/customer/tickets/${encodeURIComponent(ticketId)}/read`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3114,7 +3310,7 @@ export async function markSupportTicketCustomerReadApi(ticketId: string): Promis
 
 export async function markSupportTicketAdminReadApi(ticketId: string): Promise<void> {
   const token = await getAuthBearerToken();
-  await fetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/read`, {
+  await tenantFetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/read`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3130,7 +3326,7 @@ export async function replySupportTicketAdminApi(
   nextStatus: SupportTicketStatus = 'replied'
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/reply`, {
+  const res = await tenantFetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/reply`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3150,7 +3346,7 @@ export async function updateSupportTicketStatusAdminApi(
   status: SupportTicketStatus
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/status`, {
+  const res = await tenantFetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/status`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3170,7 +3366,7 @@ export async function addTicketInternalNoteAdminApi(
   note: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/internal-note`, {
+  const res = await tenantFetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/internal-note`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3187,7 +3383,7 @@ export async function addTicketInternalNoteAdminApi(
 
 export async function fetchAdminAbuseSettingsApi(): Promise<GlobalAbuseSettings> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/abuse/settings', {
+  const res = await tenantFetch('/api/admin/abuse/settings', {
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = (await res.json()) as { ok?: boolean; settings?: GlobalAbuseSettings; message?: string };
@@ -3201,7 +3397,7 @@ export async function saveAdminAbuseSettingsApi(
   payload: Omit<GlobalAbuseSettings, 'updatedAt'>
 ): Promise<{ settings: GlobalAbuseSettings; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/abuse/settings', {
+  const res = await tenantFetch('/api/admin/abuse/settings', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3227,7 +3423,7 @@ export interface AdminCustomerAbuseUsageResponse {
 
 export async function fetchAdminAbuseCustomersUsageApi(): Promise<AdminCustomerAbuseUsageResponse> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/abuse/customers-usage', {
+  const res = await tenantFetch('/api/admin/abuse/customers-usage', {
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = (await res.json()) as {
@@ -3260,7 +3456,7 @@ export async function saveAdminCustomerAbuseLimitsApi(
   }
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/abuse/customers/${encodeURIComponent(uid)}`, {
+  const res = await tenantFetch(`/api/admin/abuse/customers/${encodeURIComponent(uid)}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3285,7 +3481,7 @@ export interface AdminGlobalOptOutItem {
 
 export async function fetchAdminGlobalOptOutsApi(): Promise<AdminGlobalOptOutItem[]> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/abuse/opt-outs', {
+  const res = await tenantFetch('/api/admin/abuse/opt-outs', {
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = (await res.json()) as { ok?: boolean; items?: AdminGlobalOptOutItem[]; message?: string };
@@ -3300,7 +3496,7 @@ export async function addAdminGlobalOptOutApi(payload: {
   reason?: string;
 }): Promise<{ id: string; maskedPhone: string; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/abuse/opt-outs', {
+  const res = await tenantFetch('/api/admin/abuse/opt-outs', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3326,7 +3522,7 @@ export async function addAdminGlobalOptOutApi(payload: {
 
 export async function removeAdminGlobalOptOutApi(entryId: string): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/abuse/opt-outs/${encodeURIComponent(entryId)}`, {
+  const res = await tenantFetch(`/api/admin/abuse/opt-outs/${encodeURIComponent(entryId)}`, {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -3339,7 +3535,7 @@ export async function removeAdminGlobalOptOutApi(entryId: string): Promise<{ mes
 
 export async function approveCampaignAdminApi(campaignId: string): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/approve`, {
+  const res = await tenantFetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/approve`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3359,7 +3555,7 @@ export async function rejectCampaignAdminApi(
   reason: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/reject`, {
+  const res = await tenantFetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/reject`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3379,7 +3575,7 @@ export async function proposeReduceCampaignAdminApi(
   reducedCount: number
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/propose-reduce`, {
+  const res = await tenantFetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/propose-reduce`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3441,7 +3637,7 @@ export async function logAdminPortalAuthAttempt(payload: {
       const token = await auth.currentUser.getIdToken();
       headers.Authorization = `Bearer ${token}`;
     }
-    await fetch('/api/auth/admin-login-audit', {
+    await tenantFetch('/api/auth/admin-login-audit', {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -3457,7 +3653,7 @@ export async function logAdminPortalAuthAttempt(payload: {
 
 export async function fetchAdminStaffListApi(): Promise<SerializedAdminStaffItem[]> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/staff', {
+  const res = await tenantFetch('/api/admin/staff', {
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = (await res.json()) as {
@@ -3478,7 +3674,7 @@ export async function inviteAdminStaffApi(payload: {
   permissions: StaffPermissionsMap;
 }): Promise<{ staffId: string; inviteUrl: string; expiresAtMs: number; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/staff/invite', {
+  const res = await tenantFetch('/api/admin/staff/invite', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3509,7 +3705,7 @@ export async function updateAdminStaffPermissionsApi(
   payload: { rolePreset: StaffRolePreset; permissions: StaffPermissionsMap }
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}/permissions`, {
+  const res = await tenantFetch(`/api/admin/staff/${encodeURIComponent(staffId)}/permissions`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3530,7 +3726,7 @@ export async function toggleAdminStaffStatusApi(
   reason?: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}/status`, {
+  const res = await tenantFetch(`/api/admin/staff/${encodeURIComponent(staffId)}/status`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3549,7 +3745,7 @@ export async function resendAdminStaffInviteApi(
   staffId: string
 ): Promise<{ inviteUrl: string; expiresAtMs: number; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}/resend-invite`, {
+  const res = await tenantFetch(`/api/admin/staff/${encodeURIComponent(staffId)}/resend-invite`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3575,7 +3771,7 @@ export async function resendAdminStaffInviteApi(
 
 export async function forceLogoutAdminStaffApi(staffId: string): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}/logout-all`, {
+  const res = await tenantFetch(`/api/admin/staff/${encodeURIComponent(staffId)}/logout-all`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3601,7 +3797,7 @@ export interface StaffInviteLookupResult {
 }
 
 export async function lookupStaffInviteApi(token: string): Promise<StaffInviteLookupResult> {
-  const res = await fetch(`/api/admin/invite/${encodeURIComponent(token)}`);
+  const res = await tenantFetch(`/api/admin/invite/${encodeURIComponent(token)}`);
   const data = (await res.json()) as StaffInviteLookupResult;
   if (!res.ok || !data.ok) {
     return {
@@ -3615,7 +3811,7 @@ export async function lookupStaffInviteApi(token: string): Promise<StaffInviteLo
 
 export async function acceptStaffInviteApi(token: string): Promise<{ message: string }> {
   const bearer = await getAuthBearerToken();
-  const res = await fetch('/api/admin/invite/accept', {
+  const res = await tenantFetch('/api/admin/invite/accept', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3638,7 +3834,7 @@ export async function adminAdjustCustomerBalanceApi(params: {
   assignPlan?: { id: string; name: string } | null;
 }): Promise<{ balanceAfter: number; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/customers/${encodeURIComponent(params.targetUserId)}/balance`, {
+  const res = await tenantFetch(`/api/admin/customers/${encodeURIComponent(params.targetUserId)}/balance`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3667,7 +3863,7 @@ export async function adminToggleCustomerStatusApi(
   reason: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/customers/${encodeURIComponent(targetUserId)}/status`, {
+  const res = await tenantFetch(`/api/admin/customers/${encodeURIComponent(targetUserId)}/status`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3687,7 +3883,7 @@ export async function adminSavePlanApi(
   payload: { name: string; smsCount: number; priceBdt: number; isPopular: boolean; sortOrder?: number }
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/plans/${encodeURIComponent(planId)}`, {
+  const res = await tenantFetch(`/api/admin/plans/${encodeURIComponent(planId)}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3712,7 +3908,7 @@ export async function adminAddSimStockApi(payload: {
   boughtFromNote?: string | null;
 }): Promise<{ id: string; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/simstock', {
+  const res = await tenantFetch('/api/admin/simstock', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3739,7 +3935,7 @@ export async function adminUpdateSimStockApi(
   }
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/simstock/${encodeURIComponent(entryId)}`, {
+  const res = await tenantFetch(`/api/admin/simstock/${encodeURIComponent(entryId)}`, {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
@@ -3756,7 +3952,7 @@ export async function adminUpdateSimStockApi(
 
 export async function adminDeleteSimStockApi(entryId: string): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/simstock/${encodeURIComponent(entryId)}`, {
+  const res = await tenantFetch(`/api/admin/simstock/${encodeURIComponent(entryId)}`, {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -3768,13 +3964,12 @@ export async function adminDeleteSimStockApi(entryId: string): Promise<{ message
 }
 
 export function subscribePendingPhoneBundles(
-  onChange: (items: PendingPhoneBundleRecord[]) => void
+  onChange: (items: PendingPhoneBundleRecord[]) => void,
+  tenantId: string | null = null
 ): Unsubscribe {
-  const q = query(
-    collection(db, 'pendingPhoneBundles'),
-    where('status', '==', 'pending'),
-    limit(50)
-  );
+  const q = tenantId
+    ? query(collection(db, 'pendingPhoneBundles'), where('tenantId', '==', tenantId), limit(80))
+    : query(collection(db, 'pendingPhoneBundles'), where('status', '==', 'pending'), limit(80));
   return onSnapshot(
     q,
     (snap) => {
@@ -3783,11 +3978,8 @@ export function subscribePendingPhoneBundles(
           id: d.id,
           ...(d.data() as Omit<PendingPhoneBundleRecord, 'id'>),
         }))
-        .sort((a, b) => {
-          const am = a.reportedAt && typeof a.reportedAt.toMillis === 'function' ? a.reportedAt.toMillis() : 0;
-          const bm = b.reportedAt && typeof b.reportedAt.toMillis === 'function' ? b.reportedAt.toMillis() : 0;
-          return bm - am;
-        });
+        .filter((b) => b.status === 'pending' && (tenantId ? b.tenantId === tenantId : !b.tenantId))
+        .sort((a, b) => getTsMs(b.reportedAt) - getTsMs(a.reportedAt));
       onChange(items);
     },
     () => onChange([])
@@ -3805,7 +3997,7 @@ export async function adminConfirmPendingPhoneBundleApi(
   }
 ): Promise<{ simStockId: string; message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(
+  const res = await tenantFetch(
     `/api/admin/simstock/pending-phone/${encodeURIComponent(bundleId)}/confirm`,
     {
       method: 'POST',
@@ -3827,7 +4019,7 @@ export async function adminDismissPendingPhoneBundleApi(
   bundleId: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(
+  const res = await tenantFetch(
     `/api/admin/simstock/pending-phone/${encodeURIComponent(bundleId)}/dismiss`,
     {
       method: 'POST',
@@ -3849,7 +4041,7 @@ export async function adminSaveSimAlertsApi(
   settings: SimAlertSettings
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/sim-alerts', {
+  const res = await tenantFetch('/api/admin/sim-alerts', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3869,7 +4061,7 @@ export async function adminSetGatewayPausedApi(
   paused: boolean
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/gateway/${encodeURIComponent(deviceUid)}/pause`, {
+  const res = await tenantFetch(`/api/admin/gateway/${encodeURIComponent(deviceUid)}/pause`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3888,7 +4080,7 @@ export async function adminDisconnectGatewayApi(
   deviceUid: string
 ): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/gateway/${encodeURIComponent(deviceUid)}/disconnect`, {
+  const res = await tenantFetch(`/api/admin/gateway/${encodeURIComponent(deviceUid)}/disconnect`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -3905,7 +4097,7 @@ export async function adminDisconnectGatewayApi(
 
 export async function adminDismissGatewayAlertApi(alertId: string): Promise<{ message: string }> {
   const token = await getAuthBearerToken();
-  const res = await fetch(`/api/admin/gateway/alerts/${encodeURIComponent(alertId)}`, {
+  const res = await tenantFetch(`/api/admin/gateway/alerts/${encodeURIComponent(alertId)}`, {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -3920,7 +4112,7 @@ export async function fetchAdminAuditsApi(): Promise<{
   audits: SerializedAuditItem[];
 }> {
   const token = await getAuthBearerToken();
-  const res = await fetch('/api/admin/audits', {
+  const res = await tenantFetch('/api/admin/audits', {
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = (await res.json()) as {
@@ -3969,7 +4161,7 @@ export async function logAdminExportAuditApi(payload: {
     `ডেটা এক্সপোর্ট (${payload.exportType})${
       typeof payload.recordCount === 'number' ? ` · ${payload.recordCount} সারি` : ''
     }${payload.filterSummary ? ` · ${payload.filterSummary}` : ''}`;
-  const res = await fetch('/api/admin/audits/export-log', {
+  const res = await tenantFetch('/api/admin/audits/export-log', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

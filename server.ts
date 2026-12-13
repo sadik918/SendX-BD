@@ -95,6 +95,14 @@ import {
   registerPrompt11Routes,
 } from './src/server/prompt11Routes';
 import { registerPrompt12Routes } from './src/server/prompt12Routes';
+import {
+  checkTenantPhoneLimitGate,
+  getTenantAndLicenceContext,
+  getTenantSettingDoc,
+  registerPrompt13Routes,
+  resolveRequestTenantContext,
+} from './src/server/prompt13Routes';
+import { evaluateTenantBoundary, normalizeTenantId } from './src/utils/prompt13Rules';
 
 import firebaseConfig from './src/config/firebaseConfig';
 
@@ -148,13 +156,18 @@ function toIsoString(ts: unknown): string {
 interface ActivePairingSlot {
   code: string;
   pairingToken: string;
+  tenantId: string | null;
   expiresAtMs: number;
   used: boolean;
   inFlight: boolean;
   createdAtMs: number;
 }
 
-let activePairingSlot: ActivePairingSlot | null = null;
+const activePairingSlots = new Map<string, ActivePairingSlot>();
+
+function pairingSlotKey(tenantId: string | null): string {
+  return normalizeTenantId(tenantId) || '__platform__';
+}
 
 // Simple sliding-window rate limiter for /api/gateway/pair (20 req / 5 min per IP)
 const pairRateLimitMap = new Map<string, number[]>();
@@ -284,6 +297,7 @@ interface StoredGatewayDevice {
   todaySentCount: number;
   todayDate: string;
   lastAlertLevel: BundleAlertLevel;
+  tenantId?: string | null;
   licenceId?: string | null;
   deviceFingerprint?: string | null;
 }
@@ -418,6 +432,7 @@ async function authenticateOptionalGatewayDevice(req: Request): Promise<
         deviceUid: session.uid,
         deviceId: deviceData.deviceId,
         deviceName: deviceData.deviceName,
+        tenantId: normalizeTenantId(deviceData.tenantId),
         licenceId: deviceData.licenceId ?? null,
         deviceFingerprint: deviceData.deviceFingerprint ?? null,
       },
@@ -473,16 +488,15 @@ async function verifySuperAdminBearerToken(idToken: string): Promise<{ uid: stri
 // Alert Settings & Stuck-Job Recovery Helpers
 // =============================================================================
 
-async function loadSimAlertSettings(devDb: Firestore) {
+async function loadSimAlertSettings(db: Firestore, tenantId: string | null) {
   try {
-    const snap = await getDoc(doc(devDb, 'settings', 'simAlerts'));
-    if (snap.exists()) {
-      const data = snap.data() as {
-        thresholdHigh?: number;
-        thresholdMedium?: number;
-        thresholdLow?: number;
-        hardStopOnEmptyStock?: boolean;
-      };
+    const data = (await getTenantSettingDoc(db, tenantId, 'simAlerts')) as {
+      thresholdHigh?: number;
+      thresholdMedium?: number;
+      thresholdLow?: number;
+      hardStopOnEmptyStock?: boolean;
+    } | null;
+    if (data) {
       return {
         thresholdHigh: typeof data.thresholdHigh === 'number' ? data.thresholdHigh : DEFAULT_SIM_ALERT_SETTINGS.thresholdHigh,
         thresholdMedium: typeof data.thresholdMedium === 'number' ? data.thresholdMedium : DEFAULT_SIM_ALERT_SETTINGS.thresholdMedium,
@@ -499,16 +513,28 @@ async function loadSimAlertSettings(devDb: Firestore) {
   return { ...DEFAULT_SIM_ALERT_SETTINGS };
 }
 
-async function recoverStuckJobs(devDb: Firestore, devUid: string): Promise<number> {
-  const claimedSnap = await getDocs(
-    query(collection(devDb, 'messages'), where('status', '==', 'claimed'), limit(40))
+async function recoverStuckJobs(
+  backendDb: Firestore,
+  backendUid: string,
+  tenantId: string | null
+): Promise<number> {
+  const scopedTid = normalizeTenantId(tenantId);
+  const claimedSnap = scopedTid
+    ? await getDocs(
+        query(collection(backendDb, 'messages'), where('tenantId', '==', scopedTid), limit(120))
+      )
+    : await getDocs(
+        query(collection(backendDb, 'messages'), where('status', '==', 'claimed'), limit(40))
+      );
+  const claimedDocs = claimedSnap.docs.filter(
+    (d) => d.data().status === 'claimed' && evaluateTenantBoundary(scopedTid, d.data().tenantId).allowed
   );
-  if (claimedSnap.empty) return 0;
+  if (claimedDocs.length === 0) return 0;
 
   const nowMs = Date.now();
   let recovered = 0;
 
-  for (const docSnap of claimedSnap.docs) {
+  for (const docSnap of claimedDocs) {
     const data = docSnap.data();
     const claimedAtMs = toMillis(data.claimedAt);
     const stuckReturnCount = typeof data.stuckReturnCount === 'number' ? data.stuckReturnCount : 0;
@@ -522,11 +548,11 @@ async function recoverStuckJobs(devDb: Firestore, devUid: string): Promise<numbe
 
     if (decision.action === 'none') continue;
 
-    const msgRef = doc(devDb, 'messages', docSnap.id);
+    const msgRef = doc(backendDb, 'messages', docSnap.id);
 
     try {
       if (decision.action === 'requeue') {
-        await runTransaction(devDb, async (tx) => {
+        await runTransaction(backendDb, async (tx) => {
           const fresh = await tx.get(msgRef);
           if (!fresh.exists() || fresh.data().status !== 'claimed') return;
           tx.update(msgRef, {
@@ -542,10 +568,11 @@ async function recoverStuckJobs(devDb: Firestore, devUid: string): Promise<numbe
         recovered += 1;
       } else if (decision.action === 'fail_and_refund') {
         const userId = String(data.userId || '');
-        const userRef = doc(devDb, 'users', userId);
-        const refundLedgerRef = doc(devDb, 'wallets', userId, 'ledger', randomId('ref'));
+        const msgTenantId = normalizeTenantId(data.tenantId);
+        const userRef = doc(backendDb, 'users', userId);
+        const refundLedgerRef = doc(backendDb, 'wallets', userId, 'ledger', randomId('ref'));
 
-        await runTransaction(devDb, async (tx) => {
+        await runTransaction(backendDb, async (tx) => {
           const freshMsg = await tx.get(msgRef);
           if (!freshMsg.exists() || freshMsg.data().status !== 'claimed') return;
           const freshData = freshMsg.data();
@@ -574,12 +601,13 @@ async function recoverStuckJobs(devDb: Firestore, devUid: string): Promise<numbe
             });
 
             tx.set(refundLedgerRef, {
+              tenantId: msgTenantId,
               userId,
               type: 'credit',
               amount: parts,
               balanceAfter: nextBalance,
               reason: 'ব্যর্থ SMS ফেরত',
-              createdBy: devUid,
+              createdBy: backendUid,
               createdAt: serverTimestamp(),
             });
           }
@@ -594,7 +622,7 @@ async function recoverStuckJobs(devDb: Firestore, devUid: string): Promise<numbe
           refunded: true,
         });
         if (typeof data.campaignId === 'string' && data.campaignId) {
-          void syncCampaignProgressById(devDb, data.campaignId);
+          void syncCampaignProgressById(backendDb, data.campaignId);
         }
         recovered += 1;
       }
@@ -664,25 +692,38 @@ async function startServer() {
     });
     if (!actor) return;
 
-    const code = String(crypto.randomInt(100000, 1000000));
-    const pairingToken = crypto.randomBytes(32).toString('hex');
-    const nowMs = Date.now();
-    const expiresAtMs = nowMs + PAIRING_CODE_TTL_MS;
-
-    const prevToken = activePairingSlot && !activePairingSlot.used ? activePairingSlot.pairingToken : null;
-
-    // Immediately invalidates any previous active pairing code
-    activePairingSlot = {
-      code,
-      pairingToken,
-      expiresAtMs,
-      used: false,
-      inFlight: false,
-      createdAtMs: nowMs,
-    };
+    const slotKey = pairingSlotKey(actor.tenantId);
 
     try {
       const { db } = await getBackendService();
+      const phoneGate = await checkTenantPhoneLimitGate(db, actor.tenantId);
+      if (!phoneGate.allowed) {
+        res.status(403).json({
+          errorCode: phoneGate.errorCode || 'PHONE_LIMIT_REACHED',
+          message: phoneGate.messageBn || 'লাইসেন্সে অনুমোদিত গেটওয়ে ফোনের সীমা পূর্ণ হয়েছে।',
+        });
+        return;
+      }
+
+      const code = String(crypto.randomInt(100000, 1000000));
+      const pairingToken = crypto.randomBytes(32).toString('hex');
+      const nowMs = Date.now();
+      const expiresAtMs = nowMs + PAIRING_CODE_TTL_MS;
+
+      const prevSlot = activePairingSlots.get(slotKey) ?? null;
+      const prevToken = prevSlot && !prevSlot.used ? prevSlot.pairingToken : null;
+
+      // Immediately invalidates previous active pairing code for THIS tenant/platform only
+      activePairingSlots.set(slotKey, {
+        code,
+        pairingToken,
+        tenantId: actor.tenantId,
+        expiresAtMs,
+        used: false,
+        inFlight: false,
+        createdAtMs: nowMs,
+      });
+
       if (prevToken) {
         try {
           await updateDoc(doc(db, 'pairingCodes', prevToken), {
@@ -695,6 +736,7 @@ async function startServer() {
       }
 
       await setDoc(doc(db, 'pairingCodes', pairingToken), {
+        tenantId: actor.tenantId,
         codeHint: `${code.slice(0, 2)}••••`,
         status: 'active',
         expiresAt: Timestamp.fromMillis(expiresAtMs),
@@ -708,41 +750,41 @@ async function startServer() {
         action: 'gateway_pairing_code_created',
         detailBn: `নতুন ৬ সংখ্যার ফোন পেয়ারিং কোড তৈরি হয়েছে (মেয়াদ ১০ মিনিট)।`,
         targetId: pairingToken.slice(0, 12),
+        tenantId: actor.tenantId,
         actorRole: actor.isOwner ? 'owner' : 'staff',
         adminUid: actor.uid,
         adminName: actor.name,
         adminEmail: actor.email,
+      });
+
+      const envUrl = (process.env.APP_URL ?? '').trim().replace(/\/+$/, '');
+      const proto = (req.header('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
+      const host = req.get('host') || 'localhost:3000';
+      const serverUrl = envUrl && envUrl !== 'MY_APP_URL' ? envUrl : `${proto}://${host}`;
+
+      const qrDataUrl = await QRCode.toDataURL(
+        JSON.stringify({ serverUrl, code }),
+        {
+          width: 240,
+          margin: 2,
+          color: { dark: '#122622', light: '#FFFFFF' },
+        }
+      );
+
+      res.json({
+        code,
+        pairingToken,
+        expiresAtMs,
+        serverUrl,
+        qrDataUrl,
+        ttlSeconds: Math.floor(PAIRING_CODE_TTL_MS / 1000),
       });
     } catch {
       res.status(500).json({
         errorCode: 'PAIRING_DOC_CREATE_FAILED',
         message: 'পেয়ারিং কোড সংরক্ষণ করা সম্ভব হয়নি।',
       });
-      return;
     }
-
-    const envUrl = (process.env.APP_URL ?? '').trim().replace(/\/+$/, '');
-    const proto = (req.header('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
-    const host = req.get('host') || 'localhost:3000';
-    const serverUrl = envUrl && envUrl !== 'MY_APP_URL' ? envUrl : `${proto}://${host}`;
-
-    const qrDataUrl = await QRCode.toDataURL(
-      JSON.stringify({ serverUrl, code }),
-      {
-        width: 240,
-        margin: 2,
-        color: { dark: '#122622', light: '#FFFFFF' },
-      }
-    );
-
-    res.json({
-      code,
-      pairingToken,
-      expiresAtMs,
-      serverUrl,
-      qrDataUrl,
-      ttlSeconds: Math.floor(PAIRING_CODE_TTL_MS / 1000),
-    });
   });
 
   // ---------------------------------------------------------------------------
@@ -779,11 +821,20 @@ async function startServer() {
       return;
     }
 
-    const slot = activePairingSlot;
-    if (!slot) {
+    const allSlots = Array.from(activePairingSlots.values());
+    if (allSlots.length === 0) {
       res.status(401).json({
         errorCode: 'NO_ACTIVE_CODE',
         message: 'কোনো সক্রিয় পেয়ারিং কোড নেই। অ্যাডমিন প্যানেল থেকে নতুন কোড তৈরি করুন।',
+      });
+      return;
+    }
+
+    const slot = allSlots.find((s) => timingSafeEqualStr(rawCode, s.code)) ?? null;
+    if (!slot) {
+      res.status(401).json({
+        errorCode: 'INVALID_CODE',
+        message: 'পেয়ারিং কোডটি সঠিক নয়।',
       });
       return;
     }
@@ -804,12 +855,18 @@ async function startServer() {
       return;
     }
 
-    if (!timingSafeEqualStr(rawCode, slot.code)) {
-      res.status(401).json({
-        errorCode: 'INVALID_CODE',
-        message: 'পেয়ারিং কোডটি সঠিক নয়।',
-      });
-      return;
+    try {
+      const { db: backendDb } = await getBackendService();
+      const phoneGate = await checkTenantPhoneLimitGate(backendDb, slot.tenantId);
+      if (!phoneGate.allowed) {
+        res.status(403).json({
+          errorCode: phoneGate.errorCode || 'PHONE_LIMIT_REACHED',
+          message: phoneGate.messageBn || 'লাইসেন্সে অনুমোদিত গেটওয়ে ফোনের সীমা পূর্ণ হয়েছে।',
+        });
+        return;
+      }
+    } catch {
+      // Proceed if check fails transiently; pairing transaction still validates
     }
 
     slot.inFlight = true;
@@ -865,6 +922,7 @@ async function startServer() {
           maskedKey,
           keyHash,
           pairingToken: slot.pairingToken,
+          tenantId: slot.tenantId ?? null,
           status: 'active',
           paused: false,
           queuePaused: false,
@@ -926,6 +984,7 @@ async function startServer() {
     if (!authCtx) return;
 
     const { session, deviceRef, deviceData } = authCtx;
+    const deviceTenantId = normalizeTenantId(deviceData.tenantId);
     const sims = sanitizeGatewaySims(req.body?.sims);
     const queuePaused = Boolean(req.body?.queuePaused);
     const pauseReason =
@@ -934,7 +993,8 @@ async function startServer() {
         : null;
 
     try {
-      const alertSettings = await loadSimAlertSettings(session.db);
+      const { db: backendDb } = await getBackendService();
+      const alertSettings = await loadSimAlertSettings(backendDb, deviceTenantId);
       const totalBundleRemaining = sims.reduce((sum, s) => sum + s.bundleRemaining, 0);
 
       let nextAlertLevel: BundleAlertLevel = deviceData.lastAlertLevel || 'ok';
@@ -966,7 +1026,8 @@ async function startServer() {
 
       if (emitAlert && nextAlertLevel !== 'ok') {
         const alertId = randomId('alrt');
-        await setDoc(doc(session.db, 'gatewayAlerts', alertId), {
+        await setDoc(doc(backendDb, 'gatewayAlerts', alertId), {
+          tenantId: deviceTenantId,
           deviceId: deviceData.deviceId,
           deviceName: deviceData.deviceName,
           level: nextAlertLevel,
@@ -1002,21 +1063,18 @@ async function startServer() {
 
       // Prompt 09: Optional phone-reported bundles saved as pending confirmation only (never auto-money)
       if (Array.isArray(req.body?.reportedBundles) && req.body.reportedBundles.length > 0) {
-        void getBackendService()
-          .then(({ db: backendDb }) =>
-            recordPendingPhoneBundlesFromHeartbeat(
-              backendDb,
-              {
-                deviceUid: session.uid,
-                deviceId: deviceData.deviceId,
-                deviceName: deviceData.deviceName,
-              },
-              req.body.reportedBundles
-            )
-          )
-          .catch(() => {
-            // Non-fatal
-          });
+        void recordPendingPhoneBundlesFromHeartbeat(
+          backendDb,
+          {
+            deviceUid: session.uid,
+            deviceId: deviceData.deviceId,
+            deviceName: deviceData.deviceName,
+            tenantId: deviceTenantId,
+          },
+          req.body.reportedBundles
+        ).catch(() => {
+          // Non-fatal
+        });
       }
 
       const responsePayload: Record<string, unknown> = {
@@ -1052,16 +1110,18 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // 4. POST /api/gateway/claim { } -> next job or null (atomic)
+  // 4. POST /api/gateway/claim { } -> next job or null (atomic + tenant-isolated)
   // ---------------------------------------------------------------------------
   app.post('/api/gateway/claim', async (req, res) => {
     const authCtx = await authenticateGatewayDevice(req, res, { requireUnpaused: true });
     if (!authCtx) return;
 
     const { session, deviceRef, deviceData } = authCtx;
+    const deviceTenantId = normalizeTenantId(deviceData.tenantId);
 
     try {
-      const alertSettings = await loadSimAlertSettings(session.db);
+      const { db: backendDb, uid: backendUid } = await getBackendService();
+      const alertSettings = await loadSimAlertSettings(backendDb, deviceTenantId);
       const totalBundleRemaining = (deviceData.sims ?? []).reduce(
         (sum, s) => sum + (s.bundleRemaining || 0),
         0
@@ -1078,6 +1138,30 @@ async function startServer() {
           // Non-fatal
         }
       };
+
+      // Prompt 13: Enforce tenant & licence lifecycle on device claim
+      let tenantGraceWindow = false;
+      if (deviceTenantId) {
+        const tenantCtx = await getTenantAndLicenceContext(backendDb, deviceTenantId);
+        const phase = tenantCtx.lifecycle.phase;
+        if (
+          !tenantCtx.tenant ||
+          phase === 'tenant_deleted' ||
+          phase === 'tenant_suspended' ||
+          phase === 'revoked' ||
+          phase === 'expired_paused'
+        ) {
+          await touchLastSeen();
+          res.status(403).json({
+            job: null,
+            licenceBlocked: true,
+            errorCode: 'TENANT_LICENCE_PAUSED',
+            message: tenantCtx.lifecycle.bannerBn || 'প্রোভাইডার লাইসেন্স সক্রিয় না থাকায় কাজ স্থগিত আছে।',
+          });
+          return;
+        }
+        tenantGraceWindow = phase === 'grace_window';
+      }
 
       // Prompt 04: Licence check for licence-bound phones ONLY (unlicensed owner phones are completely unaffected)
       const licenceCheck = await checkGatewayDeviceLicence(getBackendService, {
@@ -1126,21 +1210,33 @@ async function startServer() {
         return;
       }
 
-      // First run stuck-job safety sweep (30-min timeout -> requeue max 2x -> fail & refund)
-      await recoverStuckJobs(session.db, session.uid);
+      // First run stuck-job safety sweep scoped STRICTLY to this tenant/platform
+      await recoverStuckJobs(backendDb, backendUid, deviceTenantId);
 
-      // Fetch pending jobs (no orderBy to avoid composite index; sort in memory)
-      const pendingSnap = await getDocs(
-        query(collection(session.db, 'messages'), where('status', '==', 'pending'), limit(50))
-      );
+      // Fetch pending jobs strictly for THIS tenant/platform (never cross-tenant!)
+      const pendingSnap = deviceTenantId
+        ? await getDocs(
+            query(collection(backendDb, 'messages'), where('tenantId', '==', deviceTenantId), limit(150))
+          )
+        : await getDocs(
+            query(collection(backendDb, 'messages'), where('status', '==', 'pending'), limit(80))
+          );
 
-      if (pendingSnap.empty) {
+      const scopedPendingDocs = pendingSnap.docs.filter((d) => {
+        const data = d.data();
+        if (data.status !== 'pending') return false;
+        if (!evaluateTenantBoundary(deviceTenantId, data.tenantId).allowed) return false;
+        if (tenantGraceWindow && data.smsType === 'campaign') return false;
+        return true;
+      });
+
+      if (scopedPendingDocs.length === 0) {
         await touchLastSeen();
         res.json({ job: null });
         return;
       }
 
-      const candidates = pendingSnap.docs.map((d) => {
+      const candidates = scopedPendingDocs.map((d) => {
         const data = d.data();
         return {
           id: d.id,
@@ -1152,7 +1248,7 @@ async function startServer() {
       const sorted = sortPendingJobsForClaim(candidates);
 
       for (const candidate of sorted) {
-        const msgRef = doc(session.db, 'messages', candidate.id);
+        const msgRef = doc(backendDb, 'messages', candidate.id);
         let claimedPayload: {
           id: string;
           to: string;
@@ -1165,22 +1261,18 @@ async function startServer() {
         } | null = null;
 
         try {
-          claimedPayload = await runTransaction(session.db, async (tx) => {
+          claimedPayload = await runTransaction(backendDb, async (tx) => {
             const msgSnap = await tx.get(msgRef);
             if (!msgSnap.exists()) return null;
             const m = msgSnap.data();
             if (m.status !== 'pending') return null;
+            if (!evaluateTenantBoundary(deviceTenantId, m.tenantId).allowed) return null;
 
             tx.update(msgRef, {
               status: 'claimed',
               claimedByDeviceId: session.uid,
               claimedByDeviceName: deviceData.deviceName,
               claimedAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-
-            tx.update(deviceRef, {
-              lastSeenAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
 
@@ -1200,6 +1292,7 @@ async function startServer() {
         }
 
         if (claimedPayload) {
+          await touchLastSeen();
           res.json({ job: claimedPayload });
           return;
         }
@@ -1222,7 +1315,8 @@ async function startServer() {
     const authCtx = await authenticateGatewayDevice(req, res, { requireUnpaused: false });
     if (!authCtx) return;
 
-    const { session, deviceRef } = authCtx;
+    const { session, deviceRef, deviceData } = authCtx;
+    const deviceTenantId = normalizeTenantId(deviceData.tenantId);
     const jobId = typeof req.body?.jobId === 'string' ? req.body.jobId.trim() : '';
     const incomingStatus = req.body?.status as GatewayReportStatus;
     const simSlotRaw = req.body?.simSlot;
@@ -1260,8 +1354,8 @@ async function startServer() {
     }
 
     try {
-      const msgRef = doc(session.db, 'messages', jobId);
-      // Pre-read message to discover target userId so transaction can read both docs before writing
+      const { db: backendDb, uid: backendUid } = await getBackendService();
+      const msgRef = doc(backendDb, 'messages', jobId);
       const preSnap = await getDoc(msgRef);
       if (!preSnap.exists()) {
         res.status(404).json({
@@ -1272,6 +1366,13 @@ async function startServer() {
       }
 
       const preData = preSnap.data();
+      if (!evaluateTenantBoundary(deviceTenantId, preData.tenantId).allowed) {
+        res.status(404).json({
+          errorCode: 'JOB_NOT_FOUND',
+          message: 'এই jobId-এর কোনো SMS পাওয়া যায়নি।',
+        });
+        return;
+      }
       if (preData.claimedByDeviceId && preData.claimedByDeviceId !== session.uid) {
         res.status(403).json({
           errorCode: 'JOB_NOT_OWNED',
@@ -1281,15 +1382,15 @@ async function startServer() {
       }
 
       const targetUserId = String(preData.userId);
-      const userRef = doc(session.db, 'users', targetUserId);
-      const refundLedgerRef = doc(session.db, 'wallets', targetUserId, 'ledger', randomId('ref'));
+      const msgTenantId = normalizeTenantId(preData.tenantId);
+      const userRef = doc(backendDb, 'users', targetUserId);
+      const refundLedgerRef = doc(backendDb, 'wallets', targetUserId, 'ledger', randomId('ref'));
       const todayDate = getTodayDateKey();
 
-      const result = await runTransaction(session.db, async (tx) => {
-        const [msgSnap, userSnap, devSnap] = await Promise.all([
+      const result = await runTransaction(backendDb, async (tx) => {
+        const [msgSnap, userSnap] = await Promise.all([
           tx.get(msgRef),
           tx.get(userRef),
-          tx.get(deviceRef),
         ]);
 
         if (!msgSnap.exists()) {
@@ -1316,6 +1417,7 @@ async function startServer() {
             status: currentStatus,
             refunded: alreadyRefunded,
             failureCategory: null,
+            incrementDeviceTodaySent: false,
           };
         }
 
@@ -1369,28 +1471,16 @@ async function startServer() {
 
           if (decision.shouldRefund) {
             tx.set(refundLedgerRef, {
+              tenantId: msgTenantId,
               userId: targetUserId,
               type: 'credit',
               amount: parts,
               balanceAfter: nextBalance,
               reason: 'ব্যর্থ SMS ফেরত',
-              createdBy: session.uid,
+              createdBy: backendUid,
               createdAt: serverTimestamp(),
             });
           }
-        }
-
-        if (devSnap.exists()) {
-          const d = devSnap.data() as StoredGatewayDevice;
-          const baseToday = d.todayDate === todayDate ? d.todaySentCount || 0 : 0;
-          const nextToday = baseToday + (decision.shouldIncrementDeviceTodaySent ? 1 : 0);
-
-          tx.update(deviceRef, {
-            todaySentCount: nextToday,
-            todayDate,
-            lastSeenAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
         }
 
         return {
@@ -1401,8 +1491,20 @@ async function startServer() {
           parts: typeof msgData.parts === 'number' ? msgData.parts : 1,
           failureReason: resolvedFailureReason,
           failureCategory: resolvedFailureCategory,
+          incrementDeviceTodaySent: decision.shouldIncrementDeviceTodaySent,
         };
       });
+
+      if (!result.idempotent) {
+        const baseToday = deviceData.todayDate === todayDate ? deviceData.todaySentCount || 0 : 0;
+        const nextToday = baseToday + (result.incrementDeviceTodaySent ? 1 : 0);
+        await updateDoc(deviceRef, {
+          todaySentCount: nextToday,
+          todayDate,
+          lastSeenAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
 
       if (
         !result.idempotent &&
@@ -1420,7 +1522,7 @@ async function startServer() {
       }
 
       if (!result.idempotent && typeof preData.campaignId === 'string' && preData.campaignId) {
-        void syncCampaignProgressById(session.db, preData.campaignId);
+        void syncCampaignProgressById(backendDb, preData.campaignId);
       }
 
       if (
@@ -1534,6 +1636,13 @@ async function startServer() {
     getBackendService,
   });
 
+  // Register Prompt 13 Provider Edition (Reseller Tenants, Setup Wizard, Lifecycle & Support Access) routes
+  registerPrompt13Routes({
+    app,
+    firebaseConfig,
+    getBackendService,
+  });
+
   // Catch-all 404 for unknown /api routes
   app.use('/api', (_req, res) => {
     res.status(404).json({
@@ -1542,9 +1651,25 @@ async function startServer() {
     });
   });
 
-  // Security headers for /admin HTML pages (noindex, nofollow)
+  const stripTenantRoutePrefix = (pathname: string): string => {
+    const m = /^\/t\/[a-z0-9-]+(\/.*)?$/i.exec(pathname);
+    if (!m) return pathname;
+    return m[1] && m[1].length > 0 ? m[1] : '/';
+  };
+
+  const isNoIndexRoute = (pathname: string): boolean => {
+    const stripped = stripTenantRoutePrefix(pathname);
+    return (
+      stripped === '/admin' ||
+      stripped.startsWith('/admin/') ||
+      pathname === '/setup' ||
+      pathname.startsWith('/setup/')
+    );
+  };
+
+  // Security headers for /admin, /t/:slug/admin, and /setup HTML pages (noindex, nofollow)
   app.use((req, res, next) => {
-    if (req.path === '/admin' || req.path.startsWith('/admin/')) {
+    if (isNoIndexRoute(req.path)) {
       res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     }
     next();
@@ -1553,22 +1678,55 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // Frontend Serving (Vite middleware in dev, dist in prod)
   // ---------------------------------------------------------------------------
-  const injectPortalHtmlMeta = (html: string, pathname: string): string => {
+  const injectPortalHtmlMeta = async (html: string, req: Request): Promise<string> => {
     let out = html;
-    const isAdmin = pathname === '/admin' || pathname.startsWith('/admin/');
-    const isMerchant = pathname === '/login' || pathname.startsWith('/login/');
-    const manifestHref = isAdmin
+    const pathname = req.path;
+    const stripped = stripTenantRoutePrefix(pathname);
+    const isAdmin = stripped === '/admin' || stripped.startsWith('/admin/');
+    const isMerchant = stripped === '/login' || stripped.startsWith('/login/');
+    const noIndex = isNoIndexRoute(pathname);
+
+    let tenantSlug: string | null = null;
+    let brandName: string | null = null;
+    try {
+      const slugMatch = /^\/t\/([a-z0-9-]+)(?:\/.*)?$/i.exec(pathname);
+      if (slugMatch?.[1]) {
+        (req.query as Record<string, unknown>).tenantSlug = slugMatch[1].toLowerCase();
+      }
+      const { db } = await getBackendService();
+      const reqCtx = await resolveRequestTenantContext(db, req);
+      if (!reqCtx.notFoundSlug && reqCtx.tenant) {
+        tenantSlug = reqCtx.tenantSlug;
+        const brandDoc = await getTenantSettingDoc(db, reqCtx.tenantId, 'branding');
+        brandName =
+          brandDoc && typeof brandDoc.brandName === 'string' && brandDoc.brandName.trim()
+            ? brandDoc.brandName.trim()
+            : reqCtx.tenant.brandName || null;
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+
+    const baseManifest = isAdmin
       ? '/manifest-admin.webmanifest'
       : isMerchant
         ? '/manifest-merchant.webmanifest'
         : '/manifest-public.webmanifest';
+    const manifestHref = tenantSlug
+      ? `${baseManifest}?tenant=${encodeURIComponent(tenantSlug)}`
+      : baseManifest;
 
     out = out.replace(
       /<link\s+rel=["']manifest["'][^>]*>/i,
       `<link rel="manifest" id="app-manifest-link" href="${manifestHref}" />`
     );
 
-    if (isAdmin && !/<meta\s+name=["']robots["']/i.test(out)) {
+    if (brandName) {
+      const safeTitle = brandName.replace(/[<>&"']/g, '');
+      out = out.replace(/<title>[^<]*<\/title>/i, `<title>${safeTitle} — বাল্ক এসএমএস ও গেটওয়ে</title>`);
+    }
+
+    if (noIndex && !/<meta\s+name=["']robots["']/i.test(out)) {
       out = out.replace(
         '<head>',
         '<head>\n    <meta name="robots" content="noindex, nofollow" />'
@@ -1584,32 +1742,47 @@ async function startServer() {
       appType: 'spa',
     });
 
-    app.get(['/admin', '/admin/*', '/login', '/login/*', '/status', '/docs', '/docs/*'], async (req, res, next) => {
-      if (req.path.includes('.') || req.path.startsWith('/@')) {
-        next();
-        return;
-      }
-      try {
-        const rawHtml = fs.readFileSync(path.resolve(__dirname, 'index.html'), 'utf8');
-        const withPortalMeta = injectPortalHtmlMeta(rawHtml, req.path);
-        const transformed = await vite.transformIndexHtml(req.originalUrl, withPortalMeta);
-        if (req.path === '/admin' || req.path.startsWith('/admin/')) {
-          res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    app.get(
+      [
+        '/admin',
+        '/admin/*',
+        '/login',
+        '/login/*',
+        '/status',
+        '/docs',
+        '/docs/*',
+        '/setup',
+        '/setup/*',
+        '/t/:slug',
+        '/t/:slug/*',
+      ],
+      async (req, res, next) => {
+        if (req.path.includes('.') || req.path.startsWith('/@')) {
+          next();
+          return;
         }
-        res.status(200).setHeader('Content-Type', 'text/html').end(transformed);
-      } catch (err) {
-        next(err);
+        try {
+          const rawHtml = fs.readFileSync(path.resolve(__dirname, 'index.html'), 'utf8');
+          const withPortalMeta = await injectPortalHtmlMeta(rawHtml, req);
+          const transformed = await vite.transformIndexHtml(req.originalUrl, withPortalMeta);
+          if (isNoIndexRoute(req.path)) {
+            res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+          }
+          res.status(200).setHeader('Content-Type', 'text/html').end(transformed);
+        } catch (err) {
+          next(err);
+        }
       }
-    });
+    );
 
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (req, res) => {
+    app.get('*', async (req, res) => {
       const rawHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
-      const withPortalMeta = injectPortalHtmlMeta(rawHtml, req.path);
-      if (req.path === '/admin' || req.path.startsWith('/admin/')) {
+      const withPortalMeta = await injectPortalHtmlMeta(rawHtml, req);
+      if (isNoIndexRoute(req.path)) {
         res.setHeader('X-Robots-Tag', 'noindex, nofollow');
       }
       res.status(200).setHeader('Content-Type', 'text/html').send(withPortalMeta);
@@ -1625,11 +1798,18 @@ async function startServer() {
       void processDueScheduledCampaigns(getBackendService);
     }, 20_000);
 
-    // Background owner proactive alert evaluator (every 60s)
+    // Background owner proactive alert evaluator (platform + active tenants, every 60s)
     setInterval(async () => {
       try {
         const { db } = await getBackendService();
-        await evaluateAndSyncOwnerAlerts(db);
+        const now = Date.now();
+        await evaluateAndSyncOwnerAlerts(db, now, null);
+        const tenantsSnap = await getDocs(query(collection(db, 'tenants'), limit(50)));
+        for (const tDoc of tenantsSnap.docs) {
+          const td = tDoc.data();
+          if (td.status === 'deleted' || td.status === 'suspended') continue;
+          await evaluateAndSyncOwnerAlerts(db, now, tDoc.id).catch(() => {});
+        }
       } catch {
         // Non-fatal
       }

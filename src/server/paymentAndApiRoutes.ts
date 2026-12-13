@@ -67,12 +67,22 @@ import {
   getEditionModeAndOwner,
 } from './licenceAndBrandingRoutes';
 import { lookupFirebaseTokenUser } from './portalAuthRoutes';
-import { isSessionRevokedByTimestamp } from '../utils/portalRules';
+import { buildTenantPrefixedPath, isSessionRevokedByTimestamp } from '../utils/portalRules';
 import { validateMandatoryReason } from '../utils/prompt09Rules';
 import { writeAdminAudit } from './prompt05Routes';
 import { enforceAbusePreSendCheck } from './prompt08Routes';
 import { requireAdminActorOrSend } from './prompt09Routes';
 import { getLiveSecuritySettings, resolveCanonicalBaseUrlForRequest } from './prompt11Routes';
+import {
+  checkTenantOperationalSendGate,
+  checkTenantWebsiteLimitGate,
+  getTenantAndLicenceContext,
+  getTenantSettingDoc,
+  recordCrossTenantProbeAnd404,
+  resolveRequestTenantContext,
+  setTenantSettingDoc,
+} from './prompt13Routes';
+import { evaluateTenantBoundary, normalizeTenantId } from '../utils/prompt13Rules';
 
 export interface ServerFirebaseConfig {
   apiKey: string;
@@ -370,11 +380,15 @@ export async function dispatchCustomerDeliveryWebhook(
     }
 
     const secretData = secretSnap.data() as {
+      tenantId?: unknown;
       url?: string;
       secret?: string;
       sandboxUrl?: string;
       sandboxSecret?: string;
     };
+    const userTenantId = normalizeTenantId(
+      secretData.tenantId ?? (usageSnap.exists() ? usageSnap.data().tenantId : null)
+    );
     const url =
       mode === 'sandbox'
         ? typeof secretData.sandboxUrl === 'string'
@@ -469,6 +483,7 @@ export async function dispatchCustomerDeliveryWebhook(
         logIds.push(logId);
         try {
           await setDoc(doc(db, 'customerWebhookLogs', logId), {
+            tenantId: userTenantId,
             userId: params.userId,
             eventId,
             messageId: params.messageId,
@@ -508,6 +523,7 @@ export async function dispatchCustomerDeliveryWebhook(
           setDoc(
             usageRef,
             {
+              tenantId: userTenantId,
               userId: params.userId,
               consecutiveWebhookFailures: 0,
               updatedAt: serverTimestamp(),
@@ -517,6 +533,7 @@ export async function dispatchCustomerDeliveryWebhook(
           setDoc(
             whMetaRef,
             {
+              tenantId: userTenantId,
               userId: params.userId,
               consecutiveFailures: 0,
               updatedAt: serverTimestamp(),
@@ -529,6 +546,7 @@ export async function dispatchCustomerDeliveryWebhook(
           setDoc(
             usageRef,
             {
+              tenantId: userTenantId,
               userId: params.userId,
               webhookFailuresTotal: increment(1),
               consecutiveWebhookFailures: increment(1),
@@ -540,6 +558,7 @@ export async function dispatchCustomerDeliveryWebhook(
           setDoc(
             whMetaRef,
             {
+              tenantId: userTenantId,
               userId: params.userId,
               totalFailures: increment(1),
               consecutiveFailures: increment(1),
@@ -697,6 +716,7 @@ export function registerPaymentAndApiRoutes(params: {
     db: Firestore;
     svcUid: string;
     userId: string;
+    tenantId: string | null;
     userData: Record<string, unknown>;
     keyHash: string;
     mode: 'live' | 'sandbox';
@@ -723,10 +743,9 @@ export function registerPaymentAndApiRoutes(params: {
     const keyHash = pgVerified ? `pg_${pgVerified.uid}_${mode}` : sha256Hex(rawKey);
 
     try {
-      const [sec, { db, uid: svcUid }] = await Promise.all([
-        getLiveSecuritySettings(getBackendService),
-        getBackendService(),
-      ]);
+      const { db, uid: svcUid } = await getBackendService();
+      const reqCtx = await resolveRequestTenantContext(db, req);
+      const sec = await getLiveSecuritySettings(getBackendService, reqCtx.tenantId);
 
       const maxPerMin =
         mode === 'sandbox'
@@ -803,6 +822,17 @@ export function registerPaymentAndApiRoutes(params: {
       }
 
       const userData = userSnap.data() as Record<string, unknown>;
+      const userTenantId = normalizeTenantId(userData.tenantId);
+
+      if (reqCtx.tenantId && !evaluateTenantBoundary(reqCtx.tenantId, userTenantId).allowed) {
+        res.status(401).json({
+          ok: false,
+          errorCode: 'TENANT_KEY_MISMATCH',
+          message: 'এই API Key-টি এই পোর্টালের জন্য অনুমোদিত নয়।',
+        });
+        return null;
+      }
+
       if (userData.isActive !== true) {
         res.status(403).json({
           ok: false,
@@ -826,7 +856,7 @@ export function registerPaymentAndApiRoutes(params: {
       }
 
       // Prompt 04: In Single-User mode, non-owner customer accounts cannot access live API
-      const edition = await getEditionModeAndOwner(db);
+      const edition = await getEditionModeAndOwner(db, userTenantId);
       if (edition.mode === 'single_user') {
         const role = String(userData.role || 'customer');
         const isOwnerOrAdmin =
@@ -845,6 +875,7 @@ export function registerPaymentAndApiRoutes(params: {
         db,
         svcUid,
         userId: resolvedUserId,
+        tenantId: userTenantId,
         userData,
         keyHash,
         mode,
@@ -871,13 +902,17 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const [cfgSnap, pubSnap] = await Promise.all([
-        getDoc(doc(db, 'settings', 'paymentConfig')),
-        getDoc(doc(db, 'settings', 'paymentPublic')),
+      const [cfgData, pubData] = await Promise.all([
+        getTenantSettingDoc(db, actor.tenantId, 'paymentConfig'),
+        getTenantSettingDoc(db, actor.tenantId, 'paymentPublic'),
       ]);
 
-      const cfg = cfgSnap.exists() ? cfgSnap.data() : {};
-      const pub = pubSnap.exists() ? pubSnap.data() : {};
+      const cfg = cfgData ?? {};
+      const pub = pubData ?? {};
+      const baseOrigin = await resolveCanonicalBaseUrlForRequest(req, getBackendService);
+      const webhookEndpointUrl = `${baseOrigin}/api/payments/payverify/webhook${
+        actor.tenantId ? `?tenant=${encodeURIComponent(actor.tenantId)}` : ''
+      }`;
 
       res.json({
         ok: true,
@@ -902,7 +937,7 @@ export function registerPaymentAndApiRoutes(params: {
                 : DEFAULT_MIN_TOPUP_SMS,
           updatedAt: toIsoSafe(cfg.updatedAt),
         },
-        webhookEndpointUrl: `${await resolveCanonicalBaseUrlForRequest(req, getBackendService)}/api/payments/payverify/webhook`,
+        webhookEndpointUrl,
       });
     } catch {
       res.status(500).json({
@@ -974,17 +1009,16 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const secretRef = doc(db, 'serverSecrets', 'payverify');
-      const cfgRef = doc(db, 'settings', 'paymentConfig');
-      const pubRef = doc(db, 'settings', 'paymentPublic');
+      const secretDocId = actor.tenantId ? `tenant_${actor.tenantId}_payverify` : 'payverify';
+      const secretRef = doc(db, 'serverSecrets', secretDocId);
 
-      const [existingSecretSnap, existingCfgSnap] = await Promise.all([
+      const [existingSecretSnap, existingCfgData] = await Promise.all([
         getDoc(secretRef),
-        getDoc(cfgRef),
+        getTenantSettingDoc(db, actor.tenantId, 'paymentConfig'),
       ]);
 
       const prevSecret = existingSecretSnap.exists() ? existingSecretSnap.data() : {};
-      const prevCfg = existingCfgSnap.exists() ? existingCfgSnap.data() : {};
+      const prevCfg = existingCfgData ?? {};
 
       const finalBaseUrl =
         validatedBaseUrl !== undefined
@@ -1014,6 +1048,7 @@ export function registerPaymentAndApiRoutes(params: {
             : DEFAULT_MIN_TOPUP_SMS;
 
       await setDoc(secretRef, {
+        tenantId: actor.tenantId,
         baseUrl: finalBaseUrl,
         storeKey: finalStoreKey,
         webhookSecret: finalWebhookSecret,
@@ -1038,9 +1073,9 @@ export function registerPaymentAndApiRoutes(params: {
         updatedAt: serverTimestamp(),
       };
 
-      await setDoc(cfgRef, cfgPayload);
+      await setTenantSettingDoc(db, actor.tenantId, 'paymentConfig', cfgPayload);
 
-      await setDoc(pubRef, {
+      await setTenantSettingDoc(db, actor.tenantId, 'paymentPublic', {
         topUpRateBdt: finalTopUpRate,
         minTopUpSms: finalMinTopUp,
         payverifyConfigured: Boolean(finalBaseUrl && finalStoreKey && finalWebhookSecret),
@@ -1048,6 +1083,7 @@ export function registerPaymentAndApiRoutes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'security',
         action: 'payment_settings_updated',
         detailBn: `PayVerify ও টপ-আপ সেটিংস আপডেট করা হয়েছে (রেট: ৳${finalTopUpRate}/SMS, সর্বনিম্ন: ${finalMinTopUp} SMS)।`,
@@ -1057,8 +1093,7 @@ export function registerPaymentAndApiRoutes(params: {
         adminEmail: actor.email,
       });
 
-      const freshCfgSnap = await getDoc(cfgRef);
-      const fresh = freshCfgSnap.data() || {};
+      const fresh = (await getTenantSettingDoc(db, actor.tenantId, 'paymentConfig')) || {};
 
       res.json({
         ok: true,
@@ -1091,7 +1126,8 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const secretSnap = await getDoc(doc(db, 'serverSecrets', 'payverify'));
+      const secretDocId = actor.tenantId ? `tenant_${actor.tenantId}_payverify` : 'payverify';
+      const secretSnap = await getDoc(doc(db, 'serverSecrets', secretDocId));
       const data = secretSnap.exists() ? secretSnap.data() : {};
 
       const baseUrl = typeof data.baseUrl === 'string' ? data.baseUrl.trim() : '';
@@ -1137,14 +1173,10 @@ export function registerPaymentAndApiRoutes(params: {
       }
 
       if (checks.reachable) {
-        await setDoc(
-          doc(db, 'settings', 'paymentConfig'),
-          {
-            lastTestOk: true,
-            lastTestVerifiedAt: serverTimestamp(),
-          },
-          { merge: true }
-        ).catch(() => {});
+        await setTenantSettingDoc(db, actor.tenantId, 'paymentConfig', {
+          lastTestOk: true,
+          lastTestVerifiedAt: serverTimestamp(),
+        }).catch(() => {});
       }
 
       res.json({
@@ -1200,6 +1232,18 @@ export function registerPaymentAndApiRoutes(params: {
       }
 
       const preData = preSnap.data();
+      const purchaseTid = normalizeTenantId(preData.tenantId);
+      if (!evaluateTenantBoundary(actor.tenantId, purchaseTid).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `purchases/${purchaseId}`,
+          targetTenantId: purchaseTid,
+        });
+        return;
+      }
+
       const targetUserId = String(preData.userId);
       const userRef = doc(db, 'users', targetUserId);
       const adminName = actor.name;
@@ -1246,6 +1290,7 @@ export function registerPaymentAndApiRoutes(params: {
         tx.update(userRef, userUpdate);
 
         tx.set(ledgerRef, {
+          tenantId: purchaseTid,
           userId: targetUserId,
           type: 'credit',
           amount: smsCount,
@@ -1256,6 +1301,7 @@ export function registerPaymentAndApiRoutes(params: {
         });
 
         tx.set(auditRef, {
+          tenantId: purchaseTid,
           purchaseId,
           reference: String(p.reference),
           userId: targetUserId,
@@ -1282,6 +1328,7 @@ export function registerPaymentAndApiRoutes(params: {
       }
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'money',
         action: 'manual_mark_paid',
         detailBn: `${String(preData.userName || 'গ্রাহক')}-এর ${String(preData.reference || purchaseId)} অর্ডারে ${txResult.smsCount} SMS ম্যানুয়ালি পরিশোধিত চিহ্নিত করা হয়েছে।`,
@@ -1329,7 +1376,15 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const edition = await getEditionModeAndOwner(db);
+      const userSnap = await getDoc(doc(db, 'users', userId));
+      if (!userSnap.exists()) {
+        res.status(404).json({ ok: false, errorCode: 'USER_NOT_FOUND', message: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
+        return;
+      }
+      const userData = userSnap.data();
+      const userTenantId = normalizeTenantId(userData.tenantId);
+
+      const edition = await getEditionModeAndOwner(db, userTenantId);
       if (edition.mode === 'single_user') {
         res.status(403).json({
           ok: false,
@@ -1338,17 +1393,6 @@ export function registerPaymentAndApiRoutes(params: {
         });
         return;
       }
-      const [userSnap, pubSnap, secretSnap] = await Promise.all([
-        getDoc(doc(db, 'users', userId)),
-        getDoc(doc(db, 'settings', 'paymentPublic')),
-        getDoc(doc(db, 'serverSecrets', 'payverify')),
-      ]);
-
-      if (!userSnap.exists()) {
-        res.status(404).json({ ok: false, errorCode: 'USER_NOT_FOUND', message: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
-        return;
-      }
-      const userData = userSnap.data();
       if (userData.isActive !== true) {
         res.status(403).json({
           ok: false,
@@ -1358,7 +1402,25 @@ export function registerPaymentAndApiRoutes(params: {
         return;
       }
 
-      const pub = pubSnap.exists() ? pubSnap.data() : {};
+      const tenantCtx = await getTenantAndLicenceContext(db, userTenantId);
+      if (!tenantCtx.lifecycle.allowNewPurchases) {
+        res.status(403).json({
+          ok: false,
+          errorCode: 'LICENCE_PURCHASE_PAUSED',
+          message:
+            tenantCtx.lifecycle.bannerBn ||
+            'লাইসেন্সের মেয়াদ বা অবস্থার কারণে এই মুহূর্তে নতুন ক্রয় ও রিচার্জ স্থগিত রয়েছে।',
+        });
+        return;
+      }
+
+      const secretDocId = userTenantId ? `tenant_${userTenantId}_payverify` : 'payverify';
+      const [pubData, secretSnap] = await Promise.all([
+        getTenantSettingDoc(db, userTenantId, 'paymentPublic'),
+        getDoc(doc(db, 'serverSecrets', secretDocId)),
+      ]);
+
+      const pub = pubData ?? {};
       const topUpRateBdt =
         typeof pub.topUpRateBdt === 'number' ? pub.topUpRateBdt : DEFAULT_TOPUP_RATE_BDT;
       const minTopUpSms =
@@ -1376,7 +1438,7 @@ export function registerPaymentAndApiRoutes(params: {
           return;
         }
         const planSnap = await getDoc(doc(db, 'plans', planId));
-        if (!planSnap.exists()) {
+        if (!planSnap.exists() || !evaluateTenantBoundary(userTenantId, planSnap.data().tenantId).allowed) {
           res.status(404).json({ ok: false, errorCode: 'PLAN_NOT_FOUND', message: 'নির্বাচিত প্ল্যানটি পাওয়া যায়নি।' });
           return;
         }
@@ -1385,7 +1447,7 @@ export function registerPaymentAndApiRoutes(params: {
         amountBdt = Number(plan.priceBdt || 0);
         resolvedPlanId = String(plan.id);
         resolvedPlanName = String(plan.name);
-        description = `SendX BD ${resolvedPlanName} (${smsCount} SMS)`;
+        description = `${resolvedPlanName} (${smsCount} SMS)`;
       } else {
         const requestedSms = Math.floor(Number(smsCountRaw));
         if (!Number.isFinite(requestedSms) || requestedSms < minTopUpSms) {
@@ -1406,15 +1468,21 @@ export function registerPaymentAndApiRoutes(params: {
         }
         smsCount = requestedSms;
         amountBdt = calculateTopUpAmountBdt(smsCount, topUpRateBdt);
-        description = `SendX BD কাস্টম টপ-আপ (${smsCount} SMS)`;
+        description = `কাস্টম টপ-আপ (${smsCount} SMS)`;
       }
 
       const purchaseId = randomDocId('pur');
       const reference = generatePurchaseReference();
       const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
       const origin = await resolveCanonicalBaseUrlForRequest(req, getBackendService);
-      const returnUrl = `${origin}${returnPath}${returnPath.includes('?') ? '&' : '?'}payment=return&ref=${encodeURIComponent(reference)}`;
-      const webhookUrl = `${origin}/api/payments/payverify/webhook`;
+      const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
+      const effectiveReturnPath = slugHdr
+        ? buildTenantPrefixedPath(returnPath, slugHdr)
+        : returnPath;
+      const returnUrl = `${origin}${effectiveReturnPath}${effectiveReturnPath.includes('?') ? '&' : '?'}payment=return&ref=${encodeURIComponent(reference)}`;
+      const webhookUrl = `${origin}/api/payments/payverify/webhook${
+        userTenantId ? `?tenant=${encodeURIComponent(userTenantId)}` : ''
+      }`;
 
       const pvSecrets = secretSnap.exists() ? secretSnap.data() : {};
       const pvBaseUrl = typeof pvSecrets.baseUrl === 'string' ? pvSecrets.baseUrl.trim() : '';
@@ -1433,6 +1501,7 @@ export function registerPaymentAndApiRoutes(params: {
       });
 
       await setDoc(doc(db, 'purchases', purchaseId), {
+        tenantId: userTenantId,
         reference,
         userId,
         userName: String(userData.name || ''),
@@ -1509,11 +1578,6 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db, uid: svcUid } = await getBackendService();
-      const secretSnap = await getDoc(doc(db, 'serverSecrets', 'payverify'));
-      const configuredSecret =
-        secretSnap.exists() && typeof secretSnap.data().webhookSecret === 'string'
-          ? secretSnap.data().webhookSecret.trim()
-          : '';
 
       const signatureHeader =
         req.header('x-payverify-signature') ||
@@ -1528,9 +1592,29 @@ export function registerPaymentAndApiRoutes(params: {
       const referenceHint =
         typeof refHintRaw === 'string' ? refHintRaw.trim().slice(0, 64) : null;
 
+      // Resolve tenant context from query param OR matching purchase document so each tenant's PayVerify secret is verified independently
+      const queryTid = normalizeTenantId(req.query?.tenant);
+      let prePurchaseSnap = referenceHint
+        ? await getDocs(
+            query(collection(db, 'purchases'), where('reference', '==', referenceHint), limit(1))
+          )
+        : null;
+      const purchaseTid =
+        prePurchaseSnap && !prePurchaseSnap.empty
+          ? normalizeTenantId(prePurchaseSnap.docs[0].data().tenantId)
+          : queryTid;
+
+      const secretDocId = purchaseTid ? `tenant_${purchaseTid}_payverify` : 'payverify';
+      const secretSnap = await getDoc(doc(db, 'serverSecrets', secretDocId));
+      const configuredSecret =
+        secretSnap.exists() && typeof secretSnap.data().webhookSecret === 'string'
+          ? secretSnap.data().webhookSecret.trim()
+          : '';
+
       const logRejection = async (reason: string) => {
         try {
           await setDoc(doc(db, 'webhookRejections', randomDocId('wrj')), {
+            tenantId: purchaseTid,
             reason: reason.slice(0, 200),
             referenceHint,
             createdAt: serverTimestamp(),
@@ -1596,9 +1680,11 @@ export function registerPaymentAndApiRoutes(params: {
         return;
       }
 
-      const purchaseSnap = await getDocs(
-        query(collection(db, 'purchases'), where('reference', '==', reference), limit(1))
-      );
+      const purchaseSnap =
+        prePurchaseSnap ??
+        (await getDocs(
+          query(collection(db, 'purchases'), where('reference', '==', reference), limit(1))
+        ));
       if (purchaseSnap.empty) {
         await logRejection(`অজানা অর্ডার রেফারেন্স (${reference})`);
         res.status(404).json({
@@ -1611,6 +1697,7 @@ export function registerPaymentAndApiRoutes(params: {
 
       const purchaseDoc = purchaseSnap.docs[0];
       const purchaseRef = purchaseDoc.ref;
+      const purchaseDocTid = normalizeTenantId(purchaseDoc.data().tenantId);
       const targetUserId = String(purchaseDoc.data().userId);
       const userRef = doc(db, 'users', targetUserId);
       const txKey = `tx_${sha256Hex(transactionId).slice(0, 48)}`;
@@ -1665,6 +1752,7 @@ export function registerPaymentAndApiRoutes(params: {
         const nextTotalGiven = Number(u.totalCreditsGiven || 0) + smsCount;
 
         tx.set(processedTxRef, {
+          tenantId: purchaseDocTid,
           transactionId,
           purchaseId: pSnap.id,
           reference,
@@ -1692,6 +1780,7 @@ export function registerPaymentAndApiRoutes(params: {
         tx.update(userRef, userUpdate);
 
         tx.set(ledgerRef, {
+          tenantId: purchaseDocTid,
           userId: targetUserId,
           type: 'credit',
           amount: smsCount,
@@ -1755,16 +1844,6 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const edition = await getEditionModeAndOwner(db);
-      if (edition.mode === 'single_user') {
-        res.status(403).json({
-          ok: false,
-          errorCode: 'SINGLE_USER_MODE_ACTIVE',
-          message: 'এই সিস্টেমটি Single-User মোডে চালু আছে। পাবলিক রিচার্জ লিংক বর্তমানে বন্ধ রয়েছে।',
-        });
-        return;
-      }
-
       const siteSnap = await getDocs(
         query(collection(db, 'websites'), where('rechargeToken', '==', token), limit(1))
       );
@@ -1778,7 +1857,31 @@ export function registerPaymentAndApiRoutes(params: {
       }
 
       const siteData = siteSnap.docs[0].data();
-      const userSnap = await getDoc(doc(db, 'users', String(siteData.userId)));
+      const siteTenantId = normalizeTenantId(siteData.tenantId);
+
+      const [edition, tenantCtx, userSnap] = await Promise.all([
+        getEditionModeAndOwner(db, siteTenantId),
+        getTenantAndLicenceContext(db, siteTenantId),
+        getDoc(doc(db, 'users', String(siteData.userId))),
+      ]);
+
+      if (edition.mode === 'single_user') {
+        res.status(403).json({
+          ok: false,
+          errorCode: 'SINGLE_USER_MODE_ACTIVE',
+          message: 'এই সিস্টেমটি Single-User মোডে চালু আছে। পাবলিক রিচার্জ লিংক বর্তমানে বন্ধ রয়েছে।',
+        });
+        return;
+      }
+      if (!tenantCtx.lifecycle.allowNewPurchases) {
+        res.status(403).json({
+          ok: false,
+          errorCode: 'LICENCE_PURCHASE_PAUSED',
+          message: tenantCtx.lifecycle.bannerBn || 'এই মুহূর্তে পাবলিক রিচার্জ বন্ধ রয়েছে।',
+        });
+        return;
+      }
+
       if (!userSnap.exists() || userSnap.data().isActive !== true) {
         res.status(403).json({
           ok: false,
@@ -1788,13 +1891,16 @@ export function registerPaymentAndApiRoutes(params: {
         return;
       }
 
-      const [plansSnap, pubSnap, brandSnap] = await Promise.all([
-        getDocs(query(collection(db, 'plans'), limit(10))),
-        getDoc(doc(db, 'settings', 'paymentPublic')),
-        getDoc(doc(db, 'settings', 'branding')),
+      const [plansSnap, pubData, brandData] = await Promise.all([
+        siteTenantId
+          ? getDocs(query(collection(db, 'plans'), where('tenantId', '==', siteTenantId), limit(15)))
+          : getDocs(query(collection(db, 'plans'), limit(15))),
+        getTenantSettingDoc(db, siteTenantId, 'paymentPublic'),
+        getTenantSettingDoc(db, siteTenantId, 'branding'),
       ]);
 
       const plans = plansSnap.docs
+        .filter((d) => evaluateTenantBoundary(siteTenantId, d.data().tenantId).allowed)
         .map((d) => {
           const p = d.data();
           return {
@@ -1808,8 +1914,8 @@ export function registerPaymentAndApiRoutes(params: {
         })
         .sort((a, b) => a.sortOrder - b.sortOrder);
 
-      const pub = pubSnap.exists() ? pubSnap.data() : {};
-      const brand = brandSnap.exists() ? brandSnap.data() : {};
+      const pub = pubData ?? {};
+      const brand = brandData ?? {};
       const preset = resolveAccentPreset(
         typeof brand.accentColor === 'string' ? brand.accentColor : undefined
       );
@@ -1821,6 +1927,7 @@ export function registerPaymentAndApiRoutes(params: {
       // Strictly ZERO customer PII (no email, no balance, no API key)
       res.json({
         ok: true,
+        tenantId: siteTenantId,
         website: {
           name: String(siteData.name),
           domain: String(siteData.domain),
@@ -1864,16 +1971,6 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const edition = await getEditionModeAndOwner(db);
-      if (edition.mode === 'single_user') {
-        res.status(403).json({
-          ok: false,
-          errorCode: 'SINGLE_USER_MODE_ACTIVE',
-          message: 'এই সিস্টেমটি Single-User মোডে চালু আছে। পাবলিক রিচার্জ বর্তমানে বন্ধ রয়েছে।',
-        });
-        return;
-      }
-
       const siteSnap = await getDocs(
         query(collection(db, 'websites'), where('rechargeToken', '==', token), limit(1))
       );
@@ -1888,6 +1985,17 @@ export function registerPaymentAndApiRoutes(params: {
 
       const siteDoc = siteSnap.docs[0];
       const siteData = siteDoc.data();
+      const siteTenantId = normalizeTenantId(siteData.tenantId);
+      const edition = await getEditionModeAndOwner(db, siteTenantId);
+      if (edition.mode === 'single_user') {
+        res.status(403).json({
+          ok: false,
+          errorCode: 'SINGLE_USER_MODE_ACTIVE',
+          message: 'এই সিস্টেমটি Single-User মোডে চালু আছে। পাবলিক রিচার্জ বর্তমানে বন্ধ রয়েছে।',
+        });
+        return;
+      }
+
       const type = req.body?.type === 'topup' ? 'topup' : 'plan';
 
       await executeCheckoutCreation({
@@ -2036,6 +2144,8 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
+      const userSnap = await getDoc(doc(db, 'users', user.uid));
+      const userTenantId = userSnap.exists() ? normalizeTenantId(userSnap.data().tenantId) : null;
       const secretRef = doc(db, 'serverSecrets', `cwh_${user.uid}`);
       const metaRef = doc(db, 'customerWebhooks', user.uid);
 
@@ -2090,6 +2200,7 @@ export function registerPaymentAndApiRoutes(params: {
       }
 
       await setDoc(secretRef, {
+        tenantId: userTenantId,
         userId: user.uid,
         url: nextLiveUrl,
         secret: finalSecret,
@@ -2104,6 +2215,7 @@ export function registerPaymentAndApiRoutes(params: {
       await setDoc(
         metaRef,
         {
+          tenantId: userTenantId,
           userId: user.uid,
           url: nextLiveUrl,
           maskedSecret,
@@ -2148,7 +2260,14 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const secretSnap = await getDoc(doc(db, 'serverSecrets', `cwh_${user.uid}`));
+      const [secretSnap, userSnap] = await Promise.all([
+        getDoc(doc(db, 'serverSecrets', `cwh_${user.uid}`)),
+        getDoc(doc(db, 'users', user.uid)),
+      ]);
+      const userTenantId = normalizeTenantId(
+        (secretSnap.exists() ? secretSnap.data().tenantId : null) ??
+          (userSnap.exists() ? userSnap.data().tenantId : null)
+      );
       if (!secretSnap.exists()) {
         res.status(400).json({
           ok: false,
@@ -2256,6 +2375,7 @@ export function registerPaymentAndApiRoutes(params: {
               });
           try {
             await setDoc(doc(db, 'customerWebhookLogs', randomDocId('whl')), {
+              tenantId: userTenantId,
               userId: user.uid,
               eventId,
               messageId: testMsgId,
@@ -2299,6 +2419,7 @@ export function registerPaymentAndApiRoutes(params: {
           setDoc(
             usageRef,
             {
+              tenantId: userTenantId,
               userId: user.uid,
               webhooksPaused: false,
               pausedReasonBn: null,
@@ -2310,6 +2431,7 @@ export function registerPaymentAndApiRoutes(params: {
           setDoc(
             whMetaRef,
             {
+              tenantId: userTenantId,
               userId: user.uid,
               webhooksPaused: false,
               pausedReasonBn: null,
@@ -2339,6 +2461,69 @@ export function registerPaymentAndApiRoutes(params: {
         ok: false,
         errorCode: 'WEBHOOK_TEST_FAILED',
         messageBn: 'টেস্ট Webhook পাঠানো সম্ভব হয়নি।',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // F2. CUSTOMER WEBSITES (Server-Side Limit Check + Tenant Stamp)
+  // ---------------------------------------------------------------------------
+  app.post('/api/customer/websites', async (req, res) => {
+    const user = await verifyCustomerBearerToken(firebaseConfig, extractBearer(req), getBackendService);
+    if (!user) {
+      res.status(401).json({ ok: false, errorCode: 'UNAUTHORIZED', message: 'আগে লগইন করুন।' });
+      return;
+    }
+
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+    const domainRaw = typeof req.body?.domain === 'string' ? req.body.domain.trim().slice(0, 120) : '';
+    if (!name || !domainRaw) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_WEBSITE',
+        message: 'ওয়েবসাইটের নাম এবং ডোমেইন লিখুন।',
+      });
+      return;
+    }
+
+    try {
+      const { db } = await getBackendService();
+      const userSnap = await getDoc(doc(db, 'users', user.uid));
+      const userTenantId = userSnap.exists() ? normalizeTenantId(userSnap.data().tenantId) : null;
+
+      const limitGate = await checkTenantWebsiteLimitGate(db, userTenantId, user.uid);
+      if (!limitGate.allowed) {
+        res.status(403).json({
+          ok: false,
+          errorCode: limitGate.errorCode || 'WEBSITE_LIMIT_REACHED',
+          message: limitGate.messageBn || 'ওয়েবসাইট যোগ করার সীমা পূর্ণ হয়েছে।',
+        });
+        return;
+      }
+
+      const websiteId = randomDocId('web');
+      const rechargeToken = `rcg_${crypto.randomBytes(16).toString('hex')}`;
+      await setDoc(doc(db, 'websites', websiteId), {
+        tenantId: userTenantId,
+        userId: user.uid,
+        name,
+        domain: domainRaw,
+        rechargeToken,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      res.status(201).json({
+        ok: true,
+        id: websiteId,
+        rechargeToken,
+        message: 'ওয়েবসাইট সংরক্ষিত হয়েছে।',
+      });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'WEBSITE_CREATE_FAILED',
+        message: 'ওয়েবসাইট যোগ করা সম্ভব হয়নি।',
       });
     }
   });
@@ -2669,6 +2854,7 @@ export function registerPaymentAndApiRoutes(params: {
 
         await Promise.all([
           setDoc(doc(ctx.db, 'sandboxMessages', sbmId), {
+            tenantId: ctx.tenantId,
             userId: ctx.userId,
             websiteId: resolvedWebsiteId,
             websiteName: resolvedWebsiteName,
@@ -2697,6 +2883,7 @@ export function registerPaymentAndApiRoutes(params: {
           setDoc(
             doc(ctx.db, 'customerSandboxUsage', ctx.userId),
             {
+              tenantId: ctx.tenantId,
               userId: ctx.userId,
               sandboxCallsTotal: increment(1),
               sandboxLastCallAt: serverTimestamp(),
@@ -2740,13 +2927,29 @@ export function registerPaymentAndApiRoutes(params: {
       const singleUserGate = await evaluateSingleUserSendOnServer(
         ctx.db,
         ctx.userId,
-        String(ctx.userData.role || 'customer')
+        String(ctx.userData.role || 'customer'),
+        ctx.tenantId
       );
       if (!singleUserGate.allowed) {
         res.status(403).json({
           ok: false,
           errorCode: singleUserGate.errorCode || 'SINGLE_USER_SEND_BLOCKED',
           message: singleUserGate.reasonBn || 'এই মুহূর্তে SMS পাঠানো বন্ধ আছে।',
+        });
+        return;
+      }
+
+      const tenantGate = await checkTenantOperationalSendGate(
+        ctx.db,
+        ctx.tenantId,
+        smsType,
+        analysis.parts
+      );
+      if (!tenantGate.allowed) {
+        res.status(403).json({
+          ok: false,
+          errorCode: tenantGate.errorCode || 'TENANT_SEND_BLOCKED',
+          message: tenantGate.messageBn || 'এই মুহূর্তে SMS পাঠানো বন্ধ আছে।',
         });
         return;
       }
@@ -2764,6 +2967,7 @@ export function registerPaymentAndApiRoutes(params: {
       const abuseCheck = await enforceAbusePreSendCheck({
         db: ctx.db,
         userId: ctx.userId,
+        tenantId: ctx.tenantId,
         isSingleUserOwner: singleUserGate.skipWalletDeduction,
         smsType,
         priority,
@@ -2804,6 +3008,7 @@ export function registerPaymentAndApiRoutes(params: {
           if (!skipWalletHold) {
             tx.update(userRefHold, { smsBalance: nextBal, updatedAt: serverTimestamp() });
             tx.set(ledgerRefHold, {
+              tenantId: ctx.tenantId,
               userId: ctx.userId,
               type: 'debit',
               amount: analysis.parts,
@@ -2814,6 +3019,7 @@ export function registerPaymentAndApiRoutes(params: {
             });
           }
           tx.set(doc(ctx.db, 'campaigns', campId), {
+            tenantId: ctx.tenantId,
             userId: ctx.userId,
             userName: String(u.name || ''),
             name: `API বার্তা (${phoneCheck.normalized})`,
@@ -2924,6 +3130,7 @@ export function registerPaymentAndApiRoutes(params: {
         });
 
         tx.set(msgRef, {
+          tenantId: ctx.tenantId,
           userId: ctx.userId,
           userName: String(u.name || ''),
           websiteId: resolvedWebsiteId,
@@ -2945,6 +3152,7 @@ export function registerPaymentAndApiRoutes(params: {
 
         if (!skipWallet) {
           tx.set(ledgerRef, {
+            tenantId: ctx.tenantId,
             userId: ctx.userId,
             type: 'debit',
             amount: analysis.parts,
@@ -3122,6 +3330,7 @@ export function registerPaymentAndApiRoutes(params: {
             const behavior: 'always_delivered' | 'always_failed' =
               testScenario === 'always_failed' ? 'always_failed' : 'always_delivered';
             batch.set(doc(ctx.db, 'sandboxMessages', messageIds[idx]), {
+              tenantId: ctx.tenantId,
               userId: ctx.userId,
               websiteId: resolvedWebsiteId,
               websiteName: resolvedWebsiteName,
@@ -3155,6 +3364,7 @@ export function registerPaymentAndApiRoutes(params: {
           setDoc(
             doc(ctx.db, 'customerSandboxUsage', ctx.userId),
             {
+              tenantId: ctx.tenantId,
               userId: ctx.userId,
               sandboxCallsTotal: increment(1),
               sandboxLastCallAt: serverTimestamp(),
@@ -3204,13 +3414,29 @@ export function registerPaymentAndApiRoutes(params: {
       const singleUserGate = await evaluateSingleUserSendOnServer(
         ctx.db,
         ctx.userId,
-        String(ctx.userData.role || 'customer')
+        String(ctx.userData.role || 'customer'),
+        ctx.tenantId
       );
       if (!singleUserGate.allowed) {
         res.status(403).json({
           ok: false,
           errorCode: singleUserGate.errorCode || 'SINGLE_USER_SEND_BLOCKED',
           message: singleUserGate.reasonBn || 'এই মুহূর্তে SMS পাঠানো বন্ধ আছে।',
+        });
+        return;
+      }
+
+      const tenantGate = await checkTenantOperationalSendGate(
+        ctx.db,
+        ctx.tenantId,
+        smsType,
+        cost.totalParts
+      );
+      if (!tenantGate.allowed) {
+        res.status(403).json({
+          ok: false,
+          errorCode: tenantGate.errorCode || 'TENANT_SEND_BLOCKED',
+          message: tenantGate.messageBn || 'এই মুহূর্তে SMS পাঠানো বন্ধ আছে।',
         });
         return;
       }
@@ -3228,6 +3454,7 @@ export function registerPaymentAndApiRoutes(params: {
       const abuseCheck = await enforceAbusePreSendCheck({
         db: ctx.db,
         userId: ctx.userId,
+        tenantId: ctx.tenantId,
         isSingleUserOwner: singleUserGate.skipWalletDeduction,
         smsType,
         priority,
@@ -3271,6 +3498,7 @@ export function registerPaymentAndApiRoutes(params: {
           if (!skipWalletHold) {
             tx.update(userRefHold, { smsBalance: nextBal, updatedAt: serverTimestamp() });
             tx.set(ledgerRefHold, {
+              tenantId: ctx.tenantId,
               userId: ctx.userId,
               type: 'debit',
               amount: finalTotalParts,
@@ -3281,6 +3509,7 @@ export function registerPaymentAndApiRoutes(params: {
             });
           }
           tx.set(doc(ctx.db, 'campaigns', campId), {
+            tenantId: ctx.tenantId,
             userId: ctx.userId,
             userName: String(u.name || ''),
             name: `API বাল্ক (${finalRecipients.length} প্রাপক)`,
@@ -3393,6 +3622,7 @@ export function registerPaymentAndApiRoutes(params: {
 
         if (!skipWallet) {
           tx.set(ledgerRef, {
+            tenantId: ctx.tenantId,
             userId: ctx.userId,
             type: 'debit',
             amount: finalTotalParts,
@@ -3441,6 +3671,7 @@ export function registerPaymentAndApiRoutes(params: {
         for (let j = 0; j < slice.length; j += 1) {
           const idx = i + j;
           batch.set(doc(ctx.db, 'messages', messageIds[idx]), {
+            tenantId: ctx.tenantId,
             userId: ctx.userId,
             userName: txResult.userName,
             websiteId: resolvedWebsiteId,

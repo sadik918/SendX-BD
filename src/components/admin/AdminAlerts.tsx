@@ -35,6 +35,7 @@ const TARGET_TAB_LABELS: Record<OwnerAlertTargetTab, string> = {
   reports: 'রিপোর্ট দেখুন',
   payments: 'পেমেন্ট দেখুন',
   licences: 'লাইসেন্স দেখুন',
+  providers: 'প্রোভাইডার দেখুন',
   owner_campaigns: 'ক্যাম্পেইন দেখুন',
   abuse: 'অপব্যবহার সুরক্ষা দেখুন',
   support: 'সাপোর্ট টিকিট দেখুন',

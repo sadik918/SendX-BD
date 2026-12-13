@@ -16,6 +16,7 @@
         "totalCreditsGiven": { "type": "integer" },
         "totalSent": { "type": "integer" },
         "totalPending": { "type": "integer" },
+        "tenantId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -36,6 +37,7 @@
         "priceBdt": { "type": "integer" },
         "isPopular": { "type": "boolean" },
         "sortOrder": { "type": "integer" },
+        "tenantId": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "name", "smsCount", "priceBdt", "isPopular", "sortOrder", "updatedAt"]
@@ -581,6 +583,22 @@
     "/settings/developerDocs": {
       "schema": { "type": "object" },
       "description": "Publicly readable owner-editable developer documentation intro text and developer FAQs."
+    },
+    "/tenants/{tenantId}": {
+      "schema": { "type": "object" },
+      "description": "Provider reseller tenant metadata, slug, bound domains, guided onboarding state, soft-delete window, and support-access toggle."
+    },
+    "/tenantAdmins/{uid}": {
+      "schema": { "type": "object" },
+      "description": "Backend-managed mapping of tenant owner Firebase Auth UID to tenantId for strict tenant admin isolation."
+    },
+    "/tenantSettings/{settingDocId}": {
+      "schema": { "type": "object" },
+      "description": "Tenant-isolated settings documents (branding, public contact, PayVerify public/masked config, abuse protection, maintenance, backupMeta, developerDocs)."
+    },
+    "/licencePayments/{paymentId}": {
+      "schema": { "type": "object" },
+      "description": "Platform owner-side licence fee payments separated strictly from SMS revenue."
     }
   }
 }

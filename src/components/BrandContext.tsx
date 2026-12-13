@@ -30,11 +30,17 @@ export const DEFAULT_EDITION_SETTINGS: EditionSettings = {
 export interface BrandContextValue {
   branding: BrandingSettings;
   edition: EditionSettings;
+  tenantId?: string | null;
+  tenantSlug?: string | null;
+  isTenant?: boolean;
 }
 
 export const BrandContext = createContext<BrandContextValue>({
   branding: DEFAULT_BRANDING_SETTINGS,
   edition: DEFAULT_EDITION_SETTINGS,
+  tenantId: null,
+  tenantSlug: null,
+  isTenant: false,
 });
 
 export function useBrand(): BrandContextValue {

@@ -59,7 +59,7 @@ export function DeveloperDocsPage({
   onOpenPortal,
   onOpenPlayground,
 }: DeveloperDocsPageProps) {
-  const { branding } = useBrand();
+  const { branding, tenantId } = useBrand();
   const { language, tr } = usePreferences();
 
   const [docsData, setDocsData] = useState<PublicDeveloperDocsPayload | null>(null);
@@ -81,6 +81,12 @@ export function DeveloperDocsPage({
       })
       .catch(() => {});
 
+    if (tenantId) {
+      return () => {
+        active = false;
+      };
+    }
+
     const unsub = subscribeDeveloperDocsCms((cms) => {
       setLiveCms(cms);
     });
@@ -88,7 +94,7 @@ export function DeveloperDocsPage({
       active = false;
       unsub();
     };
-  }, []);
+  }, [tenantId]);
 
   useEffect(() => {
     const hash = initialAnchor || (typeof window !== 'undefined' ? window.location.hash.replace(/^#/, '') : '');

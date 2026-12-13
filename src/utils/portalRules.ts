@@ -2,7 +2,7 @@
 // Pure Portal Routing, Deep-Link & Access Control Rules (Prompt 07)
 // =============================================================================
 
-export type PortalContext = 'public' | 'merchant' | 'admin' | 'recharge' | 'status' | 'docs';
+export type PortalContext = 'public' | 'merchant' | 'admin' | 'recharge' | 'status' | 'docs' | 'setup';
 
 export const MERCHANT_TABS = [
   'dashboard',
@@ -37,6 +37,7 @@ export const ADMIN_TABS = [
   'plans',
   'simstock',
   'queue',
+  'providers',
   'licences',
   'branding',
   'staff',
@@ -53,6 +54,8 @@ export type LegalDocRoute = 'terms' | 'privacy' | 'refund';
 
 export interface ResolvedPortalRoute {
   portal: PortalContext;
+  tenantSlug: string | null;
+  setupToken: string | null;
   merchantTab: MerchantTabId;
   merchantApiSubTab: 'key' | 'webhook' | 'docs' | null;
   adminTab: AdminTabId;
@@ -69,13 +72,28 @@ export function normalizePathname(pathname: string): string {
   return clean.endsWith('/') && clean.length > 1 ? clean.slice(0, -1) : clean;
 }
 
+export function buildTenantPrefixedPath(path: string, tenantSlug?: string | null): string {
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  if (!tenantSlug) return cleanPath;
+  const prefix = `/t/${encodeURIComponent(tenantSlug)}`;
+  return cleanPath === '/' ? prefix : `${prefix}${cleanPath}`;
+}
+
 export function isAdminPortalPath(pathname: string): boolean {
-  const p = normalizePathname(pathname).toLowerCase();
+  let p = normalizePathname(pathname).toLowerCase();
+  const tMatch = /^\/t\/[a-z0-9-]+(\/.*)?$/.exec(p);
+  if (tMatch) {
+    p = normalizePathname(tMatch[1] || '/');
+  }
   return p === '/admin' || p.startsWith('/admin/');
 }
 
 export function isMerchantPortalPath(pathname: string): boolean {
-  const p = normalizePathname(pathname).toLowerCase();
+  let p = normalizePathname(pathname).toLowerCase();
+  const tMatch = /^\/t\/[a-z0-9-]+(\/.*)?$/.exec(p);
+  if (tMatch) {
+    p = normalizePathname(tMatch[1] || '/');
+  }
   return p === '/login' || p.startsWith('/login/');
 }
 
@@ -83,7 +101,11 @@ export function parseMerchantTabFromPath(pathname: string): {
   tab: MerchantTabId;
   apiSubTab: 'key' | 'webhook' | 'docs' | null;
 } {
-  const p = normalizePathname(pathname).toLowerCase();
+  let p = normalizePathname(pathname).toLowerCase();
+  const tMatch = /^\/t\/[a-z0-9-]+(\/.*)?$/.exec(p);
+  if (tMatch) {
+    p = normalizePathname(tMatch[1] || '/');
+  }
   if (p === '/login' || p === '/login/dashboard') {
     return { tab: 'dashboard', apiSubTab: null };
   }
@@ -106,7 +128,11 @@ export function parseMerchantTabFromPath(pathname: string): {
 }
 
 export function parseAdminTabFromPath(pathname: string): AdminTabId {
-  const p = normalizePathname(pathname).toLowerCase();
+  let p = normalizePathname(pathname).toLowerCase();
+  const tMatch = /^\/t\/[a-z0-9-]+(\/.*)?$/.exec(p);
+  if (tMatch) {
+    p = normalizePathname(tMatch[1] || '/');
+  }
   if (p === '/admin' || p === '/admin/dashboard') return 'dashboard';
   if (p.startsWith('/admin/')) {
     const seg = p.slice('/admin/'.length).split('/')[0];
@@ -117,12 +143,14 @@ export function parseAdminTabFromPath(pathname: string): AdminTabId {
   return 'dashboard';
 }
 
-export function buildMerchantTabPath(tab: MerchantTabId): string {
-  return tab === 'dashboard' ? '/login' : `/login/${tab}`;
+export function buildMerchantTabPath(tab: MerchantTabId, tenantSlug?: string | null): string {
+  const base = tab === 'dashboard' ? '/login' : `/login/${tab}`;
+  return buildTenantPrefixedPath(base, tenantSlug);
 }
 
-export function buildAdminTabPath(tab: AdminTabId): string {
-  return tab === 'dashboard' ? '/admin' : `/admin/${tab}`;
+export function buildAdminTabPath(tab: AdminTabId, tenantSlug?: string | null): string {
+  const base = tab === 'dashboard' ? '/admin' : `/admin/${tab}`;
+  return buildTenantPrefixedPath(base, tenantSlug);
 }
 
 export function isSafePortalRedirectPath(
@@ -142,7 +170,14 @@ export function resolvePortalFromLocation(
   pathname: string,
   search: string = ''
 ): ResolvedPortalRoute {
-  const norm = normalizePathname(pathname);
+  let norm = normalizePathname(pathname);
+  let tenantSlug: string | null = null;
+  const tenantPrefixMatch = /^\/t\/([a-z0-9][a-z0-9-]{1,48})(\/.*)?$/i.exec(norm);
+  if (tenantPrefixMatch) {
+    tenantSlug = tenantPrefixMatch[1].toLowerCase();
+    norm = normalizePathname(tenantPrefixMatch[2] || '/');
+  }
+
   const lower = norm.toLowerCase();
   const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
   const paymentReturnRef =
@@ -151,10 +186,29 @@ export function resolvePortalFromLocation(
   const authMode: 'login' | 'register' | 'reset' =
     modeParam === 'register' ? 'register' : modeParam === 'reset' ? 'reset' : 'login';
 
+  const setupMatch = /^\/setup\/([^/?#]+)$/i.exec(norm);
+  if (setupMatch) {
+    return {
+      portal: 'setup',
+      tenantSlug,
+      setupToken: decodeURIComponent(setupMatch[1]),
+      merchantTab: 'dashboard',
+      merchantApiSubTab: null,
+      adminTab: 'dashboard',
+      adminInviteToken: null,
+      legalDoc: null,
+      rechargeToken: null,
+      authMode: 'login',
+      paymentReturnRef: null,
+    };
+  }
+
   const rechargeMatch = /^\/recharge\/([^/?#]+)$/i.exec(norm);
   if (rechargeMatch) {
     return {
       portal: 'recharge',
+      tenantSlug,
+      setupToken: null,
       merchantTab: 'dashboard',
       merchantApiSubTab: null,
       adminTab: 'dashboard',
@@ -169,6 +223,8 @@ export function resolvePortalFromLocation(
   if (lower === '/status') {
     return {
       portal: 'status',
+      tenantSlug,
+      setupToken: null,
       merchantTab: 'dashboard',
       merchantApiSubTab: null,
       adminTab: 'dashboard',
@@ -183,6 +239,8 @@ export function resolvePortalFromLocation(
   if (lower === '/docs' || lower.startsWith('/docs/')) {
     return {
       portal: 'docs',
+      tenantSlug,
+      setupToken: null,
       merchantTab: 'dashboard',
       merchantApiSubTab: null,
       adminTab: 'dashboard',
@@ -198,6 +256,8 @@ export function resolvePortalFromLocation(
   if (adminInviteMatch) {
     return {
       portal: 'admin',
+      tenantSlug,
+      setupToken: null,
       merchantTab: 'dashboard',
       merchantApiSubTab: null,
       adminTab: 'dashboard',
@@ -212,6 +272,8 @@ export function resolvePortalFromLocation(
   if (isAdminPortalPath(lower)) {
     return {
       portal: 'admin',
+      tenantSlug,
+      setupToken: null,
       merchantTab: 'dashboard',
       merchantApiSubTab: null,
       adminTab: parseAdminTabFromPath(lower),
@@ -227,6 +289,8 @@ export function resolvePortalFromLocation(
     const parsed = parseMerchantTabFromPath(lower);
     return {
       portal: 'merchant',
+      tenantSlug,
+      setupToken: null,
       merchantTab: paymentReturnRef ? 'plans' : parsed.tab,
       merchantApiSubTab: parsed.apiSubTab,
       adminTab: 'dashboard',
@@ -242,6 +306,8 @@ export function resolvePortalFromLocation(
   if (paymentReturnRef) {
     return {
       portal: 'merchant',
+      tenantSlug,
+      setupToken: null,
       merchantTab: 'plans',
       merchantApiSubTab: null,
       adminTab: 'dashboard',
@@ -264,6 +330,8 @@ export function resolvePortalFromLocation(
 
   return {
     portal: 'public',
+    tenantSlug,
+    setupToken: null,
     merchantTab: 'dashboard',
     merchantApiSubTab: null,
     adminTab: 'dashboard',

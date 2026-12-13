@@ -211,7 +211,7 @@ export function sanitizeStaffPermissions(
   return clean;
 }
 
-export function createOwnerActorSession(): AdminActorSession {
+export function createOwnerActorSession(tenantId: string | null = null): AdminActorSession {
   return {
     isOwner: true,
     isStaff: false,
@@ -219,11 +219,14 @@ export function createOwnerActorSession(): AdminActorSession {
     staffName: null,
     staffRole: null,
     permissions: createAllStaffPermissions(),
+    tenantId,
+    isTenantOwner: Boolean(tenantId),
   };
 }
 
 // Strictly OWNER-ONLY sections and audit categories (NEVER grantable to staff)
 export const OWNER_ONLY_ADMIN_TABS: readonly AdminTabId[] = [
+  'providers',
   'staff',
   'licences',
   'branding',
@@ -242,7 +245,7 @@ export const OWNER_ONLY_AUDIT_CATEGORIES: readonly AdminAuditCategory[] = [
 
 export const ADMIN_TAB_REQUIRED_PERMISSIONS: Record<
   AdminTabId,
-  { ownerOnly?: boolean; anyOf?: readonly StaffPermissionKey[] }
+  { ownerOnly?: boolean; platformOwnerOnly?: boolean; anyOf?: readonly StaffPermissionKey[] }
 > = {
   dashboard: { anyOf: ['viewDashboard'] },
   alerts: { anyOf: ['viewDashboard', 'viewGatewayPhones', 'campaignApproval'] },
@@ -258,11 +261,12 @@ export const ADMIN_TAB_REQUIRED_PERMISSIONS: Record<
   plans: { anyOf: ['managePlans'] },
   simstock: { anyOf: ['viewGatewayPhones', 'viewProfitCost'] },
   queue: { anyOf: ['viewReports', 'viewGatewayPhones'] },
+  providers: { ownerOnly: true, platformOwnerOnly: true },
   licences: { ownerOnly: true },
   branding: { ownerOnly: true },
   staff: { ownerOnly: true },
   security: { ownerOnly: true },
-  backup: { ownerOnly: true },
+  backup: { ownerOnly: true, platformOwnerOnly: true },
   health: { anyOf: ['viewDashboard', 'viewGatewayPhones', 'viewReports'] },
   audits: { anyOf: ['viewAudits'] },
   guide: { ownerOnly: true },
@@ -272,10 +276,11 @@ export function canActorAccessTab(
   actor: AdminActorSession,
   tab: AdminTabId
 ): boolean {
-  if (actor.isOwner) return true;
-  if (!actor.isStaff) return false;
   const spec = ADMIN_TAB_REQUIRED_PERMISSIONS[tab];
   if (!spec) return false;
+  if (spec.platformOwnerOnly && actor.tenantId) return false;
+  if (actor.isOwner) return true;
+  if (!actor.isStaff) return false;
   if (spec.ownerOnly) return false;
   if (!spec.anyOf || spec.anyOf.length === 0) return false;
   return spec.anyOf.some((perm) => actor.permissions[perm] === true);
@@ -451,6 +456,7 @@ export const AUDIT_CATEGORY_LABELS_BN: Record<AdminAuditCategory, string> = {
   plans: 'প্ল্যান ও মূল্য',
   export: 'ডেটা এক্সপোর্ট',
   security: 'নিরাপত্তা ও সেটিংস',
+  provider: 'প্রোভাইডার ও টেন্যান্ট',
 };
 
 export function exportAuditsToMaskedCsv(entries: readonly AdminAuditRecord[]): string {

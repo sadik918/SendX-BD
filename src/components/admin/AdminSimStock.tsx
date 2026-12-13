@@ -107,10 +107,11 @@ export function AdminSimStock({
   const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
   const [settingsErr, setSettingsErr] = useState<string | null>(null);
 
+  const simTenantId = actorSession?.tenantId ?? null;
   useEffect(() => {
-    const unsub = subscribePendingPhoneBundles(setPendingBundles);
+    const unsub = subscribePendingPhoneBundles(setPendingBundles, simTenantId);
     return unsub;
-  }, []);
+  }, [simTenantId]);
 
   useEffect(() => {
     if (!editingSettings) {

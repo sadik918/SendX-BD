@@ -16,7 +16,9 @@ import {
   saveMaintenanceSettingsApi,
 } from '../../services/prompt11Service';
 import type { AdminHealthPayload, MaintenanceSettings } from '../../types/models';
+import { buildTenantPrefixedPath } from '../../utils/portalRules';
 import { formatNumber } from '../../utils/smsUtils';
+import { useBrand } from '../BrandContext';
 import { useOffline } from '../OfflineContext';
 import { usePreferences } from '../PreferencesContext';
 
@@ -35,6 +37,7 @@ function formatUptime(sec: number): string {
 }
 
 export function AdminHealthStatus({ isOwner, onShowToast }: AdminHealthStatusProps) {
+  const { tenantSlug } = useBrand();
   const { tr } = usePreferences();
   const { isOnline, getBlockedMessage } = useOffline();
 
@@ -104,12 +107,12 @@ export function AdminHealthStatus({ isOwner, onShowToast }: AdminHealthStatusPro
         </h1>
         <div className="flex items-center gap-2">
           <a
-            href="/status"
+            href={buildTenantPrefixedPath('/status', tenantSlug)}
             target="_blank"
             rel="noopener noreferrer"
             className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-xs font-semibold brand-text inline-flex items-center gap-1.5"
           >
-            <span>/status</span>
+            <span>{buildTenantPrefixedPath('/status', tenantSlug)}</span>
             <ExternalLink className="w-3.5 h-3.5" />
           </a>
           <button

@@ -19,7 +19,9 @@ import {
 import { fetchPublicSecurityClientConfig } from '../../services/prompt11Service';
 import type { UserProfile, WebsiteRecord } from '../../types/models';
 import { buildRechargeButtonSnippet } from '../../utils/paymentClientUtils';
+import { buildTenantPrefixedPath } from '../../utils/portalRules';
 import { formatDateOnly } from '../../utils/smsUtils';
+import { useBrand } from '../BrandContext';
 import { Modal } from '../Modal';
 
 interface CustomerWebsitesProps {
@@ -33,6 +35,7 @@ export function CustomerWebsites({
   websites,
   hideRechargeLinks = false,
 }: CustomerWebsitesProps) {
+  const { tenantSlug } = useBrand();
   const [modalOpen, setModalOpen] = useState(false);
   const [name, setName] = useState('');
   const [domain, setDomain] = useState('');
@@ -65,7 +68,9 @@ export function CustomerWebsites({
   const origin = canonicalOrigin || fallbackOrigin;
 
   const getRechargeUrl = (site: WebsiteRecord) =>
-    site.rechargeToken ? `${origin}/recharge/${site.rechargeToken}` : '';
+    site.rechargeToken
+      ? `${origin}${buildTenantPrefixedPath(`/recharge/${site.rechargeToken}`, tenantSlug)}`
+      : '';
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();

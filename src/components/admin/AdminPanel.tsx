@@ -1,10 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   BarChart3,
   Bell,
   BookOpen,
+  Building2,
   ClipboardList,
   Clock,
   CreditCard,
@@ -58,6 +59,10 @@ import {
   subscribeWebhookRejections,
   type PortalSessionStatus,
 } from '../../services/firestoreService';
+import {
+  fetchTenantLicenceStatusApi,
+  type TenantLicenceStatusResponse,
+} from '../../services/prompt13Service';
 import type {
   AdminActorSession,
   AdminAuditRecord,
@@ -115,6 +120,7 @@ import { AdminLicences } from './AdminLicences';
 import { AdminPayments } from './AdminPayments';
 import { AdminPlansEditor } from './AdminPlansEditor';
 import { AdminProfit } from './AdminProfit';
+import { AdminProviders } from './AdminProviders';
 import { AdminReports } from './AdminReports';
 import { AdminSecuritySettings } from './AdminSecuritySettings';
 import { AdminSetupGuide } from './AdminSetupGuide';
@@ -149,14 +155,20 @@ export function AdminPanel({
   onNavigateTab,
   onAfterSignOut,
 }: AdminPanelProps) {
-  const { branding, edition } = useBrand();
+  const { branding, edition, tenantId } = useBrand();
   const { tr } = usePreferences();
   const { isOnline, reconnectTick, markSynced, getBlockedMessage, clearPortalOfflineData } =
     useOffline();
   const isSingleUser = edition.mode === 'single_user';
+  const effectiveTenantId = portalSession?.tenantId ?? tenantId ?? null;
 
   const actorSession: AdminActorSession = useMemo(() => {
-    if (portalSession && portalSession.isStaff && !portalSession.isOwner) {
+    if (
+      portalSession &&
+      portalSession.isStaff &&
+      !portalSession.isOwner &&
+      !portalSession.isTenantOwner
+    ) {
       return {
         isOwner: false,
         isStaff: true,
@@ -164,13 +176,19 @@ export function AdminPanel({
         staffName: portalSession.staffName ?? adminUser.name,
         staffRole: portalSession.staffRole ?? 'custom',
         permissions: sanitizeStaffPermissions(portalSession.staffPermissions),
+        tenantId: effectiveTenantId,
       };
     }
-    return createOwnerActorSession();
-  }, [portalSession, adminUser.uid, adminUser.name]);
+    return {
+      ...createOwnerActorSession(),
+      tenantId: effectiveTenantId,
+    };
+  }, [portalSession, adminUser.uid, adminUser.name, effectiveTenantId]);
 
   const roleBadgeLabel = actorSession.isOwner
-    ? 'মালিক · সুপার অ্যাডমিন'
+    ? effectiveTenantId
+      ? 'প্রোভাইডার মালিক'
+      : 'মালিক · সুপার অ্যাডমিন'
     : STAFF_ROLE_LABELS_BN[actorSession.staffRole ?? 'custom'];
 
   const sanitizeAdminTab = (candidate: AdminTabId): AdminTabId => {
@@ -230,6 +248,16 @@ export function AdminPanel({
   const [allCampaigns, setAllCampaigns] = useState<CampaignRecord[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicketRecord[]>([]);
   const [inspectCustomerId, setInspectCustomerId] = useState<string | null>(null);
+  const [tenantLicenceStatus, setTenantLicenceStatus] =
+    useState<TenantLicenceStatusResponse | null>(null);
+  const [lifecycleBannerDismissed, setLifecycleBannerDismissed] = useState(false);
+
+  const refreshTenantLicence = useCallback(() => {
+    if (!effectiveTenantId || !actorSession.isOwner) return;
+    void fetchTenantLicenceStatusApi()
+      .then((res) => setTenantLicenceStatus(res))
+      .catch(() => {});
+  }, [effectiveTenantId, actorSession.isOwner]);
 
   // Footer contact settings popup
   const [contactModalOpen, setContactModalOpen] = useState(false);
@@ -269,51 +297,64 @@ export function AdminPanel({
   }, []);
 
   useEffect(() => {
-    if (actorSession.isOwner) {
+    if (actorSession.isOwner && !effectiveTenantId) {
       void seedInitialAdminDataIfEmpty();
+    }
+    if (actorSession.isOwner) {
       void evaluateOwnerAlertsApi().catch(() => {});
+      if (effectiveTenantId) {
+        void fetchTenantLicenceStatusApi()
+          .then((res) => setTenantLicenceStatus(res))
+          .catch(() => {});
+      } else {
+        setTenantLicenceStatus(null);
+      }
     }
 
     const unsubs: Array<() => void> = [
       subscribeAllUsers((items) => {
         setAllUsers(items);
         markSynced();
-      }),
+      }, effectiveTenantId),
       subscribeAllMessagesForAdmin((items) => {
         setAllMessages(items);
         markSynced();
-      }),
+      }, effectiveTenantId),
       subscribeAllPendingMessages((items) => {
         setPendingMessages(items);
         markSynced();
-      }),
+      }, effectiveTenantId),
       subscribeSimStock((items) => {
         setSimStockEntries(items);
         markSynced();
-      }),
+      }, effectiveTenantId),
       subscribeGatewayDevices((items) => {
         setGatewayDevices(items);
         markSynced();
-      }),
-      subscribeGatewayAlerts(setGatewayAlerts),
-      subscribeGatewayCommands(setGatewayCommands),
-      subscribeSimAlertSettings(setSimAlerts),
-      subscribeAllPurchasesForAdmin(setAllPurchases),
-      subscribeOwnerAlerts(setOwnerAlerts),
-      subscribeAllCampaignsForAdmin(setAllCampaigns),
-      subscribeAdminSupportTickets(setSupportTickets),
+      }, effectiveTenantId),
+      subscribeGatewayAlerts(setGatewayAlerts, effectiveTenantId),
+      subscribeGatewayCommands(setGatewayCommands, effectiveTenantId),
+      subscribeSimAlertSettings(setSimAlerts, effectiveTenantId),
+      subscribeAllPurchasesForAdmin(setAllPurchases, effectiveTenantId),
+      subscribeOwnerAlerts(setOwnerAlerts, effectiveTenantId),
+      subscribeAllCampaignsForAdmin(setAllCampaigns, effectiveTenantId),
+      subscribeAdminSupportTickets(setSupportTickets, effectiveTenantId),
     ];
 
     if (actorSession.isOwner) {
       unsubs.push(
-        subscribePaymentAudits(setPaymentAudits),
-        subscribeWebhookRejections(setWebhookRejections),
-        subscribeLicences(setLicences),
-        subscribeLicenceAudits(setLicenceAudits),
-        subscribeEditionAudits(setEditionAudits),
-        subscribeOwnerAlertRules(setOwnerAlertRules),
-        subscribeAdminAudits(setAdminAudits)
+        subscribePaymentAudits(setPaymentAudits, effectiveTenantId),
+        subscribeWebhookRejections(setWebhookRejections, effectiveTenantId),
+        subscribeEditionAudits(setEditionAudits, effectiveTenantId),
+        subscribeOwnerAlertRules(setOwnerAlertRules, effectiveTenantId),
+        subscribeAdminAudits(setAdminAudits, effectiveTenantId)
       );
+      if (!effectiveTenantId) {
+        unsubs.push(
+          subscribeLicences(setLicences),
+          subscribeLicenceAudits(setLicenceAudits)
+        );
+      }
     }
 
     return () => {
@@ -325,7 +366,7 @@ export function AdminPanel({
         }
       }
     };
-  }, [adminUser.uid, actorSession.isOwner, markSynced]);
+  }, [adminUser.uid, actorSession.isOwner, effectiveTenantId, markSynced]);
 
   useEffect(() => {
     if (reconnectTick === 0 || !actorSession.isOwner) return;
@@ -403,6 +444,7 @@ export function AdminPanel({
         { id: 'reports', label: 'রিপোর্ট', icon: BarChart3 },
         { id: 'simstock', label: 'SIM স্টক', icon: Smartphone },
         { id: 'queue', label: 'SMS কিউ', icon: ListChecks },
+        { id: 'providers', label: 'প্রোভাইডার', icon: Building2 },
         { id: 'licences', label: 'লাইসেন্স', icon: ShieldCheck },
         { id: 'branding', label: 'ব্র্যান্ডিং ও CMS', icon: Palette },
         { id: 'staff', label: 'স্টাফ ও অনুমতি', icon: UserCog },
@@ -435,6 +477,7 @@ export function AdminPanel({
         { id: 'plans', label: 'প্ল্যান সম্পাদনা', icon: CreditCard },
         { id: 'simstock', label: 'SIM স্টক', icon: Smartphone },
         { id: 'queue', label: 'SMS কিউ', icon: ListChecks },
+        { id: 'providers', label: 'প্রোভাইডার', icon: Building2 },
         { id: 'licences', label: 'লাইসেন্স', icon: ShieldCheck },
         { id: 'branding', label: 'ব্র্যান্ডিং ও CMS', icon: Palette },
         { id: 'staff', label: 'স্টাফ ও অনুমতি', icon: UserCog },
@@ -783,11 +826,62 @@ export function AdminPanel({
             </div>
           )}
           <PWAInstallBanner portal="admin" brandName={branding.brandName} />
+          {effectiveTenantId &&
+            tenantLicenceStatus?.lifecycle?.bannerBn &&
+            !lifecycleBannerDismissed && (
+              <div
+                role="alert"
+                data-testid="tenant-lifecycle-banner"
+                className={`rounded-[16px] border px-4 py-3 flex items-start justify-between gap-3 text-xs sm:text-sm ${
+                  tenantLicenceStatus.lifecycle.phase === 'tenant_suspended' ||
+                  tenantLicenceStatus.lifecycle.phase === 'tenant_deleted' ||
+                  tenantLicenceStatus.lifecycle.phase === 'revoked' ||
+                  tenantLicenceStatus.lifecycle.phase === 'expired_paused'
+                    ? 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
+                    : 'bg-[#FFF8EB] border-[#F3D79B] text-[#7A4F00]'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <div className="font-bold">
+                      {tr(
+                        tenantLicenceStatus.lifecycle.bannerBn,
+                        tenantLicenceStatus.lifecycle.bannerEn ||
+                          tenantLicenceStatus.lifecycle.bannerBn
+                      )}
+                    </div>
+                    {actorSession.isOwner && (
+                      <button
+                        type="button"
+                        onClick={() => handleSelectTab('licences')}
+                        className="text-xs font-bold underline cursor-pointer"
+                      >
+                        {tr('লাইসেন্স ও সীমা দেখুন', 'View licence & limits')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {tenantLicenceStatus.lifecycle.phase === 'expiring_soon' && (
+                  <button
+                    type="button"
+                    onClick={() => setLifecycleBannerDismissed(true)}
+                    className="text-xs font-bold underline shrink-0 cursor-pointer"
+                  >
+                    {tr('ঠিক আছে', 'Dismiss')}
+                  </button>
+                )}
+              </div>
+            )}
           {activeTab === 'dashboard' && (
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
-                  {actorSession.isOwner ? 'সুপার অ্যাডমিন ড্যাশবোর্ড' : 'অ্যাডমিন ড্যাশবোর্ড'}
+                  {actorSession.isOwner
+                    ? effectiveTenantId
+                      ? 'প্রোভাইডার অ্যাডমিন ড্যাশবোর্ড'
+                      : 'সুপার অ্যাডমিন ড্যাশবোর্ড'
+                    : 'অ্যাডমিন ড্যাশবোর্ড'}
                 </h1>
                 {isSingleUser && (
                   <span
@@ -1164,8 +1258,17 @@ export function AdminPanel({
             />
           )}
 
+          {activeTab === 'providers' && actorSession.isOwner && !effectiveTenantId && (
+            <AdminProviders />
+          )}
+
           {activeTab === 'licences' && actorSession.isOwner && (
-            <AdminLicences licences={licences} audits={licenceAudits} />
+            <AdminLicences
+              licences={licences}
+              audits={licenceAudits}
+              tenantStatus={effectiveTenantId ? tenantLicenceStatus : null}
+              onRefreshTenantStatus={refreshTenantLicence}
+            />
           )}
 
           {activeTab === 'branding' && actorSession.isOwner && (
@@ -1180,7 +1283,7 @@ export function AdminPanel({
             <AdminSecuritySettings customers={customers} onShowToast={showToast} />
           )}
 
-          {activeTab === 'backup' && actorSession.isOwner && (
+          {activeTab === 'backup' && actorSession.isOwner && !effectiveTenantId && (
             <AdminBackupRestore onShowToast={showToast} />
           )}
 

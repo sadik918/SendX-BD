@@ -3,7 +3,10 @@ import {
   AlertTriangle,
   Calendar,
   Check,
+  CheckCircle2,
+  Clock,
   Copy,
+  Eye,
   Filter,
   KeyRound,
   Plus,
@@ -22,6 +25,11 @@ import {
   updateAdminLicenceNote,
   type CreatedLicenceResult,
 } from '../../services/firestoreService';
+import {
+  seedTenantPlansApi,
+  toggleTenantSupportAccessApi,
+  type TenantLicenceStatusResponse,
+} from '../../services/prompt13Service';
 import type { LicenceAuditRecord, LicenceRecord } from '../../types/models';
 import {
   getEffectiveLicenceStatus,
@@ -33,10 +41,13 @@ import {
 import { formatDateOnly, formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
+import { usePreferences } from '../PreferencesContext';
 
 interface AdminLicencesProps {
   licences: LicenceRecord[];
   audits: LicenceAuditRecord[];
+  tenantStatus?: TenantLicenceStatusResponse | null;
+  onRefreshTenantStatus?: () => void;
 }
 
 function getExpiryMs(lic: LicenceRecord): number | null {
@@ -53,7 +64,412 @@ function toDateInputValue(ms: number | null): string {
   return `${y}-${m}-${d}`;
 }
 
-export function AdminLicences({ licences, audits }: AdminLicencesProps) {
+function TenantUsageBar({
+  label,
+  used,
+  max,
+}: {
+  label: string;
+  used: number;
+  max: number;
+}) {
+  const unlimited = max <= 0;
+  const pct = unlimited ? 0 : Math.min(100, Math.round((used / max) * 100));
+  const nearMax = !unlimited && pct >= 85;
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between text-xs tabular-nums">
+        <span className="font-medium text-[#4E5E59]">{label}</span>
+        <span className={`font-bold ${nearMax ? 'text-[#B42318]' : 'text-[#122622]'}`}>
+          {formatNumber(used)} / {unlimited ? 'সীমাহীন' : formatNumber(max)}
+        </span>
+      </div>
+      <div className="h-2 rounded-full bg-[#EFE9DF] overflow-hidden">
+        <div
+          className={`h-full rounded-full transition-all ${nearMax ? 'bg-[#B42318]' : 'brand-bg'}`}
+          style={{ width: `${unlimited ? 15 : Math.max(4, pct)}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function TenantSelfServiceLicenceView({
+  tenantStatus,
+  onRefresh,
+}: {
+  tenantStatus: TenantLicenceStatusResponse;
+  onRefresh?: () => void;
+}) {
+  const { tr, formatDateTime: fmtDate } = usePreferences();
+  const { isOnline, getBlockedMessage } = useOffline();
+
+  const [durationHours, setDurationHours] = useState<number>(24);
+  const [supportBusy, setSupportBusy] = useState(false);
+  const [seedBusy, setSeedBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const limits = tenantStatus.limits ?? {
+    allowedPhones: 2,
+    maxCustomers: 200,
+    maxWebsitesPerCustomer: 5,
+    monthlySmsCap: 50000,
+  };
+  const usage = tenantStatus.usage ?? {
+    customerCount: 0,
+    onlinePhonesCount: 0,
+    totalPhonesCount: 0,
+    monthlySmsUsed: 0,
+  };
+  const support = tenantStatus.supportAccess ?? {
+    enabled: false,
+    expiresAtMs: null,
+    remainingHours: null,
+    lastOwnerInspectionAtMs: null,
+    lastOwnerEmailMasked: null,
+  };
+
+  const statusTone =
+    tenantStatus.status === 'active'
+      ? 'brand-soft-bg brand-text'
+      : tenantStatus.status === 'suspended'
+        ? 'bg-[#FDF2F2] text-[#9B1C1C]'
+        : 'bg-[#FFF8EB] text-[#8A5A00]';
+
+  const handleToggleSupport = async (enabled: boolean) => {
+    setFeedback(null);
+    if (!isOnline) {
+      setFeedback({ ok: false, text: getBlockedMessage() });
+      return;
+    }
+    setSupportBusy(true);
+    try {
+      const res = await toggleTenantSupportAccessApi(enabled, durationHours);
+      setFeedback({ ok: true, text: res.message });
+      onRefresh?.();
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : tr('সাপোর্ট-অ্যাক্সেস আপডেট করা যায়নি।', 'Failed to update support access.'),
+      });
+    } finally {
+      setSupportBusy(false);
+    }
+  };
+
+  const handleSeedPlans = async () => {
+    setFeedback(null);
+    if (!isOnline) {
+      setFeedback({ ok: false, text: getBlockedMessage() });
+      return;
+    }
+    setSeedBusy(true);
+    try {
+      const res = await seedTenantPlansApi();
+      setFeedback({ ok: true, text: res.message });
+      onRefresh?.();
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : tr('স্টার্টার প্ল্যান তৈরি করা যায়নি।', 'Failed to create starter plans.'),
+      });
+    } finally {
+      setSeedBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6" data-testid="tenant-self-service-licence">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
+          {tr('লাইসেন্স ও ব্যবহারের সীমা', 'Licence & Usage Limits')}
+        </h1>
+        {onRefresh && (
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm font-semibold text-[#122622] inline-flex items-center gap-2 cursor-pointer"
+          >
+            <RefreshCw className="w-4 h-4" />
+            {tr('রিফ্রেশ', 'Refresh')}
+          </button>
+        )}
+      </div>
+
+      {tenantStatus.lifecycle?.bannerBn && (
+        <div
+          role="alert"
+          className={`card-surface p-4 border flex items-start gap-3 text-sm ${
+            tenantStatus.lifecycle.phase === 'tenant_suspended' ||
+            tenantStatus.lifecycle.phase === 'tenant_deleted' ||
+            tenantStatus.lifecycle.phase === 'revoked' ||
+            tenantStatus.lifecycle.phase === 'expired_paused'
+              ? 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
+              : 'bg-[#FFF8EB] border-[#F3D79B] text-[#7A4F00]'
+          }`}
+        >
+          <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+          <p className="font-medium leading-relaxed">
+            {tr(
+              tenantStatus.lifecycle.bannerBn,
+              tenantStatus.lifecycle.bannerEn || tenantStatus.lifecycle.bannerBn
+            )}
+          </p>
+        </div>
+      )}
+
+      {feedback && (
+        <div
+          role={feedback.ok ? 'status' : 'alert'}
+          className={`rounded-xl px-4 py-3 text-sm font-medium border ${
+            feedback.ok
+              ? 'brand-soft-bg border-[var(--brand-primary)]/20 brand-text'
+              : 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {/* Licence Overview Card */}
+      <div className="card-surface p-5 border border-[#ECE5DA] space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="text-xs font-semibold text-[#5A6A65]">
+              {tr('লাইসেন্স কী ও এডিশন', 'Licence Key & Edition')}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-sm font-bold text-[#122622]">
+                {tenantStatus.maskedLicenceKey || 'SX-••••-••••'}
+              </span>
+              <span className="text-xs font-semibold brand-text">(সংরক্ষিত)</span>
+            </div>
+          </div>
+          <span className={`px-3 py-1 rounded-lg text-xs font-bold ${statusTone}`}>
+            {tenantStatus.lifecycle.phase === 'expired_paused' ||
+            tenantStatus.lifecycle.phase === 'grace_window'
+              ? 'মেয়াদ শেষ'
+              : tenantStatus.status === 'active'
+                ? 'সক্রিয়'
+                : tenantStatus.status === 'suspended'
+                  ? 'স্থগিত'
+                  : tenantStatus.status || 'সক্রিয়'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs bg-[#FAF6F0] rounded-xl p-3.5 border border-[#E5DED3] tabular-nums">
+          <div>
+            <span className="text-[#5A6A65]">{tr('এডিশন:', 'Edition:')} </span>
+            <strong className="text-[#122622]">
+              {tenantStatus.edition === 'single_user' ? 'Single-User Edition' : 'Provider Edition'}
+            </strong>
+          </div>
+          <div>
+            <span className="text-[#5A6A65]">{tr('মেয়াদ:', 'Expiry:')} </span>
+            <strong className="text-[#122622]">
+              {tenantStatus.isLifetime
+                ? tr('আজীবন', 'Lifetime')
+                : tenantStatus.expiresAtMs
+                  ? new Date(tenantStatus.expiresAtMs).toLocaleDateString('bn-BD')
+                  : '—'}
+            </strong>
+          </div>
+          <div>
+            <span className="text-[#5A6A65]">{tr('স্ল্যাগ:', 'Slug:')} </span>
+            <strong className="font-mono text-[#122622]">{tenantStatus.slug || '—'}</strong>
+          </div>
+        </div>
+      </div>
+
+      {/* Quota Usage Card */}
+      <div className="card-surface p-5 border border-[#ECE5DA] space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-lg font-bold text-[#122622]">
+            {tr('অনুমোদিত কোটা ও বর্তমান ব্যবহার', 'Allowed Quotas & Current Usage')}
+          </h2>
+          {tenantStatus.edition !== 'single_user' && (
+            <button
+              type="button"
+              disabled={seedBusy}
+              onClick={() => void handleSeedPlans()}
+              data-testid="seed-tenant-plans-btn"
+              className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] text-xs font-semibold text-[#122622] inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 brand-text" />
+              {seedBusy
+                ? tr('তৈরি হচ্ছে...', 'Creating...')
+                : tr('নতুন স্টার্টার প্ল্যান তৈরি করুন', 'Create Starter Plans')}
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {tenantStatus.edition !== 'single_user' && (
+            <TenantUsageBar
+              label={tr('গ্রাহক অ্যাকাউন্ট', 'Customer Accounts')}
+              used={usage.customerCount}
+              max={limits.maxCustomers}
+            />
+          )}
+          <TenantUsageBar
+            label={tr('গেটওয়ে ফোন (অনলাইন / মোট)', 'Gateway Phones')}
+            used={usage.totalPhonesCount}
+            max={limits.allowedPhones}
+          />
+          <TenantUsageBar
+            label={tr('মাসিক SMS ব্যবহার', 'Monthly SMS Usage')}
+            used={usage.monthlySmsUsed}
+            max={limits.monthlySmsCap}
+          />
+          {tenantStatus.edition !== 'single_user' && (
+            <div className="rounded-xl bg-[#FAF6F0] border border-[#E5DED3] px-3.5 py-2.5 flex items-center justify-between text-xs tabular-nums">
+              <span className="text-[#4E5E59] font-medium">
+                {tr('প্রতি গ্রাহক সর্বোচ্চ ওয়েবসাইট', 'Max Websites per Customer')}
+              </span>
+              <span className="font-bold text-[#122622]">
+                {limits.maxWebsitesPerCustomer <= 0
+                  ? tr('সীমাহীন', 'Unlimited')
+                  : `${formatNumber(limits.maxWebsitesPerCustomer)}টি`}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Support-Access Consent Card */}
+      <div
+        className="card-surface p-5 border border-[#ECE5DA] space-y-4"
+        data-testid="tenant-support-access-card"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <h2 className="text-lg font-bold text-[#122622] inline-flex items-center gap-2">
+              <Eye className="w-5 h-5 brand-text" />
+              {tr('প্ল্যাটফর্ম সাপোর্ট-অ্যাক্সেস অনুমতি', 'Platform Support-Access Consent')}
+            </h2>
+            <p className="text-xs text-[#5A6A65] leading-relaxed">
+              {tr(
+                'চালু করলে শুধুমাত্র নির্ধারিত সময়ের জন্য মূল প্ল্যাটফর্ম মালিক আপনার গেটওয়ে কিউ ও ডেলিভারি ত্রুটি দেখতে পারবেন। গ্রাহক, কন্টাক্ট বা আপনার PayVerify কী কখনোই দেখানো হয় না।',
+                'When enabled, the platform owner can inspect queue depth and recent delivery errors for the selected duration. Customer records and PayVerify secrets are never exposed.'
+              )}
+            </p>
+          </div>
+
+          <span
+            className={`px-3 py-1 rounded-lg text-xs font-bold shrink-0 ${
+              support.enabled ? 'brand-soft-bg brand-text' : 'bg-[#FAF6F0] text-[#5A6A65]'
+            }`}
+          >
+            {support.enabled ? tr('সক্রিয়', 'Enabled') : tr('বন্ধ আছে', 'Disabled')}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          {!support.enabled && (
+            <select
+              value={durationHours}
+              onChange={(e) => setDurationHours(Number(e.target.value))}
+              aria-label="সময়ের মেয়াদ"
+              className="min-h-[42px] px-3 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm text-[#122622]"
+            >
+              <option value={1}>১ ঘণ্টা</option>
+              <option value={6}>৬ ঘণ্টা</option>
+              <option value={24}>২৪ ঘণ্টা</option>
+              <option value={72}>৭২ ঘণ্টা</option>
+              <option value={168}>৭ দিন</option>
+            </select>
+          )}
+
+          {support.enabled ? (
+            <button
+              type="button"
+              disabled={supportBusy}
+              onClick={() => void handleToggleSupport(false)}
+              data-testid="disable-support-access-btn"
+              className="min-h-[42px] px-4 py-2 rounded-xl border border-[#F0C8C8] bg-[#FDF2F2] text-[#9B1C1C] text-sm font-semibold disabled:opacity-60 cursor-pointer"
+            >
+              {supportBusy
+                ? tr('বন্ধ হচ্ছে...', 'Disabling...')
+                : tr('সাপোর্ট-অ্যাক্সেস এখনই বন্ধ করুন', 'Revoke Support Access')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={supportBusy}
+              onClick={() => void handleToggleSupport(true)}
+              data-testid="enable-support-access-btn"
+              className="min-h-[42px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              {supportBusy
+                ? tr('চালু হচ্ছে...', 'Enabling...')
+                : tr('সাপোর্ট-অ্যাক্সেস চালু করুন', 'Enable Support Access')}
+            </button>
+          )}
+
+          {support.enabled && support.remainingHours !== null && (
+            <span className="text-xs font-semibold text-[#0E6B5C] inline-flex items-center gap-1 tabular-nums">
+              <Clock className="w-3.5 h-3.5" />
+              বাকি সময়: প্রায় {formatNumber(support.remainingHours)} ঘণ্টা
+            </span>
+          )}
+        </div>
+
+        {(support.lastOwnerInspectionAtMs || (tenantStatus.ownerAccessLogs ?? []).length > 0) && (
+          <div className="pt-3 border-t border-[#F0EAE1] space-y-2">
+            <div className="text-xs font-bold text-[#122622]">
+              {tr('প্ল্যাটফর্ম মালিকের সাপোর্ট পরিদর্শন লগ', 'Owner Support Inspection Log')}
+            </div>
+            {support.lastOwnerInspectionAtMs && (
+              <div className="text-xs text-[#4E5E59] tabular-nums">
+                সর্বশেষ পরিদর্শন: {fmtDate(support.lastOwnerInspectionAtMs)}
+                {support.lastOwnerEmailMasked ? ` (${support.lastOwnerEmailMasked})` : ''}
+              </div>
+            )}
+            <div className="space-y-1.5">
+              {(tenantStatus.ownerAccessLogs ?? []).slice(0, 8).map((log) => (
+                <div
+                  key={log.id}
+                  className="rounded-xl bg-[#FAF6F0] border border-[#E5DED3] px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="text-[#122622] font-medium">{log.detailBn}</span>
+                  <span className="text-[11px] text-[#6B7A75] tabular-nums">
+                    {log.createdAtMs ? fmtDate(log.createdAtMs) : '—'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function AdminLicences({
+  licences,
+  audits,
+  tenantStatus = null,
+  onRefreshTenantStatus,
+}: AdminLicencesProps) {
+  if (tenantStatus && !tenantStatus.isPlatform) {
+    return (
+      <TenantSelfServiceLicenceView
+        tenantStatus={tenantStatus}
+        onRefresh={onRefreshTenantStatus}
+      />
+    );
+  }
+  return <PlatformLicencesManager licences={licences} audits={audits} />;
+}
+
+function PlatformLicencesManager({
+  licences,
+  audits,
+}: {
+  licences: LicenceRecord[];
+  audits: LicenceAuditRecord[];
+}) {
   const { isOnline, getBlockedMessage } = useOffline();
   const [statusFilter, setStatusFilter] = useState<'all' | EffectiveLicenceStatus>('all');
   const [editionFilter, setEditionFilter] = useState<'all' | LicenceEdition>('all');

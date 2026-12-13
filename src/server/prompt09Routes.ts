@@ -48,6 +48,13 @@ import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { getEffectiveSuperAdminEmails, lookupFirebaseTokenUser } from './portalAuthRoutes';
 import { writeAdminAudit } from './prompt05Routes';
 import { resolveCanonicalBaseUrlForRequest } from './prompt11Routes';
+import {
+  getActorTenantAssignment,
+  getTenantSettingDoc,
+  recordCrossTenantProbeAnd404,
+  setTenantSettingDoc,
+} from './prompt13Routes';
+import { evaluateTenantBoundary, normalizeTenantId } from '../utils/prompt13Rules';
 
 const STAFF_INVITE_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
 
@@ -98,10 +105,13 @@ export interface AdminActorContext {
   staffId: string | null;
   staffRole: StaffRolePreset | null;
   permissions: StaffPermissionsMap;
+  tenantId: string | null;
+  isTenantOwner: boolean;
 }
 
 export interface AdminAccessRequirement {
   ownerOnly?: boolean;
+  platformOwnerOnly?: boolean;
   permission?: StaffPermissionKey;
   anyOfPermissions?: readonly StaffPermissionKey[];
 }
@@ -186,6 +196,61 @@ export async function verifyAdminActor(
           staffId: null,
           staffRole: null,
           permissions: createAllStaffPermissions(),
+          tenantId: null,
+          isTenantOwner: false,
+        },
+      };
+    }
+
+    // Check Tenant Owner assignment via tenantAdmins/{uid}
+    const assignment = await getActorTenantAssignment(db, fbUser.uid);
+    if (assignment.isTenantOwner && assignment.tenantId) {
+      if (isSessionRevokedByTimestamp(fbUser.authTimeMs, userInvalidBefore)) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          errorCode: 'SESSION_REVOKED',
+          messageBn: 'আপনার সেশন সব ডিভাইস থেকে লগআউট করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।',
+        };
+      }
+
+      const tSnap = await getDoc(doc(db, 'tenants', assignment.tenantId));
+      if (!tSnap.exists() || tSnap.data().status === 'deleted') {
+        return {
+          ok: false,
+          httpStatus: 403,
+          errorCode: 'TENANT_UNAVAILABLE',
+          messageBn: 'এই প্রোভাইডার অ্যাকাউন্টটি আর সক্রিয় নেই।',
+        };
+      }
+
+      if (reqSpec.platformOwnerOnly) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          errorCode: 'PLATFORM_OWNER_ONLY',
+          messageBn: 'এই কাজটি শুধুমাত্র মূল প্ল্যাটফর্ম মালিক করতে পারবেন।',
+        };
+      }
+
+      const ownerName =
+        userData && typeof userData.name === 'string' && userData.name.trim()
+          ? userData.name.trim()
+          : fbUser.email;
+
+      return {
+        ok: true,
+        actor: {
+          uid: fbUser.uid,
+          email: fbUser.email,
+          name: ownerName,
+          isOwner: true,
+          isStaff: false,
+          staffId: null,
+          staffRole: null,
+          permissions: createAllStaffPermissions(),
+          tenantId: assignment.tenantId,
+          isTenantOwner: true,
         },
       };
     }
@@ -197,6 +262,7 @@ export async function verifyAdminActor(
       const staffStatus = String(sd.status || '');
       const staffInvalidBefore =
         typeof sd.sessionInvalidBeforeMs === 'number' ? sd.sessionInvalidBeforeMs : null;
+      const staffTenantId = normalizeTenantId(sd.tenantId);
 
       if (
         isSessionRevokedByTimestamp(fbUser.authTimeMs, staffInvalidBefore) ||
@@ -216,6 +282,27 @@ export async function verifyAdminActor(
           httpStatus: 403,
           errorCode: 'STAFF_DISABLED',
           messageBn: 'আপনার স্টাফ অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। মালিকের সাথে যোগাযোগ করুন।',
+        };
+      }
+
+      if (staffTenantId) {
+        const tSnap = await getDoc(doc(db, 'tenants', staffTenantId));
+        if (!tSnap.exists() || tSnap.data().status === 'deleted') {
+          return {
+            ok: false,
+            httpStatus: 403,
+            errorCode: 'TENANT_UNAVAILABLE',
+            messageBn: 'এই প্রোভাইডার অ্যাকাউন্টটি আর সক্রিয় নেই।',
+          };
+        }
+      }
+
+      if (reqSpec.platformOwnerOnly) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          errorCode: 'PLATFORM_OWNER_ONLY',
+          messageBn: 'এই কাজটি শুধুমাত্র মূল প্ল্যাটফর্ম মালিক করতে পারবেন।',
         };
       }
 
@@ -272,6 +359,8 @@ export async function verifyAdminActor(
           staffId: staffSnap.id,
           staffRole: rolePreset,
           permissions: perms,
+          tenantId: staffTenantId,
+          isTenantOwner: false,
         },
       };
     }
@@ -322,13 +411,14 @@ export async function requireAdminActorOrSend(
 
 export async function recordPendingPhoneBundlesFromHeartbeat(
   db: Firestore,
-  deviceInfo: { deviceUid: string; deviceId: string; deviceName: string },
+  deviceInfo: { deviceUid: string; deviceId: string; deviceName: string; tenantId?: string | null },
   reportedBundlesRaw: unknown
 ): Promise<void> {
   if (!Array.isArray(reportedBundlesRaw) || reportedBundlesRaw.length === 0) return;
 
   const todayYmd = getDhakaYmd();
   const validOps = new Set<string>(BD_OPERATORS);
+  const devTenantId = normalizeTenantId(deviceInfo.tenantId);
 
   for (const raw of reportedBundlesRaw.slice(0, 10)) {
     if (!raw || typeof raw !== 'object') continue;
@@ -377,6 +467,7 @@ export async function recordPendingPhoneBundlesFromHeartbeat(
       if (existing.exists()) continue; // Already pending, confirmed, or dismissed
 
       await setDoc(ref, {
+        tenantId: devTenantId,
         deviceUid: deviceInfo.deviceUid,
         deviceId: deviceInfo.deviceId,
         deviceName: deviceInfo.deviceName,
@@ -454,6 +545,7 @@ export function registerPrompt09Routes(params: {
       let actorName = 'অ্যাডমিন পোর্টাল';
       let actorEmail = rawEmail || 'unknown';
       let actorRole: 'owner' | 'staff' = 'owner';
+      let actorTenantId: string | null = null;
 
       if (token) {
         const verified = await verifyAdminActor(firebaseConfig, getBackendService, token, {});
@@ -462,6 +554,7 @@ export function registerPrompt09Routes(params: {
           actorName = verified.actor.name;
           actorEmail = verified.actor.email;
           actorRole = verified.actor.isOwner ? 'owner' : 'staff';
+          actorTenantId = verified.actor.tenantId;
         }
       } else if (rawEmail) {
         const isOwnerEmail = isEmailInSuperAdminList(rawEmail, getEffectiveSuperAdminEmails());
@@ -470,6 +563,7 @@ export function registerPrompt09Routes(params: {
 
       const masked = maskEmailForAudit(actorEmail);
       await writeAdminAudit(db, {
+        tenantId: actorTenantId,
         category: 'auth',
         action: success ? 'admin_login_success' : 'admin_login_failed',
         detailBn: success
@@ -499,16 +593,22 @@ export function registerPrompt09Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const snap = await getDocs(query(collection(db, 'adminStaff'), limit(200)));
+      const snap = actor.tenantId
+        ? await getDocs(
+            query(collection(db, 'adminStaff'), where('tenantId', '==', actor.tenantId), limit(200))
+          )
+        : await getDocs(query(collection(db, 'adminStaff'), limit(200)));
       const ownerEmails = getEffectiveSuperAdminEmails();
 
       const items = snap.docs
+        .filter((d) => evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed)
         .map((d) => {
           const data = d.data();
           const email = String(data.email || '').trim().toLowerCase();
           return {
             id: d.id,
             uid: typeof data.uid === 'string' ? data.uid : null,
+            tenantId: normalizeTenantId(data.tenantId),
             name: String(data.name || ''),
             email,
             rolePreset: (data.rolePreset || 'custom') as StaffRolePreset,
@@ -590,6 +690,7 @@ export function registerPrompt09Routes(params: {
 
       await setDoc(doc(db, 'adminStaff', staffId), {
         uid: null,
+        tenantId: actor.tenantId,
         name,
         email,
         rolePreset,
@@ -609,6 +710,7 @@ export function registerPrompt09Routes(params: {
       await setDoc(doc(db, 'staffInvites', tokenHash), {
         tokenHash,
         staffId,
+        tenantId: actor.tenantId,
         name,
         email,
         rolePreset,
@@ -621,6 +723,7 @@ export function registerPrompt09Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'staff',
         action: 'staff_invited',
         detailBn: `${name} (${maskEmailForAudit(email)})-কে "${STAFF_ROLE_LABELS_BN[rolePreset]}" হিসেবে আমন্ত্রণ পাঠানো হয়েছে।`,
@@ -673,6 +776,16 @@ export function registerPrompt09Routes(params: {
       }
 
       const prev = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, prev.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `adminStaff/${staffId}`,
+          targetTenantId: normalizeTenantId(prev.tenantId),
+        });
+        return;
+      }
       if (isEmailInSuperAdminList(String(prev.email || ''), getEffectiveSuperAdminEmails())) {
         res.status(403).json({ ok: false, errorCode: 'OWNER_PROTECTED', message: 'মালিকের অ্যাকাউন্ট পরিবর্তন করা যাবে না।' });
         return;
@@ -688,6 +801,7 @@ export function registerPrompt09Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'staff',
         action: 'staff_permissions_updated',
         detailBn: `${String(prev.name || '')}-এর স্টাফ অনুমতি আপডেট করা হয়েছে।`,
@@ -730,6 +844,16 @@ export function registerPrompt09Routes(params: {
       }
 
       const prev = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, prev.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `adminStaff/${staffId}`,
+          targetTenantId: normalizeTenantId(prev.tenantId),
+        });
+        return;
+      }
       if (isEmailInSuperAdminList(String(prev.email || ''), getEffectiveSuperAdminEmails())) {
         res.status(403).json({ ok: false, errorCode: 'OWNER_PROTECTED', message: 'মালিকের অ্যাকাউন্ট নিষ্ক্রিয় করা যাবে না।' });
         return;
@@ -755,6 +879,7 @@ export function registerPrompt09Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'staff',
         action: active ? 'staff_reactivated' : 'staff_deactivated',
         detailBn: active
@@ -803,6 +928,16 @@ export function registerPrompt09Routes(params: {
       }
 
       const sd = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, sd.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `adminStaff/${staffId}`,
+          targetTenantId: normalizeTenantId(sd.tenantId),
+        });
+        return;
+      }
       if (sd.status !== 'invited') {
         res.status(400).json({
           ok: false,
@@ -829,6 +964,7 @@ export function registerPrompt09Routes(params: {
       await setDoc(doc(db, 'staffInvites', tokenHash), {
         tokenHash,
         staffId,
+        tenantId: actor.tenantId,
         name: String(sd.name || ''),
         email: String(sd.email || '').trim().toLowerCase(),
         rolePreset: String(sd.rolePreset || 'custom'),
@@ -847,6 +983,7 @@ export function registerPrompt09Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'staff',
         action: 'staff_invite_resent',
         detailBn: `${String(sd.name || '')} (${maskEmailForAudit(String(sd.email || ''))})-এর জন্য নতুন আমন্ত্রণ লিংক তৈরি করা হয়েছে।`,
@@ -889,6 +1026,16 @@ export function registerPrompt09Routes(params: {
       }
 
       const sd = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, sd.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `adminStaff/${staffId}`,
+          targetTenantId: normalizeTenantId(sd.tenantId),
+        });
+        return;
+      }
       const nowMs = Date.now();
       await updateDoc(ref, {
         sessionInvalidBeforeMs: nowMs,
@@ -896,6 +1043,7 @@ export function registerPrompt09Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'staff',
         action: 'staff_force_logout',
         detailBn: `${String(sd.name || '')} (${maskEmailForAudit(String(sd.email || ''))})-কে সব ডিভাইস থেকে লগআউট করা হয়েছে।`,
@@ -1035,11 +1183,13 @@ export function registerPrompt09Routes(params: {
           return { ok: false as const, status: 404, message: 'স্টাফ রেকর্ড পাওয়া যায়নি।' };
         }
         const sd = oldStaffSnap.data();
+        const staffTenantId = normalizeTenantId(inv.tenantId ?? sd.tenantId);
 
         // Store active staff record keyed directly by Firebase Auth UID for O(1) Firestore rule checks!
         const finalStaffRef = doc(db, 'adminStaff', fbUser.uid);
         tx.set(finalStaffRef, {
           uid: fbUser.uid,
+          tenantId: staffTenantId,
           name: String(sd.name || inv.name || fbUser.email),
           email: expectedEmail,
           rolePreset: sd.rolePreset || inv.rolePreset || 'custom',
@@ -1070,6 +1220,7 @@ export function registerPrompt09Routes(params: {
           ok: true as const,
           staffName: String(sd.name || inv.name || fbUser.email),
           rolePreset: String(sd.rolePreset || 'custom') as StaffRolePreset,
+          tenantId: staffTenantId,
         };
       });
 
@@ -1079,6 +1230,7 @@ export function registerPrompt09Routes(params: {
       }
 
       await writeAdminAudit(db, {
+        tenantId: txRes.tenantId,
         category: 'staff',
         action: 'staff_invite_accepted',
         detailBn: `${txRes.staffName} (${maskEmailForAudit(fbUser.email)}) আমন্ত্রণ গ্রহণ করে স্টাফ অ্যাকাউন্ট সক্রিয় করেছেন।`,
@@ -1148,6 +1300,15 @@ export function registerPrompt09Routes(params: {
           return { ok: false as const, status: 404, message: 'কাস্টমার পাওয়া যায়নি।' };
         }
         const u = snap.data();
+        if (!evaluateTenantBoundary(actor.tenantId, u.tenantId).allowed) {
+          return {
+            ok: false as const,
+            crossTenant: true as const,
+            targetTenantId: normalizeTenantId(u.tenantId),
+            status: 404,
+            message: 'তথ্য পাওয়া যায়নি।',
+          };
+        }
         const curBalance = Number(u.smsBalance || 0);
         const curGiven = Number(u.totalCreditsGiven || 0);
         const nextBalance = type === 'credit' ? curBalance + amount : Math.max(0, curBalance - amount);
@@ -1161,6 +1322,7 @@ export function registerPrompt09Routes(params: {
         });
 
         tx.set(ledgerRef, {
+          tenantId: actor.tenantId,
           userId: targetUid,
           type,
           amount,
@@ -1185,11 +1347,22 @@ export function registerPrompt09Routes(params: {
       });
 
       if (!txRes.ok) {
+        if ('crossTenant' in txRes && txRes.crossTenant) {
+          await recordCrossTenantProbeAnd404(db, res, {
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            actorTenantId: actor.tenantId,
+            targetResource: `users/${targetUid}`,
+            targetTenantId: txRes.targetTenantId,
+          });
+          return;
+        }
         res.status(txRes.status).json({ ok: false, errorCode: 'BALANCE_FAILED', message: txRes.message });
         return;
       }
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'money',
         action: type === 'credit' ? 'balance_credit' : 'balance_debit',
         detailBn: `${txRes.customerName}-এর ব্যালেন্স ${type === 'credit' ? `+${amount}` : `-${amount}`} SMS সমন্বয় করা হয়েছে${assignPlan ? ` (প্ল্যান: ${assignPlan.name})` : ''}।`,
@@ -1248,6 +1421,16 @@ export function registerPrompt09Routes(params: {
       }
 
       const u = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, u.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `users/${targetUid}`,
+          targetTenantId: normalizeTenantId(u.tenantId),
+        });
+        return;
+      }
       if (isEmailInSuperAdminList(String(u.email || ''), getEffectiveSuperAdminEmails())) {
         res.status(403).json({ ok: false, errorCode: 'OWNER_PROTECTED', message: 'মালিকের অ্যাকাউন্ট নিষ্ক্রিয় করা যাবে না।' });
         return;
@@ -1261,6 +1444,7 @@ export function registerPrompt09Routes(params: {
 
       // Neutral Bangla notice to customer (never exposes internal admin/staff notes)
       await setDoc(doc(db, 'customerNotifications', randomDocId('cn')), {
+        tenantId: actor.tenantId,
         userId: targetUid,
         type: 'account_status',
         titleBn: nextActive ? 'অ্যাকাউন্ট সক্রিয় করা হয়েছে' : 'অ্যাকাউন্ট সাময়িকভাবে বন্ধ করা হয়েছে',
@@ -1274,6 +1458,7 @@ export function registerPrompt09Routes(params: {
       }).catch(() => {});
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'customer',
         action: nextActive ? 'customer_activated' : 'customer_deactivated',
         detailBn: `${String(u.name || u.email || 'কাস্টমার')}-এর অ্যাকাউন্ট ${nextActive ? 'সক্রিয়' : 'নিষ্ক্রিয়'} করা হয়েছে।`,
@@ -1321,11 +1506,22 @@ export function registerPrompt09Routes(params: {
       const ref = doc(db, 'plans', planId);
       const snap = await getDoc(ref);
       const prev = snap.exists() ? snap.data() : null;
+      if (prev && !evaluateTenantBoundary(actor.tenantId, prev.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `plans/${planId}`,
+          targetTenantId: normalizeTenantId(prev.tenantId),
+        });
+        return;
+      }
 
       await setDoc(
         ref,
         {
           id: planId,
+          tenantId: actor.tenantId,
           name,
           smsCount,
           priceBdt,
@@ -1337,6 +1533,7 @@ export function registerPrompt09Routes(params: {
       );
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'plans',
         action: 'plan_updated',
         detailBn: `"${name}" প্ল্যান আপডেট করা হয়েছে (${smsCount} SMS, ৳${priceBdt})।`,
@@ -1408,6 +1605,7 @@ export function registerPrompt09Routes(params: {
       const { db } = await getBackendService();
       const entryId = randomDocId('sim');
       await setDoc(doc(db, 'simStock', entryId), {
+        tenantId: actor.tenantId,
         simNumber,
         operator,
         totalSmsBought,
@@ -1422,6 +1620,7 @@ export function registerPrompt09Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'simstock',
         action: 'sim_stock_added',
         detailBn: `${operator} (${simNumber}) SIM-এ ${totalSmsBought} SMS বান্ডেল যোগ করা হয়েছে${cost.pricePaidBdt !== null ? ` (মূল্য: ৳${cost.pricePaidBdt})` : ' (দাম দেওয়া হয়নি)'}।`,
@@ -1468,6 +1667,16 @@ export function registerPrompt09Routes(params: {
       }
 
       const prev = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, prev.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `simStock/${entryId}`,
+          targetTenantId: normalizeTenantId(prev.tenantId),
+        });
+        return;
+      }
       const nextBought =
         req.body?.totalSmsBought !== undefined
           ? Math.max(1, Math.floor(Number(req.body.totalSmsBought)))
@@ -1492,6 +1701,7 @@ export function registerPrompt09Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'simstock',
         action: 'sim_stock_cost_updated',
         detailBn: `${String(prev.operator || '')} (${String(prev.simNumber || '')}) বান্ডেলের খরচ/তথ্য আপডেট করা হয়েছে।`,
@@ -1532,9 +1742,20 @@ export function registerPrompt09Routes(params: {
         return;
       }
       const prev = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, prev.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `simStock/${entryId}`,
+          targetTenantId: normalizeTenantId(prev.tenantId),
+        });
+        return;
+      }
       await deleteDoc(ref);
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'simstock',
         action: 'sim_stock_deleted',
         detailBn: `${String(prev.operator || '')} (${String(prev.simNumber || '')}) SIM স্টক এন্ট্রি মুছে ফেলা হয়েছে।`,
@@ -1574,6 +1795,16 @@ export function registerPrompt09Routes(params: {
       }
 
       const pd = pendSnap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, pd.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `pendingPhoneBundles/${pendingId}`,
+          targetTenantId: normalizeTenantId(pd.tenantId),
+        });
+        return;
+      }
       if (pd.status !== 'pending') {
         res.status(409).json({ ok: false, errorCode: 'ALREADY_HANDLED', message: 'এই বান্ডেলটি ইতিমধ্যেই প্রক্রিয়াকরণ হয়েছে।' });
         return;
@@ -1600,6 +1831,7 @@ export function registerPrompt09Routes(params: {
 
       const simStockId = randomDocId('sim');
       await setDoc(doc(db, 'simStock', simStockId), {
+        tenantId: actor.tenantId,
         simNumber: String(pd.simNumber || ''),
         operator: String(pd.operator || 'Grameenphone'),
         totalSmsBought,
@@ -1620,6 +1852,7 @@ export function registerPrompt09Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'simstock',
         action: 'phone_bundle_confirmed',
         detailBn: `${String(pd.deviceName || 'ফোন')} থেকে রিপোর্ট করা ${String(pd.operator || '')} (${String(pd.simNumber || '')}) বান্ডেল (${totalSmsBought} SMS) নিশ্চিত করে SIM স্টকে যোগ করা হয়েছে।`,
@@ -1657,9 +1890,20 @@ export function registerPrompt09Routes(params: {
         res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'এন্ট্রি পাওয়া যায়নি।' });
         return;
       }
+      if (!evaluateTenantBoundary(actor.tenantId, snap.data().tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `pendingPhoneBundles/${pendingId}`,
+          targetTenantId: normalizeTenantId(snap.data().tenantId),
+        });
+        return;
+      }
 
       await updateDoc(pendRef, { status: 'dismissed', updatedAt: serverTimestamp() });
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'simstock',
         action: 'phone_bundle_dismissed',
         detailBn: `ফোন থেকে রিপোর্ট করা বান্ডেল (${String(snap.data().simNumber || '')}) বাতিল করা হয়েছে।`,
@@ -1689,11 +1933,9 @@ export function registerPrompt09Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const ref = doc(db, 'settings', 'simAlerts');
-      const prevSnap = await getDoc(ref);
-      const prev = prevSnap.exists() ? prevSnap.data() : null;
+      const prev = await getTenantSettingDoc(db, actor.tenantId, 'simAlerts');
 
-      await setDoc(ref, {
+      await setTenantSettingDoc(db, actor.tenantId, 'simAlerts', {
         thresholdHigh,
         thresholdMedium,
         thresholdLow,
@@ -1702,6 +1944,7 @@ export function registerPrompt09Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'simstock',
         action: 'sim_alert_thresholds_updated',
         detailBn: `SIM বান্ডেল সতর্কতা সীমা আপডেট করা হয়েছে (${thresholdHigh}/${thresholdMedium}/${thresholdLow}, হার্ড-স্টপ: ${hardStopOnEmptyStock ? 'চালু' : 'বন্ধ'})।`,
@@ -1745,9 +1988,20 @@ export function registerPrompt09Routes(params: {
       }
 
       const d = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, d.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `gatewayDevices/${deviceUid}`,
+          targetTenantId: normalizeTenantId(d.tenantId),
+        });
+        return;
+      }
       await updateDoc(ref, { paused, updatedAt: serverTimestamp() });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'gateway',
         action: paused ? 'gateway_paused' : 'gateway_resumed',
         detailBn: `${String(d.deviceName || 'গেটওয়ে ফোন')} ${paused ? 'বিরতিতে রাখা হয়েছে' : 'পুনরায় চালু করা হয়েছে'}।`,
@@ -1787,6 +2041,16 @@ export function registerPrompt09Routes(params: {
       }
 
       const d = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, d.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `gatewayDevices/${deviceUid}`,
+          targetTenantId: normalizeTenantId(d.tenantId),
+        });
+        return;
+      }
       await updateDoc(ref, {
         status: 'disconnected',
         paused: true,
@@ -1794,6 +2058,7 @@ export function registerPrompt09Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'gateway',
         action: 'gateway_disconnected',
         detailBn: `${String(d.deviceName || 'গেটওয়ে ফোন')} বিচ্ছিন্ন করা হয়েছে।`,
@@ -1825,7 +2090,19 @@ export function registerPrompt09Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      await deleteDoc(doc(db, 'gatewayAlerts', alertId));
+      const ref = doc(db, 'gatewayAlerts', alertId);
+      const snap = await getDoc(ref);
+      if (snap.exists() && !evaluateTenantBoundary(actor.tenantId, snap.data().tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `gatewayAlerts/${alertId}`,
+          targetTenantId: normalizeTenantId(snap.data().tenantId),
+        });
+        return;
+      }
+      await deleteDoc(ref);
       res.json({ ok: true });
     } catch {
       res.status(500).json({ ok: false, errorCode: 'DELETE_FAILED', message: 'মুছে ফেলা যায়নি।' });
@@ -1841,8 +2118,13 @@ export function registerPrompt09Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const snap = await getDocs(query(collection(db, 'adminAudits'), limit(400)));
+      const snap = actor.tenantId
+        ? await getDocs(
+            query(collection(db, 'adminAudits'), where('tenantId', '==', actor.tenantId), limit(400))
+          )
+        : await getDocs(query(collection(db, 'adminAudits'), limit(400)));
       const items = snap.docs
+        .filter((d) => evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed)
         .map((d) => {
           const data = d.data();
           const category = String(data.category || 'customer') as AdminAuditCategory;
@@ -1853,6 +2135,7 @@ export function registerPrompt09Routes(params: {
               : maskEmailForAudit(rawEmail);
           return {
             id: d.id,
+            tenantId: normalizeTenantId(data.tenantId),
             category,
             action: String(data.action || ''),
             detailBn: String(data.detailBn || ''),
@@ -1892,6 +2175,7 @@ export function registerPrompt09Routes(params: {
     try {
       const { db } = await getBackendService();
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'export',
         action: `export_${exportType}`,
         detailBn,

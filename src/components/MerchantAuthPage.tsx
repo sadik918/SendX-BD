@@ -19,6 +19,7 @@ import { QuickThemeLangControls } from './PreferenceControls';
 interface MerchantAuthPageProps {
   initialMode: 'login' | 'register' | 'reset';
   externalError?: string | null;
+  registrationBlockedReason?: string | null;
   onClearExternalError?: () => void;
   onNavigateHome: () => void;
   onSyncModeUrl: (mode: 'login' | 'register' | 'reset') => void;
@@ -65,14 +66,17 @@ export function mapPortalAuthError(error: unknown): string {
 export function MerchantAuthPage({
   initialMode,
   externalError = null,
+  registrationBlockedReason = null,
   onClearExternalError,
   onNavigateHome,
   onSyncModeUrl,
 }: MerchantAuthPageProps) {
   const { edition } = useBrand();
   const isSingleUser = edition.mode === 'single_user';
+  const registrationDisabled = isSingleUser || Boolean(registrationBlockedReason);
 
-  const normalizedInitial = isSingleUser && initialMode === 'register' ? 'login' : initialMode;
+  const normalizedInitial =
+    registrationDisabled && initialMode === 'register' ? 'login' : initialMode;
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>(normalizedInitial);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -85,8 +89,8 @@ export function MerchantAuthPage({
   const [resetSentNotice, setResetSentNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    setMode(isSingleUser && initialMode === 'register' ? 'login' : initialMode);
-  }, [initialMode, isSingleUser]);
+    setMode(registrationDisabled && initialMode === 'register' ? 'login' : initialMode);
+  }, [initialMode, registrationDisabled]);
 
   useEffect(() => {
     if (externalError) {
@@ -95,10 +99,10 @@ export function MerchantAuthPage({
   }, [externalError]);
 
   const effectiveMode: 'login' | 'register' | 'reset' =
-    isSingleUser && mode === 'register' ? 'login' : mode;
+    registrationDisabled && mode === 'register' ? 'login' : mode;
 
   const switchMode = (next: 'login' | 'register' | 'reset') => {
-    const safeNext = isSingleUser && next === 'register' ? 'login' : next;
+    const safeNext = registrationDisabled && next === 'register' ? 'login' : next;
     setMode(safeNext);
     setError(null);
     setResetSentNotice(null);
@@ -213,7 +217,7 @@ export function MerchantAuthPage({
             </div>
           </div>
 
-          {isSingleUser && effectiveMode !== 'reset' && (
+          {(isSingleUser || registrationBlockedReason) && effectiveMode !== 'reset' && (
             <div
               role="status"
               data-testid="single-user-registration-off-notice"
@@ -221,12 +225,14 @@ export function MerchantAuthPage({
             >
               <Info className="w-4 h-4 shrink-0 mt-0.5" />
               <p className="leading-relaxed">
-                Single-User মোড সক্রিয় রয়েছে — নতুন পাবলিক রেজিস্ট্রেশন বন্ধ আছে এবং শুধুমাত্র মালিক লগইন করতে পারবেন।
+                {isSingleUser
+                  ? 'Single-User মোড সক্রিয় রয়েছে — নতুন পাবলিক রেজিস্ট্রেশন বন্ধ আছে এবং শুধুমাত্র মালিক লগইন করতে পারবেন।'
+                  : registrationBlockedReason}
               </p>
             </div>
           )}
 
-          {!isSingleUser && effectiveMode !== 'reset' && (
+          {!registrationDisabled && effectiveMode !== 'reset' && (
             <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#FAF6F0] border border-[#E8E2D9]">
               <button
                 type="button"

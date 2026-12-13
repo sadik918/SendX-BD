@@ -61,6 +61,7 @@ import {
   subscribeSandboxMessages,
   type CustomerSandboxUsageState,
 } from '../../services/prompt12Service';
+import { fetchPublicTenantContextApi } from '../../services/prompt13Service';
 import type {
   ApiKeyRecord,
   CampaignRecord,
@@ -152,7 +153,7 @@ export function CustomerPanel({
   onBackHome,
   onAfterSignOut,
 }: CustomerPanelProps) {
-  const { branding, edition } = useBrand();
+  const { branding, edition, tenantId } = useBrand();
   const { language, tr } = usePreferences();
   const { isOnline, reconnectTick, markSynced, getBlockedMessage, clearPortalOfflineData } =
     useOffline();
@@ -284,7 +285,22 @@ export function CustomerPanel({
     const unsubReqs = subscribeCustomerPurchaseRequests(user.uid, setPurchaseRequests);
     const unsubWhCfg = subscribeCustomerWebhookConfig(user.uid, setWebhookConfig);
     const unsubWhLogs = subscribeCustomerWebhookLogs(user.uid, setWebhookLogs);
-    const unsubPaySettings = subscribePaymentPublicSettings(setPaymentSettings);
+    let payCancelled = false;
+    let unsubPaySettings: () => void = () => {};
+    if (tenantId) {
+      void fetchPublicTenantContextApi({ tenantId })
+        .then((ctx) => {
+          if (!payCancelled && ctx.paymentPublic) {
+            setPaymentSettings(ctx.paymentPublic);
+          }
+        })
+        .catch(() => {});
+      unsubPaySettings = () => {
+        payCancelled = true;
+      };
+    } else {
+      unsubPaySettings = subscribePaymentPublicSettings(setPaymentSettings, null);
+    }
     const unsubContacts = subscribeContacts(user.uid, setContacts);
     const unsubGroups = subscribeContactGroups(user.uid, setContactGroups);
     const unsubTemplates = subscribeTemplates(user.uid, setTemplates);
@@ -326,7 +342,7 @@ export function CustomerPanel({
       unsubNotifs();
       unsubTickets();
     };
-  }, [user.uid, isSingleUser, markSynced]);
+  }, [user.uid, isSingleUser, tenantId, markSynced]);
 
   useEffect(() => {
     if (reconnectTick === 0 || isSingleUser) return;

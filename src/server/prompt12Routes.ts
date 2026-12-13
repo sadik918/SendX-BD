@@ -47,6 +47,13 @@ import {
 import { writeAdminAudit } from './prompt05Routes';
 import { requireAdminActorOrSend } from './prompt09Routes';
 import { getLiveSecuritySettings, resolveCanonicalBaseUrlForRequest } from './prompt11Routes';
+import {
+  getTenantSettingDoc,
+  recordCrossTenantProbeAnd404,
+  resolveRequestTenantContext,
+  setTenantSettingDoc,
+} from './prompt13Routes';
+import { evaluateTenantBoundary, normalizeTenantId } from '../utils/prompt13Rules';
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
@@ -119,6 +126,8 @@ export function registerPrompt12Routes(params: {
 
     try {
       const { db } = await getBackendService();
+      const userSnap = await getDoc(doc(db, 'users', user.uid));
+      const userTenantId = normalizeTenantId(userSnap.exists() ? userSnap.data().tenantId : null);
       const rawKey = `${SANDBOX_KEY_PREFIX}${crypto.randomBytes(24).toString('hex')}`;
       const keyHash = sha256Hex(rawKey);
       const maskedKey = maskSecretValue(rawKey);
@@ -127,6 +136,7 @@ export function registerPrompt12Routes(params: {
 
       await setDoc(ref, {
         userId: user.uid,
+        tenantId: userTenantId,
         maskedKey,
         keyHash,
         status: 'active',
@@ -323,9 +333,11 @@ export function registerPrompt12Routes(params: {
         ? { category: null, hintBn: null, hintEn: null }
         : classifyWebhookFailure({ ok, httpStatus, errorMessage });
 
+      const logTenantId = normalizeTenantId(logData.tenantId);
       const newLogId = randomDocId('whl');
       await setDoc(doc(db, 'customerWebhookLogs', newLogId), {
         userId: user.uid,
+        tenantId: logTenantId,
         eventId,
         messageId,
         event: eventName,
@@ -355,12 +367,22 @@ export function registerPrompt12Routes(params: {
           await Promise.all([
             setDoc(
               doc(db, 'customerSandboxUsage', user.uid),
-              { userId: user.uid, consecutiveWebhookFailures: 0, updatedAt: serverTimestamp() },
+              {
+                userId: user.uid,
+                tenantId: logTenantId,
+                consecutiveWebhookFailures: 0,
+                updatedAt: serverTimestamp(),
+              },
               { merge: true }
             ),
             setDoc(
               doc(db, 'customerWebhooks', user.uid),
-              { userId: user.uid, consecutiveFailures: 0, updatedAt: serverTimestamp() },
+              {
+                userId: user.uid,
+                tenantId: logTenantId,
+                consecutiveFailures: 0,
+                updatedAt: serverTimestamp(),
+              },
               { merge: true }
             ),
           ]).catch(() => {});
@@ -436,8 +458,11 @@ export function registerPrompt12Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const colName = mode === 'sandbox' ? 'sandboxKeys' : 'apiKeys';
-      const keySnap = await getDoc(doc(db, colName, user.uid));
+      const [userSnap, keySnap] = await Promise.all([
+        getDoc(doc(db, 'users', user.uid)),
+        getDoc(doc(db, mode === 'sandbox' ? 'sandboxKeys' : 'apiKeys', user.uid)),
+      ]);
+      const userTenantId = normalizeTenantId(userSnap.exists() ? userSnap.data().tenantId : null);
 
       if (!keySnap.exists() || keySnap.data().status !== 'active') {
         res.status(400).json({
@@ -537,6 +562,7 @@ export function registerPrompt12Routes(params: {
       const localUrl = `http://127.0.0.1:3000${targetPath}`;
       const headers: Record<string, string> = {
         'X-SendX-Playground-Internal': internalToken,
+        ...(userTenantId ? { 'x-sendx-tenant': userTenantId } : {}),
         ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
         ...(idempotencyKey && method === 'POST' ? { 'Idempotency-Key': idempotencyKey } : {}),
       };
@@ -581,6 +607,7 @@ export function registerPrompt12Routes(params: {
 
       await setDoc(doc(db, 'playgroundHistory', histId), {
         userId: user.uid,
+        tenantId: userTenantId,
         endpoint: targetPath,
         method,
         mode,
@@ -643,16 +670,39 @@ export function registerPrompt12Routes(params: {
     try {
       const { db } = await getBackendService();
       const [usageSnap, whMetaSnap] = await Promise.all([
-        getDocs(query(collection(db, 'customerSandboxUsage'), limit(300))),
-        getDocs(query(collection(db, 'customerWebhooks'), limit(300))),
+        actor.tenantId
+          ? getDocs(
+              query(
+                collection(db, 'customerSandboxUsage'),
+                where('tenantId', '==', actor.tenantId),
+                limit(300)
+              )
+            )
+          : getDocs(query(collection(db, 'customerSandboxUsage'), limit(300))),
+        actor.tenantId
+          ? getDocs(
+              query(
+                collection(db, 'customerWebhooks'),
+                where('tenantId', '==', actor.tenantId),
+                limit(300)
+              )
+            )
+          : getDocs(query(collection(db, 'customerWebhooks'), limit(300))),
       ]);
 
+      const scopedUsageDocs = usageSnap.docs.filter(
+        (d) => evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed
+      );
+      const scopedWhDocs = whMetaSnap.docs.filter(
+        (d) => evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed
+      );
+
       const whMap = new Map<string, Record<string, unknown>>();
-      for (const d of whMetaSnap.docs) {
+      for (const d of scopedWhDocs) {
         whMap.set(d.id, d.data() as Record<string, unknown>);
       }
 
-      const items = usageSnap.docs.map((d) => {
+      const items = scopedUsageDocs.map((d) => {
         const data = d.data();
         const wh = whMap.get(d.id);
         return {
@@ -726,11 +776,23 @@ export function registerPrompt12Routes(params: {
         res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'গ্রাহক পাওয়া যায়নি।' });
         return;
       }
+      const targetTenantId = normalizeTenantId(userSnap.data().tenantId);
+      if (!evaluateTenantBoundary(actor.tenantId, targetTenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `users/${targetUid}`,
+          targetTenantId,
+        });
+        return;
+      }
 
       await setDoc(
         doc(db, 'customerSandboxUsage', targetUid),
         {
           userId: targetUid,
+          tenantId: targetTenantId,
           sandboxDisabledByAdmin: disabled,
           sandboxDisabledReasonBn: disabled ? reasonCheck.value : null,
           updatedAt: serverTimestamp(),
@@ -740,6 +802,7 @@ export function registerPrompt12Routes(params: {
 
       await setDoc(doc(db, 'customerNotifications', randomDocId('notif')), {
         userId: targetUid,
+        tenantId: targetTenantId,
         title: disabled ? 'স্যান্ডবক্স সুবিধা সাময়িকভাবে বন্ধ' : 'স্যান্ডবক্স সুবিধা পুনরায় চালু',
         message: disabled
           ? `অ্যাডমিন আপনার স্যান্ডবক্স টেস্ট সুবিধা বন্ধ করেছেন। কারণ: ${reasonCheck.value}`
@@ -751,6 +814,7 @@ export function registerPrompt12Routes(params: {
 
       const targetName = String(userSnap.data().name || targetUid);
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'customer',
         action: disabled ? 'sandbox_disabled' : 'sandbox_enabled',
         detailBn: disabled
@@ -810,6 +874,17 @@ export function registerPrompt12Routes(params: {
         res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'গ্রাহক পাওয়া যায়নি।' });
         return;
       }
+      const targetTenantId = normalizeTenantId(userSnap.data().tenantId);
+      if (!evaluateTenantBoundary(actor.tenantId, targetTenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `users/${targetUid}`,
+          targetTenantId,
+        });
+        return;
+      }
 
       const reasonBn = paused ? reasonCheck.value : null;
       await Promise.all([
@@ -817,6 +892,7 @@ export function registerPrompt12Routes(params: {
           doc(db, 'customerSandboxUsage', targetUid),
           {
             userId: targetUid,
+            tenantId: targetTenantId,
             webhooksPaused: paused,
             pausedReasonBn: reasonBn,
             ...(paused ? {} : { consecutiveWebhookFailures: 0 }),
@@ -828,6 +904,7 @@ export function registerPrompt12Routes(params: {
           doc(db, 'customerWebhooks', targetUid),
           {
             userId: targetUid,
+            tenantId: targetTenantId,
             webhooksPaused: paused,
             pausedReasonBn: reasonBn,
             ...(paused ? {} : { consecutiveFailures: 0 }),
@@ -839,6 +916,7 @@ export function registerPrompt12Routes(params: {
 
       await setDoc(doc(db, 'customerNotifications', randomDocId('notif')), {
         userId: targetUid,
+        tenantId: targetTenantId,
         title: paused ? 'লাইভ ডেলিভারি Webhook স্থগিত' : 'লাইভ ডেলিভারি Webhook চালু',
         message: paused
           ? `অ্যাডমিন আপনার লাইভ Webhook স্থগিত করেছেন (${reasonCheck.value})। সমাধান করে "টেস্ট Webhook পাঠান" চাপলে স্বয়ংক্রিয়ভাবে চালু হবে।`
@@ -850,6 +928,7 @@ export function registerPrompt12Routes(params: {
 
       const targetName = String(userSnap.data().name || targetUid);
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'customer',
         action: paused ? 'webhooks_paused' : 'webhooks_resumed',
         detailBn: paused
@@ -890,11 +969,23 @@ export function registerPrompt12Routes(params: {
       ]);
 
       let cms = DEFAULT_DEVELOPER_DOCS_CMS;
+      let resolvedBaseUrl = baseUrl;
       try {
         const { db } = await getBackendService();
-        const cmsSnap = await getDoc(doc(db, 'settings', 'developerDocs'));
-        if (cmsSnap.exists()) {
-          cms = sanitizeDeveloperDocsCms(cmsSnap.data());
+        const tenantCtx = await resolveRequestTenantContext(db, req);
+        if (tenantCtx.notFoundSlug) {
+          res.status(404).json({ ok: false, errorCode: 'TENANT_NOT_FOUND', message: 'প্রোভাইডার পাওয়া যায়নি।' });
+          return;
+        }
+        const docsData = await getTenantSettingDoc(db, tenantCtx.tenantId, 'developerDocs');
+        if (docsData) {
+          cms = sanitizeDeveloperDocsCms(docsData);
+        }
+        if (tenantCtx.tenant?.boundDomain) {
+          const secData = await getTenantSettingDoc(db, tenantCtx.tenantId, 'security');
+          if (secData && typeof secData.canonicalUrl === 'string' && secData.canonicalUrl.trim()) {
+            resolvedBaseUrl = secData.canonicalUrl.trim().replace(/\/+$/, '');
+          }
         }
       } catch {
         // Keep DEFAULT_DEVELOPER_DOCS_CMS when Firestore rule or service auth is unavailable
@@ -902,7 +993,7 @@ export function registerPrompt12Routes(params: {
 
       res.json({
         ok: true,
-        baseUrl,
+        baseUrl: resolvedBaseUrl,
         endpoints: SENDX_API_ENDPOINTS,
         errors: SENDX_API_ERROR_CODES,
         testNumbers: SANDBOX_TEST_NUMBERS,
@@ -931,17 +1022,18 @@ export function registerPrompt12Routes(params: {
     try {
       const { db } = await getBackendService();
       const sanitized = sanitizeDeveloperDocsCms(req.body || {});
-      await setDoc(doc(db, 'settings', 'developerDocs'), {
+      await setTenantSettingDoc(db, actor.tenantId, 'developerDocs', {
         ...sanitized,
         updatedAt: serverTimestamp(),
       });
 
       await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
         category: 'branding',
         action: 'developer_docs_updated',
         detailBn: `ডেভেলপার ডক্স কন্টেন্ট আপডেট (${sanitized.faqs.length}টি FAQ)`,
         reason: 'মালিক কর্তৃক ডেভেলপার ডক্স আপডেট',
-        targetId: 'developerDocs',
+        targetId: actor.tenantId ? `tenant_${actor.tenantId}_developerDocs` : 'developerDocs',
         targetLabel: 'Developer Docs Intro & FAQs',
         afterValue: `${sanitized.faqs.length} FAQs`,
         actorRole: actor.isOwner ? 'owner' : 'staff',

@@ -54,6 +54,18 @@ import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { writeAdminAudit } from './prompt05Routes';
 import { requireAdminActorOrSend } from './prompt09Routes';
 import { validateMandatoryReason } from '../utils/prompt09Rules';
+import {
+  checkTenantOperationalSendGate,
+  getEffectiveAbuseSettingsForTenant,
+  getTenantSettingDoc,
+  recordCrossTenantProbeAnd404,
+  setTenantSettingDoc,
+} from './prompt13Routes';
+import {
+  enforcePlatformAbuseFloor,
+  evaluateTenantBoundary,
+  normalizeTenantId,
+} from '../utils/prompt13Rules';
 
 function randomDocId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(10).toString('hex')}`;
@@ -80,11 +92,13 @@ function toMillisSafe(ts: unknown): number | null {
 // Shared Server-Side Abuse Protection Loaders & Enforcers
 // =============================================================================
 
-export async function loadGlobalAbuseSettings(db: Firestore): Promise<GlobalAbuseSettingsData> {
+export async function loadGlobalAbuseSettings(
+  db: Firestore,
+  tenantId?: string | null
+): Promise<GlobalAbuseSettingsData> {
   try {
-    const snap = await getDoc(doc(db, 'settings', 'abuseProtection'));
-    if (!snap.exists()) return { ...DEFAULT_GLOBAL_ABUSE_SETTINGS };
-    const d = snap.data();
+    const d = await getTenantSettingDoc(db, normalizeTenantId(tenantId), 'abuseProtection');
+    if (!d) return { ...DEFAULT_GLOBAL_ABUSE_SETTINGS };
     const posInt = (val: unknown, fallback: number, min = 1, max = 5_000_000) =>
       typeof val === 'number' && Number.isFinite(val) && val >= min
         ? Math.min(max, Math.floor(val))
@@ -198,12 +212,22 @@ export async function loadCustomerAbuseOverride(
   }
 }
 
-export async function loadGlobalOptOutHashSet(db: Firestore): Promise<Set<string>> {
+export async function loadGlobalOptOutHashSet(
+  db: Firestore,
+  tenantId?: string | null
+): Promise<Set<string>> {
   try {
-    const snap = await getDocs(query(collection(db, 'globalOptOuts'), limit(5000)));
+    const scopedTid = normalizeTenantId(tenantId);
+    const snap = scopedTid
+      ? await getDocs(
+          query(collection(db, 'globalOptOuts'), where('tenantId', '==', scopedTid), limit(5000))
+        )
+      : await getDocs(query(collection(db, 'globalOptOuts'), limit(5000)));
     const set = new Set<string>();
     for (const d of snap.docs) {
-      const h = d.data().phoneHash;
+      const data = d.data();
+      if (!evaluateTenantBoundary(scopedTid, data.tenantId).allowed) continue;
+      const h = data.phoneHash;
       if (typeof h === 'string' && h) set.add(h);
     }
     return set;
@@ -325,6 +349,7 @@ export interface AbuseCheckBlocked {
 export async function enforceAbusePreSendCheck<T>(params: {
   db: Firestore;
   userId: string;
+  tenantId?: string | null;
   isSingleUserOwner: boolean;
   smsType: SmsType;
   priority: MessagePriority;
@@ -337,11 +362,12 @@ export async function enforceAbusePreSendCheck<T>(params: {
   totalSentCount: number;
 }): Promise<AbuseCheckOutcome<T> | AbuseCheckBlocked> {
   const isOtpOrAlert = params.priority === 'high' || params.smsType === 'otp' || params.smsType === 'alert';
+  const scopedTid = normalizeTenantId(params.tenantId);
 
   const [globalCfg, override, optOutSet] = await Promise.all([
-    loadGlobalAbuseSettings(params.db),
+    getEffectiveAbuseSettingsForTenant(params.db, scopedTid),
     loadCustomerAbuseOverride(params.db, params.userId),
-    isOtpOrAlert ? Promise.resolve(new Set<string>()) : loadGlobalOptOutHashSet(params.db),
+    isOtpOrAlert ? Promise.resolve(new Set<string>()) : loadGlobalOptOutHashSet(params.db, scopedTid),
   ]);
 
   const limits = resolveEffectiveCustomerLimits(globalCfg, override);
@@ -447,16 +473,17 @@ export async function checkAndTriggerInvalidRateHealth(
   try {
     const { db } = await getBackendService();
     const nowMs = Date.now();
-    const [globalCfg, override, userSnap, msgSnap] = await Promise.all([
-      loadGlobalAbuseSettings(db),
-      loadCustomerAbuseOverride(db, userId),
-      getDoc(doc(db, 'users', userId)),
-      getDocs(query(collection(db, 'messages'), where('userId', '==', userId), limit(1000))),
-    ]);
-
+    const userSnap = await getDoc(doc(db, 'users', userId));
     if (!userSnap.exists()) return;
     const u = userSnap.data();
     if (u.role === 'super_admin') return;
+    const userTenantId = normalizeTenantId(u.tenantId);
+
+    const [globalCfg, override, msgSnap] = await Promise.all([
+      getEffectiveAbuseSettingsForTenant(db, userTenantId),
+      loadCustomerAbuseOverride(db, userId),
+      getDocs(query(collection(db, 'messages'), where('userId', '==', userId), limit(1000))),
+    ]);
 
     const cutoffMs = nowMs - 24 * 60 * 60 * 1000;
     let resolved24h = 0;
@@ -508,6 +535,7 @@ export async function checkAndTriggerInvalidRateHealth(
     await setDoc(
       doc(db, 'customerAbuseLimits', userId),
       {
+        tenantId: userTenantId,
         userId,
         maxCampaignPartsPerDay: override.maxCampaignPartsPerDay,
         maxRecipientsPerCampaign: override.maxRecipientsPerCampaign,
@@ -535,6 +563,7 @@ export async function checkAndTriggerInvalidRateHealth(
 
     if (existingAlertSnap.empty) {
       await setDoc(doc(db, 'ownerAlerts', randomDocId('oa')), {
+        tenantId: userTenantId,
         conditionKey: condKey,
         type: 'invalid_rate_spike',
         severity: shouldSuspend ? 'critical' : 'warning',
@@ -549,6 +578,7 @@ export async function checkAndTriggerInvalidRateHealth(
       });
     } else {
       await updateDoc(existingAlertSnap.docs[0].ref, {
+        tenantId: userTenantId,
         status: 'active',
         severity: shouldSuspend ? 'critical' : 'warning',
         titleBn: alertTitle,
@@ -561,6 +591,7 @@ export async function checkAndTriggerInvalidRateHealth(
 
     // 3. Customer warning notification
     await setDoc(doc(db, 'customerNotifications', randomDocId('cn')), {
+      tenantId: userTenantId,
       userId,
       type: 'abuse_warning',
       titleBn: shouldSuspend
@@ -596,6 +627,7 @@ export function registerPrompt08Routes(params: {
     campaignName: string;
     userId: string;
     userName: string;
+    tenantId?: string | null;
     recipients: Array<{
       phone: string;
       renderedText: string;
@@ -650,9 +682,15 @@ export function registerPrompt08Routes(params: {
     return fallback;
   }
 
-  async function upsertPendingApprovalOwnerAlert(db: Firestore, campaignName: string, userName: string): Promise<void> {
+  async function upsertPendingApprovalOwnerAlert(
+    db: Firestore,
+    campaignName: string,
+    userName: string,
+    tenantId?: string | null
+  ): Promise<void> {
     try {
       await setDoc(doc(db, 'ownerAlerts', randomDocId('oa')), {
+        tenantId: normalizeTenantId(tenantId),
         conditionKey: `campaign_approval_${Date.now()}`,
         type: 'campaign_approval_pending',
         severity: 'warning',
@@ -727,9 +765,18 @@ export function registerPrompt08Routes(params: {
 
     try {
       const { db, uid: svcUid } = await getBackendService();
-      const edition = await getEditionModeAndOwner(db);
+      const userRef = doc(db, 'users', actor.uid);
+      const userSnap = await getDoc(userRef);
+      if (!userSnap.exists()) {
+        res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
+        return;
+      }
+      const userData = userSnap.data();
+      const userTenantId = normalizeTenantId(userData.tenantId);
 
-      if (edition.mode === 'single_user' && actor.role !== 'super_admin') {
+      const edition = await getEditionModeAndOwner(db, userTenantId);
+
+      if (edition.mode === 'single_user' && actor.role !== 'super_admin' && actor.uid !== edition.ownerUid) {
         res.status(403).json({
           ok: false,
           errorCode: 'SINGLE_USER_BLOCKED',
@@ -738,9 +785,16 @@ export function registerPrompt08Routes(params: {
         return;
       }
 
-      const singleUserOwnerMode = edition.mode === 'single_user' && actor.role === 'super_admin';
+      const singleUserOwnerMode =
+        edition.mode === 'single_user' &&
+        (actor.role === 'super_admin' || (Boolean(userTenantId) && actor.uid === edition.ownerUid));
       if (singleUserOwnerMode) {
-        const gate = await evaluateSingleUserSendOnServer(db, actor.uid, 'super_admin');
+        const gate = await evaluateSingleUserSendOnServer(
+          db,
+          actor.uid,
+          actor.role === 'super_admin' ? 'super_admin' : 'customer',
+          userTenantId
+        );
         if (!gate.allowed) {
           res.status(403).json({
             ok: false,
@@ -751,18 +805,21 @@ export function registerPrompt08Routes(params: {
         }
       }
 
-      const userRef = doc(db, 'users', actor.uid);
-      const userSnap = await getDoc(userRef);
-      if (!userSnap.exists()) {
-        res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
+      const tenantGate = await checkTenantOperationalSendGate(db, userTenantId, smsType, analysis.parts);
+      if (!tenantGate.allowed) {
+        res.status(403).json({
+          ok: false,
+          errorCode: tenantGate.errorCode || 'TENANT_SEND_BLOCKED',
+          message: tenantGate.messageBn || 'এই মুহূর্তে SMS পাঠানো বন্ধ আছে।',
+        });
         return;
       }
-      const userData = userSnap.data();
 
       // Enforce limits, opt-out, suspension, and blocked words server-side
       const abuseCheck = await enforceAbusePreSendCheck({
         db,
         userId: actor.uid,
+        tenantId: userTenantId,
         isSingleUserOwner: singleUserOwnerMode,
         smsType,
         priority,
@@ -812,6 +869,7 @@ export function registerPrompt08Routes(params: {
           if (!singleUserOwnerMode) {
             tx.update(userRef, { smsBalance: nextBal, updatedAt: serverTimestamp() });
             tx.set(ledgerRef, {
+              tenantId: userTenantId,
               userId: actor.uid,
               type: 'debit',
               amount: analysis.parts,
@@ -822,6 +880,7 @@ export function registerPrompt08Routes(params: {
             });
           }
           tx.set(doc(db, 'campaigns', campId), {
+            tenantId: userTenantId,
             userId: actor.uid,
             userName: String(u.name || actor.email),
             name: `প্যানেল বার্তা (${phoneCheck.normalized})`,
@@ -868,7 +927,12 @@ export function registerPrompt08Routes(params: {
           return { balanceAfter: nextBal, userName: String(u.name || actor.email) };
         });
 
-        await upsertPendingApprovalOwnerAlert(db, `প্যানেল বার্তা (${phoneCheck.normalized})`, txHold.userName);
+        await upsertPendingApprovalOwnerAlert(
+          db,
+          `প্যানেল বার্তা (${phoneCheck.normalized})`,
+          txHold.userName,
+          userTenantId
+        );
 
         res.status(202).json({
           ok: true,
@@ -905,6 +969,7 @@ export function registerPrompt08Routes(params: {
         });
 
         tx.set(doc(db, 'messages', msgId), {
+          tenantId: userTenantId,
           userId: actor.uid,
           userName: String(u.name || actor.email),
           websiteId: resolvedWebsiteId,
@@ -926,6 +991,7 @@ export function registerPrompt08Routes(params: {
 
         if (!singleUserOwnerMode) {
           tx.set(ledgerRef, {
+            tenantId: userTenantId,
             userId: actor.uid,
             type: 'debit',
             amount: analysis.parts,
@@ -976,8 +1042,10 @@ export function registerPrompt08Routes(params: {
 
     try {
       const { db } = await getBackendService();
+      const uSnap = await getDoc(doc(db, 'users', actor.uid));
+      const userTenantId = uSnap.exists() ? normalizeTenantId(uSnap.data().tenantId) : null;
       const [globalCfg, override, usage] = await Promise.all([
-        loadGlobalAbuseSettings(db),
+        getEffectiveAbuseSettingsForTenant(db, userTenantId),
         loadCustomerAbuseOverride(db, actor.uid),
         computeCustomerUsageStats(db, actor.uid),
       ]);
@@ -1052,10 +1120,33 @@ export function registerPrompt08Routes(params: {
       const campRef = doc(db, 'campaigns', campaignId);
       const userRef = doc(db, 'users', actor.uid);
 
+      const preCampSnap = await getDoc(campRef);
+      if (preCampSnap.exists()) {
+        const preCamp = preCampSnap.data();
+        const preTid = normalizeTenantId(preCamp.tenantId);
+        if (preCamp.mode !== 'scheduled') {
+          const gate = await checkTenantOperationalSendGate(
+            db,
+            preTid,
+            'campaign',
+            Math.max(1, Number(preCamp.totalParts || 1))
+          );
+          if (!gate.allowed) {
+            res.status(403).json({
+              ok: false,
+              errorCode: gate.errorCode || 'TENANT_SEND_BLOCKED',
+              message: gate.messageBn || 'এই মুহূর্তে SMS পাঠানো বন্ধ আছে।',
+            });
+            return;
+          }
+        }
+      }
+
       const txRes = await runTransaction(db, async (tx) => {
         const [campSnap, uSnap] = await Promise.all([tx.get(campRef), tx.get(userRef)]);
         if (!campSnap.exists()) return { ok: false as const, status: 404, message: 'ক্যাম্পেইন পাওয়া যায়নি।' };
         const camp = campSnap.data();
+        const campTid = normalizeTenantId(camp.tenantId);
         if (camp.userId !== actor.uid) return { ok: false as const, status: 403, message: 'অনুমোদিত নয়।' };
         if (camp.status !== 'reduced_pending_confirm') {
           return { ok: false as const, status: 400, message: 'এই ক্যাম্পেইনটি নিশ্চিতকরণের অপেক্ষায় নেই।' };
@@ -1088,6 +1179,7 @@ export function registerPrompt08Routes(params: {
           const nextBal = curBal + refundDiff;
           tx.update(userRef, { smsBalance: nextBal, updatedAt: serverTimestamp() });
           tx.set(doc(db, 'wallets', actor.uid, 'ledger', randomDocId('red')), {
+            tenantId: campTid,
             userId: actor.uid,
             type: 'credit',
             amount: refundDiff,
@@ -1111,6 +1203,7 @@ export function registerPrompt08Routes(params: {
         return {
           ok: true as const,
           mode,
+          campTid,
           trimmed,
           campaignName: String(camp.name || 'ক্যাম্পেইন'),
           userName: String(camp.userName || 'গ্রাহক'),
@@ -1131,6 +1224,7 @@ export function registerPrompt08Routes(params: {
           campaignName: txRes.campaignName,
           userId: actor.uid,
           userName: txRes.userName,
+          tenantId: txRes.campTid,
           recipients: txRes.trimmed,
         });
       }
@@ -1186,6 +1280,7 @@ export function registerPrompt08Routes(params: {
           const nextBal = curBal + reserved;
           tx.update(userRef, { smsBalance: nextBal, updatedAt: serverTimestamp() });
           tx.set(doc(db, 'wallets', actor.uid, 'ledger', randomDocId('dec')), {
+            tenantId: normalizeTenantId(camp.tenantId),
             userId: actor.uid,
             type: 'credit',
             amount: reserved,
@@ -1226,7 +1321,7 @@ export function registerPrompt08Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const settings = await loadGlobalAbuseSettings(db);
+      const settings = await getEffectiveAbuseSettingsForTenant(db, admin.tenantId);
       res.json({ ok: true, settings });
     } catch {
       res.status(500).json({ ok: false, errorCode: 'LOAD_FAILED', message: 'সেটিংস লোড করা যায়নি।' });
@@ -1285,15 +1380,26 @@ export function registerPrompt08Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      await setDoc(doc(db, 'settings', 'abuseProtection'), {
-        ...nextSettings,
-        updatedAt: serverTimestamp(),
-      });
+      let savedSettings = nextSettings;
+      if (admin.tenantId) {
+        const platformSettings = await loadGlobalAbuseSettings(db, null);
+        savedSettings = enforcePlatformAbuseFloor(platformSettings, nextSettings);
+        await setTenantSettingDoc(db, admin.tenantId, 'abuseProtection', {
+          ...savedSettings,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setTenantSettingDoc(db, null, 'abuseProtection', {
+          ...savedSettings,
+          updatedAt: serverTimestamp(),
+        });
+      }
 
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'abuse',
         action: 'abuse_settings_updated',
-        detailBn: `অপব্যবহার সুরক্ষা নিয়ম আপডেট করা হয়েছে (দৈনিক ক্যাম্পেইন: ${nextSettings.defaultMaxCampaignPartsPerDay}, OTP: ${nextSettings.defaultMaxOtpPartsPerDay}, ব্লক শব্দ: ${nextSettings.blockedWords.length}টি)।`,
+        detailBn: `অপব্যবহার সুরক্ষা নিয়ম আপডেট করা হয়েছে (দৈনিক ক্যাম্পেইন: ${savedSettings.defaultMaxCampaignPartsPerDay}, OTP: ${savedSettings.defaultMaxOtpPartsPerDay}, ব্লক শব্দ: ${savedSettings.blockedWords.length}টি)।`,
         targetId: 'abuseProtection',
         actorRole: admin.isOwner ? 'owner' : 'staff',
         adminUid: admin.uid,
@@ -1301,7 +1407,7 @@ export function registerPrompt08Routes(params: {
         adminEmail: admin.email,
       });
 
-      res.json({ ok: true, settings: nextSettings, message: 'সুরক্ষা নিয়ম সংরক্ষিত হয়েছে।' });
+      res.json({ ok: true, settings: savedSettings, message: 'সুরক্ষা নিয়ম সংরক্ষিত হয়েছে।' });
     } catch {
       res.status(500).json({ ok: false, errorCode: 'SAVE_FAILED', message: 'সেটিংস সংরক্ষণ করা যায়নি।' });
     }
@@ -1317,13 +1423,20 @@ export function registerPrompt08Routes(params: {
       const { db } = await getBackendService();
       const todayKey = getTodayDhakaDateKey();
       const [msgSnap, limitsSnap] = await Promise.all([
-        getDocs(query(collection(db, 'messages'), limit(3000))),
-        getDocs(query(collection(db, 'customerAbuseLimits'), limit(500))),
+        admin.tenantId
+          ? getDocs(query(collection(db, 'messages'), where('tenantId', '==', admin.tenantId), limit(3000)))
+          : getDocs(query(collection(db, 'messages'), limit(3000))),
+        admin.tenantId
+          ? getDocs(
+              query(collection(db, 'customerAbuseLimits'), where('tenantId', '==', admin.tenantId), limit(500))
+            )
+          : getDocs(query(collection(db, 'customerAbuseLimits'), limit(500))),
       ]);
 
       const usageByUser: Record<string, { campaignPartsToday: number; otpPartsToday: number }> = {};
       for (const d of msgSnap.docs) {
         const m = d.data();
+        if (!evaluateTenantBoundary(admin.tenantId, m.tenantId).allowed) continue;
         const uid = String(m.userId || '');
         if (!uid) continue;
         const ms = toMillisSafe(m.createdAt);
@@ -1342,6 +1455,7 @@ export function registerPrompt08Routes(params: {
       const overridesByUser: Record<string, CustomerAbuseOverrideData> = {};
       for (const d of limitsSnap.docs) {
         const data = d.data();
+        if (!evaluateTenantBoundary(admin.tenantId, data.tenantId).allowed) continue;
         overridesByUser[d.id] = {
           maxCampaignPartsPerDay: Number(data.maxCampaignPartsPerDay || 0),
           maxRecipientsPerCampaign: Number(data.maxRecipientsPerCampaign || 0),
@@ -1425,9 +1539,29 @@ export function registerPrompt08Routes(params: {
         return;
       }
 
-      await setDoc(doc(db, 'customerAbuseLimits', targetUid), payload, { merge: true });
+      const userData = userSnap.data();
+      if (!evaluateTenantBoundary(admin.tenantId, userData.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorTenantId: admin.tenantId,
+          targetResource: `users/${targetUid}`,
+          targetTenantId: normalizeTenantId(userData.tenantId),
+        });
+        return;
+      }
+      const targetTenantId = normalizeTenantId(userData.tenantId);
 
-      const custName = String(userSnap.data().name || userSnap.data().email || targetUid);
+      await setDoc(
+        doc(db, 'customerAbuseLimits', targetUid),
+        {
+          ...payload,
+          tenantId: targetTenantId,
+        },
+        { merge: true }
+      );
+
+      const custName = String(userData.name || userData.email || targetUid);
 
       const notes: string[] = [];
       if (prevOverride.isTrustedCustomer !== isTrustedCustomer) {
@@ -1439,6 +1573,7 @@ export function registerPrompt08Routes(params: {
       if (prevOverride.sendingSuspended !== sendingSuspended) {
         notes.push(sendingSuspended ? 'প্রেরণ সাময়িক স্থগিত' : 'প্রেরণ স্থগিতাদেশ প্রত্যাহার');
         await setDoc(doc(db, 'customerNotifications', randomDocId('cn')), {
+          tenantId: targetTenantId,
           userId: targetUid,
           type: 'account_status',
           titleBn: sendingSuspended ? 'SMS পাঠানো স্থগিত' : 'SMS পাঠানো পুনরায় চালু',
@@ -1453,6 +1588,7 @@ export function registerPrompt08Routes(params: {
       }
 
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'abuse',
         action: 'customer_abuse_limits_updated',
         detailBn: `${custName}-এর প্রেরণ সীমা ও অবস্থা আপডেট করা হয়েছে${notes.length > 0 ? ` (${notes.join(', ')})` : ''}।`,
@@ -1481,8 +1617,13 @@ export function registerPrompt08Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const snap = await getDocs(query(collection(db, 'globalOptOuts'), limit(500)));
+      const snap = admin.tenantId
+        ? await getDocs(
+            query(collection(db, 'globalOptOuts'), where('tenantId', '==', admin.tenantId), limit(500))
+          )
+        : await getDocs(query(collection(db, 'globalOptOuts'), limit(500)));
       const items = snap.docs
+        .filter((d) => evaluateTenantBoundary(admin.tenantId, d.data().tenantId).allowed)
         .map((d) => {
           const data = d.data();
           return {
@@ -1526,11 +1667,14 @@ export function registerPrompt08Routes(params: {
     const norm = normalizeBdDigits(phoneCheck.normalized);
     const phoneHash = sha256HexPrompt08(norm);
     const maskedPhone = maskBdPhoneForDisplay(norm);
-    const entryId = `opt_${phoneHash.slice(0, 32)}`;
+    const entryId = admin.tenantId
+      ? `opt_${admin.tenantId.slice(0, 8)}_${phoneHash.slice(0, 24)}`
+      : `opt_${phoneHash.slice(0, 32)}`;
 
     try {
       const { db } = await getBackendService();
       await setDoc(doc(db, 'globalOptOuts', entryId), {
+        tenantId: admin.tenantId,
         phoneHash,
         maskedPhone,
         reason,
@@ -1540,6 +1684,7 @@ export function registerPrompt08Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'abuse',
         action: 'global_opt_out_added',
         detailBn: `গ্লোবাল Opt-Out তালিকায় ${maskedPhone} যোগ করা হয়েছে।`,
@@ -1577,10 +1722,21 @@ export function registerPrompt08Routes(params: {
         res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'তালিকায় পাওয়া যায়নি।' });
         return;
       }
+      if (!evaluateTenantBoundary(admin.tenantId, snap.data().tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorTenantId: admin.tenantId,
+          targetResource: `globalOptOuts/${entryId}`,
+          targetTenantId: normalizeTenantId(snap.data().tenantId),
+        });
+        return;
+      }
       const maskedPhone = String(snap.data().maskedPhone || entryId);
       await deleteDoc(ref);
 
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'abuse',
         action: 'global_opt_out_removed',
         detailBn: `গ্লোবাল Opt-Out তালিকা থেকে ${maskedPhone} অপসারণ করা হয়েছে।`,
@@ -1617,6 +1773,10 @@ export function registerPrompt08Routes(params: {
         const snap = await tx.get(campRef);
         if (!snap.exists()) return { ok: false as const, status: 404, message: 'ক্যাম্পেইন পাওয়া যায়নি।' };
         const d = snap.data();
+        const campTid = normalizeTenantId(d.tenantId);
+        if (!evaluateTenantBoundary(admin.tenantId, campTid).allowed) {
+          return { ok: false as const, crossTenant: true as const, targetTenantId: campTid };
+        }
         if (d.status !== 'pending_approval') {
           return { ok: false as const, status: 400, message: 'শুধুমাত্র অনুমোদনের অপেক্ষমাণ ক্যাম্পেইন অনুমোদন করা যাবে।' };
         }
@@ -1630,6 +1790,7 @@ export function registerPrompt08Routes(params: {
         return {
           ok: true as const,
           mode,
+          campTid,
           recipients,
           userId: String(d.userId || ''),
           userName: String(d.userName || 'গ্রাহক'),
@@ -1638,6 +1799,16 @@ export function registerPrompt08Routes(params: {
       });
 
       if (!claim.ok) {
+        if ('crossTenant' in claim && claim.crossTenant) {
+          await recordCrossTenantProbeAnd404(db, res, {
+            actorUid: admin.uid,
+            actorEmail: admin.email,
+            actorTenantId: admin.tenantId,
+            targetResource: `campaigns/${campaignId}`,
+            targetTenantId: claim.targetTenantId,
+          });
+          return;
+        }
         res.status(claim.status).json({ ok: false, errorCode: 'APPROVE_FAILED', message: claim.message });
         return;
       }
@@ -1650,11 +1821,13 @@ export function registerPrompt08Routes(params: {
           campaignName: claim.name,
           userId: claim.userId,
           userName: claim.userName,
+          tenantId: claim.campTid,
           recipients: claim.recipients,
         });
       }
 
       await setDoc(doc(db, 'customerNotifications', randomDocId('cn')), {
+        tenantId: claim.campTid,
         userId: claim.userId,
         type: 'campaign_review',
         titleBn: 'ক্যাম্পেইন অনুমোদিত হয়েছে',
@@ -1666,6 +1839,7 @@ export function registerPrompt08Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'abuse',
         action: 'campaign_approved',
         detailBn: `${claim.userName}-এর "${claim.name}" ক্যাম্পেইন অনুমোদন করা হয়েছে।`,
@@ -1707,6 +1881,10 @@ export function registerPrompt08Routes(params: {
         const snap = await tx.get(campRef);
         if (!snap.exists()) return { ok: false as const, status: 404, message: 'ক্যাম্পেইন পাওয়া যায়নি।' };
         const d = snap.data();
+        const campTid = normalizeTenantId(d.tenantId);
+        if (!evaluateTenantBoundary(admin.tenantId, campTid).allowed) {
+          return { ok: false as const, crossTenant: true as const, targetTenantId: campTid };
+        }
         if (d.status !== 'pending_approval' && d.status !== 'reduced_pending_confirm') {
           return { ok: false as const, status: 400, message: 'এই ক্যাম্পেইনটি পর্যালোচনার অবস্থায় নেই।' };
         }
@@ -1730,6 +1908,7 @@ export function registerPrompt08Routes(params: {
           const nextBal = curBal + reserved;
           tx.update(userRef, { smsBalance: nextBal, updatedAt: serverTimestamp() });
           tx.set(doc(db, 'wallets', ownerId, 'ledger', randomDocId('rej')), {
+            tenantId: campTid,
             userId: ownerId,
             type: 'credit',
             amount: reserved,
@@ -1742,6 +1921,7 @@ export function registerPrompt08Routes(params: {
 
         return {
           ok: true as const,
+          campTid,
           ownerId,
           userName: String(d.userName || 'গ্রাহক'),
           name: String(d.name || 'ক্যাম্পেইন'),
@@ -1750,11 +1930,22 @@ export function registerPrompt08Routes(params: {
       });
 
       if (!txRes.ok) {
+        if ('crossTenant' in txRes && txRes.crossTenant) {
+          await recordCrossTenantProbeAnd404(db, res, {
+            actorUid: admin.uid,
+            actorEmail: admin.email,
+            actorTenantId: admin.tenantId,
+            targetResource: `campaigns/${campaignId}`,
+            targetTenantId: txRes.targetTenantId,
+          });
+          return;
+        }
         res.status(txRes.status).json({ ok: false, errorCode: 'REJECT_FAILED', message: txRes.message });
         return;
       }
 
       await setDoc(doc(db, 'customerNotifications', randomDocId('cn')), {
+        tenantId: txRes.campTid,
         userId: txRes.ownerId,
         type: 'campaign_review',
         titleBn: 'ক্যাম্পেইন প্রত্যাখ্যাত হয়েছে',
@@ -1766,6 +1957,7 @@ export function registerPrompt08Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'abuse',
         action: 'campaign_rejected',
         detailBn: `${txRes.userName}-এর "${txRes.name}" ক্যাম্পেইন প্রত্যাখ্যান করে ${txRes.refunded} SMS ফেরত দেওয়া হয়েছে।`,
@@ -1805,6 +1997,17 @@ export function registerPrompt08Routes(params: {
         return;
       }
       const d = snap.data();
+      const campTid = normalizeTenantId(d.tenantId);
+      if (!evaluateTenantBoundary(admin.tenantId, campTid).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorTenantId: admin.tenantId,
+          targetResource: `campaigns/${campaignId}`,
+          targetTenantId: campTid,
+        });
+        return;
+      }
       if (d.status !== 'pending_approval') {
         res.status(400).json({ ok: false, errorCode: 'INVALID_STATUS', message: 'শুধুমাত্র অপেক্ষমাণ ক্যাম্পেইনে সংখ্যা কমানো প্রস্তাব করা যাবে।' });
         return;
@@ -1827,6 +2030,7 @@ export function registerPrompt08Routes(params: {
       });
 
       await setDoc(doc(db, 'customerNotifications', randomDocId('cn')), {
+        tenantId: campTid,
         userId: String(d.userId || ''),
         type: 'campaign_review',
         titleBn: 'ক্যাম্পেইন প্রাপক সংখ্যা সমন্বয় প্রস্তাব',
@@ -1838,6 +2042,7 @@ export function registerPrompt08Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'abuse',
         action: 'campaign_reduced_proposed',
         detailBn: `"${String(d.name || '')}" ক্যাম্পেইন প্রথম ${reducedCount} জনে অনুমোদনের প্রস্তাব পাঠানো হয়েছে।`,
@@ -1878,7 +2083,9 @@ export function registerPrompt08Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const edition = await getEditionModeAndOwner(db);
+      const uSnap = await getDoc(doc(db, 'users', actor.uid));
+      const userTenantId = uSnap.exists() ? normalizeTenantId(uSnap.data().tenantId) : null;
+      const edition = await getEditionModeAndOwner(db, userTenantId);
       if (edition.mode === 'single_user') {
         res.status(403).json({
           ok: false,
@@ -1888,7 +2095,6 @@ export function registerPrompt08Routes(params: {
         return;
       }
 
-      const uSnap = await getDoc(doc(db, 'users', actor.uid));
       const uName = uSnap.exists() ? String(uSnap.data().name || actor.email) : actor.email;
       const uEmail = uSnap.exists() ? String(uSnap.data().email || actor.email) : actor.email;
 
@@ -1898,6 +2104,7 @@ export function registerPrompt08Routes(params: {
 
       const batch = writeBatch(db);
       batch.set(doc(db, 'supportTickets', ticketId), {
+        tenantId: userTenantId,
         userId: actor.uid,
         userName: uName,
         userEmail: uEmail,
@@ -1915,6 +2122,7 @@ export function registerPrompt08Routes(params: {
         updatedAt: serverTimestamp(),
       });
       batch.set(doc(db, 'supportTickets', ticketId, 'messages', msgId), {
+        tenantId: userTenantId,
         ticketId,
         userId: actor.uid,
         senderRole: 'customer',
@@ -1927,6 +2135,7 @@ export function registerPrompt08Routes(params: {
 
       // Upsert single open-tickets alert for owner
       await setDoc(doc(db, 'ownerAlerts', randomDocId('oa')), {
+        tenantId: userTenantId,
         conditionKey: `support_ticket_${ticketId}`,
         type: 'support_ticket',
         severity: 'warning',
@@ -1959,12 +2168,6 @@ export function registerPrompt08Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const edition = await getEditionModeAndOwner(db);
-      if (edition.mode === 'single_user') {
-        res.status(403).json({ ok: false, errorCode: 'SINGLE_USER_MODE', message: 'Single-User মোডে সাপোর্ট টিকিট বন্ধ আছে।' });
-        return;
-      }
-
       const tRef = doc(db, 'supportTickets', ticketId);
       const tSnap = await getDoc(tRef);
       if (!tSnap.exists() || tSnap.data().userId !== actor.uid) {
@@ -1973,6 +2176,13 @@ export function registerPrompt08Routes(params: {
       }
 
       const td = tSnap.data();
+      const ticketTid = normalizeTenantId(td.tenantId);
+      const edition = await getEditionModeAndOwner(db, ticketTid);
+      if (edition.mode === 'single_user') {
+        res.status(403).json({ ok: false, errorCode: 'SINGLE_USER_MODE', message: 'Single-User মোডে সাপোর্ট টিকিট বন্ধ আছে।' });
+        return;
+      }
+
       const status = String(td.status || 'open') as SupportTicketStatus;
       const closedAtMs = toMillisSafe(td.closedAt);
       const reopenCheck = canReopenClosedTicket(status, closedAtMs);
@@ -1990,6 +2200,7 @@ export function registerPrompt08Routes(params: {
       const safePreview = maskSecretsInText(message).slice(0, 140);
       const batch = writeBatch(db);
       batch.set(doc(db, 'supportTickets', ticketId, 'messages', randomDocId('tmsg')), {
+        tenantId: ticketTid,
         ticketId,
         userId: actor.uid,
         senderRole: 'customer',
@@ -2011,6 +2222,7 @@ export function registerPrompt08Routes(params: {
       await batch.commit();
 
       await setDoc(doc(db, 'ownerAlerts', randomDocId('oa')), {
+        tenantId: ticketTid,
         conditionKey: `support_reply_${ticketId}_${Date.now()}`,
         type: 'support_ticket',
         severity: 'warning',
@@ -2069,7 +2281,21 @@ export function registerPrompt08Routes(params: {
       const { db } = await getBackendService();
       const tRef = doc(db, 'supportTickets', ticketId);
       const tSnap = await getDoc(tRef);
-      if (tSnap.exists() && tSnap.data().unreadByAdmin) {
+      if (!tSnap.exists()) {
+        res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'টিকিট পাওয়া যায়নি।' });
+        return;
+      }
+      if (!evaluateTenantBoundary(admin.tenantId, tSnap.data().tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorTenantId: admin.tenantId,
+          targetResource: `supportTickets/${ticketId}`,
+          targetTenantId: normalizeTenantId(tSnap.data().tenantId),
+        });
+        return;
+      }
+      if (tSnap.data().unreadByAdmin) {
         await updateDoc(tRef, { unreadByAdmin: false, updatedAt: serverTimestamp() });
       }
       res.json({ ok: true });
@@ -2104,11 +2330,23 @@ export function registerPrompt08Routes(params: {
         return;
       }
       const td = tSnap.data();
+      const ticketTid = normalizeTenantId(td.tenantId);
+      if (!evaluateTenantBoundary(admin.tenantId, ticketTid).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorTenantId: admin.tenantId,
+          targetResource: `supportTickets/${ticketId}`,
+          targetTenantId: ticketTid,
+        });
+        return;
+      }
       const adminName = admin.name;
       const safePreview = maskSecretsInText(message).slice(0, 140);
 
       const batch = writeBatch(db);
       batch.set(doc(db, 'supportTickets', ticketId, 'messages', randomDocId('tmsg')), {
+        tenantId: ticketTid,
         ticketId,
         userId: String(td.userId || ''),
         senderRole: 'super_admin',
@@ -2128,6 +2366,7 @@ export function registerPrompt08Routes(params: {
         updatedAt: serverTimestamp(),
       });
       batch.set(doc(db, 'customerNotifications', randomDocId('cn')), {
+        tenantId: ticketTid,
         userId: String(td.userId || ''),
         type: 'support_reply',
         titleBn: 'সাপোর্ট টিকিটে নতুন উত্তর',
@@ -2140,6 +2379,7 @@ export function registerPrompt08Routes(params: {
       await batch.commit();
 
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'support',
         action: 'ticket_replied',
         detailBn: `${String(td.userName || 'গ্রাহক')}-এর সাপোর্ট টিকিটে উত্তর দেওয়া হয়েছে (${nextStatus})।`,
@@ -2180,6 +2420,16 @@ export function registerPrompt08Routes(params: {
         res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'টিকিট পাওয়া যায়নি।' });
         return;
       }
+      if (!evaluateTenantBoundary(admin.tenantId, tSnap.data().tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorTenantId: admin.tenantId,
+          targetResource: `supportTickets/${ticketId}`,
+          targetTenantId: normalizeTenantId(tSnap.data().tenantId),
+        });
+        return;
+      }
 
       const prevStatus = String(tSnap.data().status || 'open');
       await updateDoc(tRef, {
@@ -2190,6 +2440,7 @@ export function registerPrompt08Routes(params: {
       });
 
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'support',
         action: 'ticket_status_changed',
         detailBn: `সাপোর্ট টিকিট (${ticketId}) অবস্থা "${statusRaw}" করা হয়েছে।`,
@@ -2228,9 +2479,21 @@ export function registerPrompt08Routes(params: {
         res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'টিকিট পাওয়া যায়নি।' });
         return;
       }
+      const ticketTid = normalizeTenantId(tSnap.data().tenantId);
+      if (!evaluateTenantBoundary(admin.tenantId, ticketTid).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: admin.uid,
+          actorEmail: admin.email,
+          actorTenantId: admin.tenantId,
+          targetResource: `supportTickets/${ticketId}`,
+          targetTenantId: ticketTid,
+        });
+        return;
+      }
 
       const noteId = randomDocId('tnote');
       await setDoc(doc(db, 'supportInternalNotes', noteId), {
+        tenantId: ticketTid,
         ticketId,
         note,
         adminUid: admin.uid,
@@ -2240,6 +2503,7 @@ export function registerPrompt08Routes(params: {
 
       // Audit existence ONLY — never store internal note text in audit log or exports
       await writeAdminAudit(db, {
+        tenantId: admin.tenantId,
         category: 'support',
         action: 'ticket_internal_note_added',
         detailBn: `সাপোর্ট টিকিট (${ticketId})-এ একটি অভ্যন্তরীণ নোট যোগ করা হয়েছে।`,

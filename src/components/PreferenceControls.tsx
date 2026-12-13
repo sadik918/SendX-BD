@@ -118,7 +118,10 @@ export function AppearanceAccessibilityPanel() {
                 role="radio"
                 aria-checked={active}
                 data-testid={`pref-theme-${opt.id}`}
-                onClick={() => setTheme(opt.id)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTheme(opt.id);
+                }}
                 className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                   active
                     ? 'brand-bg text-white border-transparent'
@@ -145,7 +148,10 @@ export function AppearanceAccessibilityPanel() {
             role="radio"
             aria-checked={prefs.language === 'bn'}
             data-testid="pref-lang-bn"
-            onClick={() => setLanguage('bn')}
+            onClick={(e) => {
+              e.stopPropagation();
+              setLanguage('bn');
+            }}
             className={`min-h-[44px] px-3 py-2 rounded-xl border text-sm font-semibold transition-colors cursor-pointer ${
               prefs.language === 'bn'
                 ? 'brand-bg text-white border-transparent'
@@ -159,7 +165,10 @@ export function AppearanceAccessibilityPanel() {
             role="radio"
             aria-checked={prefs.language === 'en'}
             data-testid="pref-lang-en"
-            onClick={() => setLanguage('en')}
+            onClick={(e) => {
+              e.stopPropagation();
+              setLanguage('en');
+            }}
             className={`min-h-[44px] px-3 py-2 rounded-xl border text-sm font-semibold transition-colors cursor-pointer ${
               prefs.language === 'en'
                 ? 'brand-bg text-white border-transparent'

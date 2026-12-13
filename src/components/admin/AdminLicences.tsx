@@ -48,6 +48,7 @@ interface AdminLicencesProps {
   audits: LicenceAuditRecord[];
   tenantStatus?: TenantLicenceStatusResponse | null;
   onRefreshTenantStatus?: () => void;
+  onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 function getExpiryMs(lic: LicenceRecord): number | null {
@@ -451,6 +452,7 @@ export function AdminLicences({
   audits,
   tenantStatus = null,
   onRefreshTenantStatus,
+  onShowToast,
 }: AdminLicencesProps) {
   if (tenantStatus && !tenantStatus.isPlatform) {
     return (
@@ -460,15 +462,23 @@ export function AdminLicences({
       />
     );
   }
-  return <PlatformLicencesManager licences={licences} audits={audits} />;
+  return (
+    <PlatformLicencesManager
+      licences={licences}
+      audits={audits}
+      onShowToast={onShowToast}
+    />
+  );
 }
 
 function PlatformLicencesManager({
   licences,
   audits,
+  onShowToast,
 }: {
   licences: LicenceRecord[];
   audits: LicenceAuditRecord[];
+  onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }) {
   const { isOnline, getBlockedMessage } = useOffline();
   const [statusFilter, setStatusFilter] = useState<'all' | EffectiveLicenceStatus>('all');
@@ -563,18 +573,33 @@ function PlatformLicencesManager({
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creating) return;
     setCreateError(null);
     if (!isOnline) {
-      setCreateError(getBlockedMessage());
+      const msg = getBlockedMessage();
+      setCreateError(msg);
+      onShowToast?.(msg, 'error');
+      return;
+    }
+    if (buyerName.trim().length < 2) {
+      setCreateError('ক্রেতার নাম কমপক্ষে ২ অক্ষরের হতে হবে।');
+      return;
+    }
+    if (!boundDomain.trim() || !boundDomain.trim().includes('.')) {
+      setCreateError('সঠিক ডোমেইন নাম লিখুন (যেমন: sms.example.com)।');
+      return;
+    }
+    if (!isLifetime && !expiryDate) {
+      setCreateError('মেয়াদের তারিখ নির্বাচন করুন অথবা লাইফটাইম চালু করুন।');
       return;
     }
     setCreating(true);
     try {
       const res = await createAdminLicence({
-        buyerName,
+        buyerName: buyerName.trim(),
         buyerContact: buyerContact.trim() || undefined,
         edition,
-        boundDomain,
+        boundDomain: boundDomain.trim(),
         isLifetime,
         expiryDate: isLifetime ? undefined : expiryDate,
         allowedPhones: Math.max(1, Math.floor(Number(allowedPhones) || 1)),
@@ -584,8 +609,11 @@ function PlatformLicencesManager({
       setCreateOpen(false);
       setCopiedNewKey(false);
       setCreatedResult(res);
+      onShowToast?.('নতুন লাইসেন্স তৈরি হয়েছে।', 'success');
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : 'লাইসেন্স তৈরি করা যায়নি।');
+      const msg = err instanceof Error ? err.message : 'লাইসেন্স তৈরি করা যায়নি।';
+      setCreateError(msg);
+      onShowToast?.(msg, 'error');
     } finally {
       setCreating(false);
     }
@@ -595,6 +623,7 @@ function PlatformLicencesManager({
     try {
       await navigator.clipboard.writeText(text);
       setCopiedNewKey(true);
+      onShowToast?.('লাইসেন্স কী কপি হয়েছে।', 'success');
       setTimeout(() => setCopiedNewKey(false), 2500);
     } catch {
       // Ignore clipboard error
@@ -619,9 +648,17 @@ function PlatformLicencesManager({
 
   const handleConfirmAction = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedLicence || !actionMode) return;
+    if (actionSaving || !selectedLicence || !actionMode) return;
     if (!isOnline) {
-      setActionFeedback({ type: 'err', text: getBlockedMessage() });
+      const msg = getBlockedMessage();
+      setActionFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
+      return;
+    }
+    if ((actionMode === 'revoke' || actionMode === 'reset_binding') && actionReason.trim().length < 3) {
+      const msg = 'এই কাজের জন্য কারণ লেখা বাধ্যতামূলক (কমপক্ষে ৩ অক্ষর)।';
+      setActionFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
       return;
     }
     setActionSaving(true);
@@ -644,12 +681,12 @@ function PlatformLicencesManager({
         res = await updateAdminLicenceNote(selectedLicence.id, actionNote);
       }
       setActionFeedback({ type: 'ok', text: res.message });
+      onShowToast?.(res.message, 'success');
       setActionMode(null);
     } catch (err) {
-      setActionFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'কাজটি সম্পন্ন করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'কাজটি সম্পন্ন করা যায়নি।';
+      setActionFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setActionSaving(false);
     }

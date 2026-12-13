@@ -50,9 +50,10 @@ export const INITIAL_SEED_PLANS: SeedPlanDefinition[] = [
 ];
 
 export const DEFAULT_PUBLIC_SETTINGS = {
-  contactPhone: '+880 1XXX-XXXXXX',
-  contactEmail: 'support@sendxbd.com',
-  contactAddress: 'ঢাকা, বাংলাদেশ',
+  contactPhone: '',
+  contactWhatsapp: '',
+  contactEmail: '',
+  contactAddress: '',
 };
 
 export const DEFAULT_SIM_ALERT_SETTINGS = {

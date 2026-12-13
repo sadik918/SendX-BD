@@ -21,16 +21,22 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { sanitizeUiErrorMessage } from '../../config/apiConfig';
 import {
   adminDisconnectGatewayApi,
   adminDismissGatewayAlertApi,
   adminSetGatewayPausedApi,
+  PairingApiError,
   requestPairingCode,
   resendGatewayRemoteCommand,
   sendGatewayRemoteCommand,
   type GeneratedPairingCodeResult,
 } from '../../services/firestoreService';
+import {
+  buildPairingApiErrorPresentation,
+  copyTextWithFallback,
+  formatRelativeLastSeenBn,
+  type PairingErrorPresentation,
+} from '../../utils/adminTabHelpers';
 import type {
   AdminActorSession,
   GatewayAlertRecord,
@@ -62,6 +68,7 @@ interface AdminGatewayPhoneProps {
   alerts: GatewayAlertRecord[];
   alertSettings: SimAlertSettings;
   commands: GatewayRemoteCommandRecord[];
+  onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 function formatCountdown(remainingMs: number): string {
@@ -91,6 +98,7 @@ export function AdminGatewayPhone({
   alerts,
   alertSettings,
   commands,
+  onShowToast,
 }: AdminGatewayPhoneProps) {
   const { isOnline, getBlockedMessage } = useOffline();
   const canPairDisconnect = canActorPerformPermission(actorSession, 'pairDisconnectPhone');
@@ -101,7 +109,7 @@ export function AdminGatewayPhone({
   const [pairingData, setPairingData] = useState<GeneratedPairingCodeResult | null>(null);
   const [qrImageUrl, setQrImageUrl] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
-  const [pairError, setPairError] = useState<string | null>(null);
+  const [pairError, setPairError] = useState<PairingErrorPresentation | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedServerUrl, setCopiedServerUrl] = useState(false);
 
@@ -158,8 +166,11 @@ export function AdminGatewayPhone({
   }, [pairModalOpen, pairingData]);
 
   const handleGeneratePairingCode = async () => {
+    if (generating) return;
     if (!isOnline) {
-      setActionError(getBlockedMessage());
+      const msg = getBlockedMessage();
+      setActionError(msg);
+      onShowToast?.(msg, 'error');
       return;
     }
     setPairModalOpen(true);
@@ -171,14 +182,14 @@ export function AdminGatewayPhone({
       const result = await requestPairingCode(adminUid);
       setPairingData(result);
       setNowMs(Date.now());
+      onShowToast?.('পেয়ারিং কোড তৈরি হয়েছে (মেয়াদ ১০ মিনিট)।', 'success');
     } catch (err) {
-      setPairError(
-        sanitizeUiErrorMessage(
-          err,
-          'পেয়ারিং কোড তৈরি করতে সমস্যা হয়েছে।',
-          'Could not generate pairing code.'
-        )
-      );
+      const pres =
+        err instanceof PairingApiError
+          ? err.presentation
+          : buildPairingApiErrorPresentation({ fallbackError: err });
+      setPairError(pres);
+      onShowToast?.(pres.messageBn, 'error');
     } finally {
       setGenerating(false);
     }
@@ -186,40 +197,43 @@ export function AdminGatewayPhone({
 
   const handleCopyCode = async () => {
     if (!pairingData) return;
-    try {
-      await navigator.clipboard.writeText(pairingData.code);
+    const ok = await copyTextWithFallback(pairingData.code);
+    if (ok) {
       setCopiedCode(true);
+      onShowToast?.('পেয়ারিং কোড কপি হয়েছে।', 'success');
       setTimeout(() => setCopiedCode(false), 2000);
-    } catch {
-      // Ignore clipboard permission failure
     }
   };
 
   const handleCopyServerUrl = async () => {
     if (!pairingData?.serverUrl) return;
-    try {
-      await navigator.clipboard.writeText(pairingData.serverUrl);
+    const ok = await copyTextWithFallback(pairingData.serverUrl);
+    if (ok) {
       setCopiedServerUrl(true);
+      onShowToast?.('সার্ভার URL কপি হয়েছে।', 'success');
       setTimeout(() => setCopiedServerUrl(false), 2000);
-    } catch {
-      // Ignore clipboard permission failure
     }
   };
 
   const handleTogglePause = async (device: GatewayDeviceRecord) => {
-    if (!canRemoteControl) return;
+    if (!canRemoteControl || busyDeviceId) return;
     setActionError(null);
     setActionSuccess(null);
     if (!isOnline) {
-      setActionError(getBlockedMessage());
+      const msg = getBlockedMessage();
+      setActionError(msg);
+      onShowToast?.(msg, 'error');
       return;
     }
     setBusyDeviceId(device.uid);
     try {
       const res = await adminSetGatewayPausedApi(device.uid, !device.paused);
       setActionSuccess(res.message);
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'ফোনের অবস্থা পরিবর্তন করা যায়নি।');
+      const msg = err instanceof Error ? err.message : 'ফোনের অবস্থা পরিবর্তন করা যায়নি।';
+      setActionError(msg);
+      onShowToast?.(msg, 'error');
     } finally {
       setBusyDeviceId(null);
     }
@@ -588,10 +602,20 @@ export function AdminGatewayPhone({
                     </div>
                   </div>
                   <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
-                    <div className="text-[11px] font-medium text-[#5A6A65]">সর্বশেষ সংকেত</div>
-                    <div className="text-xs sm:text-sm font-semibold text-[#122622] tabular-nums mt-0.5">
-                      {formatDateTime(device.lastSeenAt)}
+                    <div className="text-[11px] font-medium text-[#5A6A65]">সর্বশেষ দেখা গেছে</div>
+                    <div
+                      data-testid="device-last-seen-relative"
+                      className={`text-xs sm:text-sm font-semibold mt-0.5 ${
+                        online ? 'brand-text' : 'text-[#122622]'
+                      }`}
+                    >
+                      {formatRelativeLastSeenBn(lastSeenMs, nowMs)}
                     </div>
+                    {lastSeenMs && (
+                      <div className="text-[11px] text-[#6B7A75] tabular-nums mt-0.5">
+                        {formatDateTime(device.lastSeenAt)}
+                      </div>
+                    )}
                   </div>
                   <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
                     <div className="text-[11px] font-medium text-[#5A6A65]">আজ পাঠানো হয়েছে</div>
@@ -609,8 +633,15 @@ export function AdminGatewayPhone({
                         device.lastAlertLevel !== 'ok' ? 'text-[#9B1C1C]' : 'text-[#122622]'
                       }`}
                     >
-                      {formatNumber(totalBundle)} SMS
+                      {device.sims && device.sims.length > 0 ? `${formatNumber(totalBundle)} SMS` : 'রিপোর্ট নেই'}
                     </div>
+                    {device.sims && device.sims.length > 0 && (
+                      <div className="text-[11px] text-[#5A6A65] tabular-nums mt-0.5 truncate">
+                        {device.sims
+                          .map((s) => `SIM ${s.slot}: ${formatNumber(s.bundleRemaining)}`)
+                          .join(' · ')}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -870,23 +901,39 @@ export function AdminGatewayPhone({
             <div className="space-y-4">
               <div
                 role="alert"
-                className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-4 py-3 text-sm text-[#9B1C1C]"
+                data-testid="pairing-error-alert"
+                className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-4 py-3.5 space-y-2 text-sm text-[#9B1C1C]"
               >
-                {pairError}
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="space-y-1 min-w-0">
+                    <p className="font-bold break-words">{pairError.messageBn}</p>
+                    {pairError.codeHint && (
+                      <p className="text-xs font-mono text-[#7F1D1D]/80">
+                        ত্রুটি কোড: {pairError.codeHint}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <p className="text-xs text-[#7F1D1D] leading-relaxed pl-6">
+                  {pairError.guidanceBn}
+                </p>
               </div>
               <button
                 type="button"
+                data-testid="retry-pairing-code-btn"
                 onClick={() => void handleGeneratePairingCode()}
-                className="w-full min-h-[44px] rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] cursor-pointer"
+                className="w-full min-h-[44px] rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] inline-flex items-center justify-center gap-2 cursor-pointer"
               >
+                <RefreshCw className="w-4 h-4" />
                 আবার চেষ্টা করুন
               </button>
             </div>
           ) : pairingData ? (
             <div className="space-y-5">
-              {/* Big 6-digit Code */}
+              {/* Big 6-digit Code + Live 10-min Countdown */}
               <div className="rounded-2xl bg-[#FAF6F0] border border-[#E5DED3] p-5 text-center space-y-2">
-                <div className="text-xs font-semibold text-[#5A6A65]">একবার ব্যবহারযোগ্য পেয়ারিং কোড</div>
+                <div className="text-xs font-semibold text-[#5A6A65]">একবার ব্যবহারযোগ্য ৬ সংখ্যার পেয়ারিং কোড</div>
                 <div
                   data-testid="pairing-code-display"
                   className={`text-4xl font-mono font-bold tracking-[0.22em] tabular-nums ${
@@ -903,7 +950,7 @@ export function AdminGatewayPhone({
                 >
                   {isCodeExpired
                     ? 'মেয়াদ শেষ — নতুন কোড তৈরি করুন'
-                    : `মেয়াদ বাকি: ${formatCountdown(remainingMs)}`}
+                    : `মেয়াদ বাকি: ${formatCountdown(remainingMs)} (১০ মিনিট)`}
                 </div>
               </div>
 
@@ -950,6 +997,19 @@ export function AdminGatewayPhone({
                 </div>
               )}
 
+              {/* Step-by-Step Bangla Android Pairing Instructions */}
+              <div className="rounded-xl bg-[#EEF6F4]/70 border border-[#CBE4DF] p-3.5 space-y-2">
+                <div className="text-xs font-bold text-[#0E6B5C]">
+                  অ্যান্ড্রয়েড অ্যাপ থেকে পেয়ার করার ধাপসমূহ:
+                </div>
+                <ol className="text-xs text-[#2A3A35] space-y-1.5 list-decimal list-inside leading-relaxed">
+                  <li>আপনার অ্যান্ড্রয়েড ফোনে <strong>SendX Gateway</strong> অ্যাপ খুলুন।</li>
+                  <li>অ্যাপে <strong>&ldquo;QR স্ক্যান করুন&rdquo;</strong> চাপুন এবং উপরের QR কোডটি স্ক্যান করুন।</li>
+                  <li>স্ক্যান সম্ভব না হলে ম্যানুয়াল অপশনে উপরের <strong>সার্ভার URL</strong> ও <strong>৬ সংখ্যার কোড</strong> বসান।</li>
+                  <li>সংযুক্ত হলে কয়েক সেকেন্ডের মধ্যে এই পেজে ফোনটি <strong>অনলাইন</strong> দেখাবে।</li>
+                </ol>
+              </div>
+
               <p className="text-xs text-[#5A6A65] leading-relaxed">
                 এই কোডটি ১০ মিনিট কার্যকর এবং শুধুমাত্র একবার ব্যবহার করা যাবে। নতুন কোড তৈরি করলে আগের কোড স্বয়ংক্রিয়ভাবে বাতিল হয়ে যাবে।
               </p>
@@ -973,7 +1033,7 @@ export function AdminGatewayPhone({
                   className="flex-1 min-h-[44px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <RefreshCw className="w-4 h-4" />
-                  নতুন কোড তৈরি করুন
+                  {isCodeExpired ? 'নতুন কোড তৈরি করুন' : 'কোড পুনরায় তৈরি করুন'}
                 </button>
               </div>
             </div>

@@ -1,14 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Eye,
   FlaskConical,
   PlusCircle,
   Power,
+  Search,
   ShieldAlert,
   Sliders,
   Users,
   Webhook,
+  X,
 } from 'lucide-react';
 import {
   adminAdjustCustomerBalanceApi,
@@ -32,33 +36,40 @@ import type {
   LedgerEntry,
   PlanRecord,
   SmsMessageRecord,
+  SupportTicketRecord,
   UserProfile,
   WebsiteRecord,
 } from '../../types/models';
+import { filterAndPaginateCustomers } from '../../utils/adminTabHelpers';
 import { DEFAULT_GLOBAL_ABUSE_SETTINGS } from '../../utils/prompt08Rules';
 import {
   canActorPerformPermission,
   createOwnerActorSession,
 } from '../../utils/prompt09Rules';
-import { formatDateOnly, formatDateTime, formatNumber } from '../../utils/smsUtils';
+import { formatDateOnly, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
+import { Customer360Drawer } from './Customer360Drawer';
 
 interface AdminCustomersProps {
   adminUid: string;
   actorSession?: AdminActorSession;
   customers: UserProfile[];
   plans: PlanRecord[];
+  supportTickets?: SupportTicketRecord[];
   inspectUserId?: string | null;
   onClearInspectUser?: () => void;
+  onShowToast?: (message: string, type?: 'success' | 'error') => void;
 }
 
 export function AdminCustomers({
   actorSession = createOwnerActorSession(),
   customers,
   plans,
+  supportTickets = [],
   inspectUserId = null,
   onClearInspectUser,
+  onShowToast,
 }: AdminCustomersProps) {
   const { isOnline, getBlockedMessage } = useOffline();
   const canAdjustBalance = canActorPerformPermission(actorSession, 'adjustCustomerBalance');
@@ -190,10 +201,12 @@ export function AdminCustomers({
 
   const handleSaveLimitModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!limitTarget) return;
+    if (!limitTarget || limitSaving) return;
     setLimitError(null);
     if (!isOnline) {
-      setLimitError(getBlockedMessage());
+      const msg = getBlockedMessage();
+      setLimitError(msg);
+      onShowToast?.(msg, 'error');
       return;
     }
     if (limitUnlimited && !confirmUnlimitedChecked) {
@@ -220,8 +233,11 @@ export function AdminCustomers({
       await reloadAbuseData();
       setLimitTarget(null);
       setActionBanner({ ok: true, text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setLimitError(err instanceof Error ? err.message : 'সীমা সংরক্ষণ করা যায়নি।');
+      const msg = err instanceof Error ? err.message : 'সীমা সংরক্ষণ করা যায়নি।';
+      setLimitError(msg);
+      onShowToast?.(msg, 'error');
     } finally {
       setLimitSaving(false);
     }
@@ -239,10 +255,12 @@ export function AdminCustomers({
 
   const handleAdjustSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adjustTarget) return;
+    if (!adjustTarget || adjustSaving) return;
     setAdjustError(null);
     if (!isOnline) {
-      setAdjustError(getBlockedMessage());
+      const msg = getBlockedMessage();
+      setAdjustError(msg);
+      onShowToast?.(msg, 'error');
       return;
     }
 
@@ -269,18 +287,23 @@ export function AdminCustomers({
       });
       setAdjustTarget(null);
       setActionBanner({ ok: true, text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setAdjustError(err instanceof Error ? err.message : 'ব্যালেন্স আপডেট করা যায়নি।');
+      const msg = err instanceof Error ? err.message : 'ব্যালেন্স আপডেট করা যায়নি।';
+      setAdjustError(msg);
+      onShowToast?.(msg, 'error');
     } finally {
       setAdjustSaving(false);
     }
   };
 
   const handleToggleActiveClick = async (customer: UserProfile) => {
-    if (!canToggleStatus) return;
+    if (!canToggleStatus || togglingUid) return;
     setActionBanner(null);
     if (!isOnline) {
-      setActionBanner({ ok: false, text: getBlockedMessage() });
+      const msg = getBlockedMessage();
+      setActionBanner({ ok: false, text: msg });
+      onShowToast?.(msg, 'error');
       return;
     }
     if (customer.isActive) {
@@ -294,11 +317,11 @@ export function AdminCustomers({
     try {
       const res = await adminToggleCustomerStatusApi(customer.uid, true, 'অ্যাডমিন কর্তৃক পুনরায় সক্রিয়');
       setActionBanner({ ok: true, text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setActionBanner({
-        ok: false,
-        text: err instanceof Error ? err.message : 'অবস্থা পরিবর্তন করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'অবস্থা পরিবর্তন করা যায়নি।';
+      setActionBanner({ ok: false, text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setTogglingUid(null);
     }
@@ -306,10 +329,12 @@ export function AdminCustomers({
 
   const handleConfirmDeactivate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!deactivateTarget) return;
+    if (!deactivateTarget || togglingUid) return;
     setDeactivateError(null);
     if (!isOnline) {
-      setDeactivateError(getBlockedMessage());
+      const msg = getBlockedMessage();
+      setDeactivateError(msg);
+      onShowToast?.(msg, 'error');
       return;
     }
     if (deactivateReason.trim().length < 4) {
@@ -326,8 +351,11 @@ export function AdminCustomers({
       setDeactivateTarget(null);
       setDeactivateReason('');
       setActionBanner({ ok: true, text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setDeactivateError(err instanceof Error ? err.message : 'নিষ্ক্রিয় করা যায়নি।');
+      const msg = err instanceof Error ? err.message : 'নিষ্ক্রিয় করা যায়নি।';
+      setDeactivateError(msg);
+      onShowToast?.(msg, 'error');
     } finally {
       setTogglingUid(null);
     }
@@ -346,10 +374,12 @@ export function AdminCustomers({
 
   const handleConfirmDevControl = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!devControlTarget) return;
+    if (!devControlTarget || devControlSaving) return;
     setDevControlError(null);
     if (!isOnline) {
-      setDevControlError(getBlockedMessage());
+      const msg = getBlockedMessage();
+      setDevControlError(msg);
+      onShowToast?.(msg, 'error');
       return;
     }
     if (devControlReason.trim().length < 4) {
@@ -378,19 +408,49 @@ export function AdminCustomers({
       setDevControlTarget(null);
       setDevControlReason('');
       setActionBanner({ ok: true, text: msg });
+      onShowToast?.(msg, 'success');
     } catch (err) {
-      setDevControlError(err instanceof Error ? err.message : 'আপডেট করা যায়নি।');
+      const msg = err instanceof Error ? err.message : 'আপডেট করা যায়নি।';
+      setDevControlError(msg);
+      onShowToast?.(msg, 'error');
     } finally {
       setDevControlSaving(false);
     }
   };
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [planFilter, setPlanFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 10;
+
+  useEffect(() => {
+    setPage(1);
+  }, [searchQuery, planFilter, statusFilter]);
+
+  const paginated = useMemo(
+    () =>
+      filterAndPaginateCustomers(customers, {
+        search: searchQuery,
+        planFilter,
+        statusFilter,
+        page,
+        pageSize: PAGE_SIZE,
+      }),
+    [customers, searchQuery, planFilter, statusFilter, page]
+  );
+
+  const hasActiveFilters =
+    searchQuery.trim() !== '' || planFilter !== 'all' || statusFilter !== 'all';
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">গ্রাহক তালিকা</h1>
         <span className="text-sm font-medium text-[#5A6A65] tabular-nums">
-          মোট গ্রাহক: {formatNumber(customers.length)}
+          {hasActiveFilters
+            ? `ফিল্টারকৃত: ${formatNumber(paginated.totalFiltered)} / মোট ${formatNumber(customers.length)}`
+            : `মোট গ্রাহক: ${formatNumber(customers.length)}`}
         </span>
       </div>
 
@@ -407,12 +467,87 @@ export function AdminCustomers({
         </div>
       )}
 
+      {/* Search & Filters Bar */}
+      {customers.length > 0 && (
+        <div className="card-surface p-4 border border-[#ECE5DA] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-center">
+          <div className="relative lg:col-span-5">
+            <Search className="w-4 h-4 text-[#6B7A75] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              data-testid="customers-search-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="নাম, ইমেইল বা ফোন নম্বর খুঁজুন..."
+              aria-label="গ্রাহক খুঁজুন"
+              className="w-full min-h-[42px] pl-10 pr-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm focus:outline-none focus:border-[#0E6B5C]"
+            />
+          </div>
+
+          <div className="lg:col-span-3">
+            <select
+              data-testid="customers-plan-filter"
+              value={planFilter}
+              onChange={(e) => setPlanFilter(e.target.value)}
+              aria-label="প্ল্যান অনুযায়ী ফিল্টার"
+              className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm focus:outline-none focus:border-[#0E6B5C]"
+            >
+              <option value="all">সব প্ল্যান</option>
+              <option value="none">কোনো প্ল্যান নেই</option>
+              {plans.map((pl) => (
+                <option key={pl.id} value={pl.id}>
+                  {pl.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="lg:col-span-3">
+            <select
+              data-testid="customers-status-filter"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
+              aria-label="অবস্থা অনুযায়ী ফিল্টার"
+              className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm focus:outline-none focus:border-[#0E6B5C]"
+            >
+              <option value="all">সব অবস্থা</option>
+              <option value="active">সক্রিয়</option>
+              <option value="inactive">নিষ্ক্রিয়</option>
+            </select>
+          </div>
+
+          <div className="lg:col-span-1 flex justify-end">
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setPlanFilter('all');
+                  setStatusFilter('all');
+                }}
+                aria-label="ফিল্টার রিসেট করুন"
+                className="min-h-[42px] px-3 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#4E5E59] hover:bg-[#FAF6F0] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                মুছুন
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {customers.length === 0 ? (
         <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-2">
           <div className="w-11 h-11 rounded-2xl bg-[#EEF6F4] text-[#0E6B5C] mx-auto flex items-center justify-center">
             <Users className="w-5 h-5" />
           </div>
           <p className="text-base font-semibold text-[#122622]">এখনও কোনো গ্রাহক নিবন্ধন করেনি</p>
+        </div>
+      ) : paginated.totalFiltered === 0 ? (
+        <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-2">
+          <p className="text-base font-semibold text-[#122622]">কোনো মিল পাওয়া যায়নি</p>
+          <p className="text-sm text-[#5A6A65]">
+            আপনার অনুসন্ধান বা ফিল্টার পরিবর্তন করে আবার চেষ্টা করুন।
+          </p>
         </div>
       ) : (
         <div className="card-surface border border-[#ECE5DA] overflow-hidden">
@@ -430,7 +565,7 @@ export function AdminCustomers({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F0EAE1]">
-                {customers.map((cust) => {
+                {paginated.pageItems.map((cust) => {
                   const ov = abuseData.overridesByUser[cust.uid];
                   const usage = abuseData.usageByUser[cust.uid] ?? {
                     campaignPartsToday: 0,
@@ -438,7 +573,11 @@ export function AdminCustomers({
                   };
                   const devSum = sandboxWebhookMap[cust.uid];
                   return (
-                    <tr key={cust.uid} className="hover:bg-[#FAF6F0]/50">
+                    <tr
+                      key={cust.uid}
+                      onClick={() => void openCustomerDetails(cust)}
+                      className="hover:bg-[#FAF6F0]/60 cursor-pointer transition-colors"
+                    >
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-semibold text-[#122622]" data-no-translate="true">
@@ -509,16 +648,16 @@ export function AdminCustomers({
                           {cust.isActive ? 'সক্রিয়' : 'নিষ্ক্রিয়'}
                         </span>
                       </td>
-                      <td className="px-4 py-3">
+                      <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
                           <button
                             type="button"
                             onClick={() => void openCustomerDetails(cust)}
-                            aria-label={`${cust.name} বিস্তারিত দেখুন`}
+                            aria-label={`${cust.name} ৩৬০° বিস্তারিত দেখুন`}
                             className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#2A3A35] inline-flex items-center gap-1 hover:bg-[#FAF6F0] whitespace-nowrap cursor-pointer"
                           >
                             <Eye className="w-3.5 h-3.5" />
-                            বিস্তারিত
+                            ৩৬০° দেখুন
                           </button>
                           {canManageAbuse && (
                             <button
@@ -594,140 +733,61 @@ export function AdminCustomers({
               </tbody>
             </table>
           </div>
+
+          {/* Pagination Footer */}
+          {paginated.totalPages > 1 && (
+            <div
+              data-testid="customers-pagination"
+              className="px-4 py-3 border-t border-[#F0EAE1] bg-[#FAF6F0]/60 flex flex-wrap items-center justify-between gap-3 text-xs text-[#4E5E59]"
+            >
+              <span className="tabular-nums">
+                পৃষ্ঠা <strong>{formatNumber(paginated.currentPage)}</strong> /{' '}
+                {formatNumber(paginated.totalPages)} (মোট {formatNumber(paginated.totalFiltered)} জন)
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={paginated.currentPage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  আগের পাতা
+                </button>
+                <button
+                  type="button"
+                  disabled={paginated.currentPage >= paginated.totalPages}
+                  onClick={() => setPage((p) => Math.min(paginated.totalPages, p + 1))}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                >
+                  পরের পাতা
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Read-Only Customer Detail Popup */}
-      <Modal
-        open={Boolean(selectedCustomer)}
-        title={selectedCustomer ? `${selectedCustomer.name} — বিস্তারিত` : ''}
+      {/* Slide-Over Customer 360 Drawer */}
+      <Customer360Drawer
+        customer={
+          selectedCustomer
+            ? customers.find((c) => c.uid === selectedCustomer.uid) ?? selectedCustomer
+            : null
+        }
+        details={details}
+        loading={detailLoading}
+        supportTickets={supportTickets}
+        canAdjustBalance={canAdjustBalance}
+        canManageAbuse={canManageAbuse}
+        canToggleStatus={canToggleStatus}
+        toggling={Boolean(selectedCustomer && togglingUid === selectedCustomer.uid)}
         onClose={() => setSelectedCustomer(null)}
-        maxWidthClass="max-w-2xl"
-      >
-        {selectedCustomer && (
-          <div className="space-y-6">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
-              <div className="rounded-xl bg-[#FAF6F0] p-3">
-                <div className="text-xs text-[#5A6A65]">ব্যালেন্স</div>
-                <div className="font-bold text-[#0E6B5C] tabular-nums">
-                  {formatNumber(selectedCustomer.smsBalance)} SMS
-                </div>
-              </div>
-              <div className="rounded-xl bg-[#FAF6F0] p-3">
-                <div className="text-xs text-[#5A6A65]">প্ল্যান</div>
-                <div className="font-bold text-[#122622] truncate">
-                  {selectedCustomer.planName ?? 'নেই'}
-                </div>
-              </div>
-              <div className="rounded-xl bg-[#FAF6F0] p-3">
-                <div className="text-xs text-[#5A6A65]">অবস্থা</div>
-                <div className={`font-bold ${selectedCustomer.isActive ? 'text-[#0E6B5C]' : 'text-[#9B1C1C]'}`}>
-                  {selectedCustomer.isActive ? 'সক্রিয়' : 'নিষ্ক্রিয়'}
-                </div>
-              </div>
-              <div className="rounded-xl bg-[#FAF6F0] p-3">
-                <div className="text-xs text-[#5A6A65]">API Key</div>
-                <div className="font-mono text-xs text-[#2A3A35] truncate">
-                  {details?.apiKey ? details.apiKey.maskedKey : 'তৈরি হয়নি'}
-                </div>
-              </div>
-            </div>
-
-            {detailLoading ? (
-              <div className="py-8 text-center text-sm text-[#5A6A65]">লোড হচ্ছে...</div>
-            ) : details ? (
-              <>
-                <div className="space-y-2">
-                  <h3 className="text-base font-bold text-[#122622]">ওয়ালেট লেনদেন (শুধুমাত্র দেখার জন্য)</h3>
-                  {details.ledger.length === 0 ? (
-                    <p className="text-sm text-[#5A6A65]">কোনো লেনদেন নেই।</p>
-                  ) : (
-                    <div className="border border-[#ECE5DA] rounded-xl overflow-hidden">
-                      <table className="w-full text-left text-xs sm:text-sm">
-                        <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
-                          <tr>
-                            <th className="px-3 py-2 font-semibold">তারিখ</th>
-                            <th className="px-3 py-2 font-semibold">কারণ</th>
-                            <th className="px-3 py-2 font-semibold text-right">পরিমাণ</th>
-                            <th className="px-3 py-2 font-semibold text-right">ব্যালেন্স</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#F0EAE1]">
-                          {details.ledger.map((l) => (
-                            <tr key={l.id}>
-                              <td className="px-3 py-2 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
-                                {formatDateTime(l.createdAt)}
-                              </td>
-                              <td className="px-3 py-2 text-[#1A2421]" data-no-translate="true">
-                                {l.reason}
-                              </td>
-                              <td
-                                className={`px-3 py-2 text-right font-bold tabular-nums whitespace-nowrap ${
-                                  l.type === 'credit' ? 'text-[#0E6B5C]' : 'text-[#9B1C1C]'
-                                }`}
-                              >
-                                {l.type === 'credit' ? '+' : '-'}
-                                {formatNumber(l.amount)}
-                              </td>
-                              <td className="px-3 py-2 text-right tabular-nums">{formatNumber(l.balanceAfter)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-
-                <div className="space-y-2">
-                  <h3 className="text-base font-bold text-[#122622]">SMS ইতিহাস (শুধুমাত্র দেখার জন্য)</h3>
-                  {details.messages.length === 0 ? (
-                    <p className="text-sm text-[#5A6A65]">কোনো SMS নেই।</p>
-                  ) : (
-                    <div className="border border-[#ECE5DA] rounded-xl overflow-hidden">
-                      <table className="w-full text-left text-xs sm:text-sm">
-                        <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
-                          <tr>
-                            <th className="px-3 py-2 font-semibold">নম্বর</th>
-                            <th className="px-3 py-2 font-semibold">বার্তা</th>
-                            <th className="px-3 py-2 font-semibold text-right">পার্ট</th>
-                            <th className="px-3 py-2 font-semibold">অবস্থা</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#F0EAE1]">
-                          {details.messages.map((m) => (
-                            <tr key={m.id}>
-                              <td className="px-3 py-2 font-mono text-xs tabular-nums whitespace-nowrap">
-                                {m.recipient}
-                              </td>
-                              <td
-                                data-no-translate="true"
-                                className="px-3 py-2 text-[#2A3A35] break-words max-w-[200px]"
-                              >
-                                {m.text}
-                              </td>
-                              <td className="px-3 py-2 text-right tabular-nums">{m.parts}</td>
-                              <td className="px-3 py-2 whitespace-nowrap">
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#A66E0A]">
-                                  <Clock className="w-3 h-3" />
-                                  {m.status === 'pending'
-                                    ? 'অপেক্ষমাণ'
-                                    : m.status === 'sent'
-                                      ? 'পাঠানো হয়েছে'
-                                      : 'ব্যর্থ'}
-                                </span>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              </>
-            ) : null}
-          </div>
-        )}
-      </Modal>
+        onOpenAdjust={(c) => openAdjustModal(c)}
+        onOpenLimits={(c) => openLimitModal(c)}
+        onToggleStatus={(c) => void handleToggleActiveClick(c)}
+      />
 
       {/* Super Admin Wallet Ledger Adjustment Popup */}
       <Modal

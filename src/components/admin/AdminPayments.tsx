@@ -36,6 +36,7 @@ import {
   canActorPerformPermission,
   createOwnerActorSession,
 } from '../../utils/prompt09Rules';
+import { copyTextWithFallback } from '../../utils/adminTabHelpers';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
@@ -45,6 +46,7 @@ interface AdminPaymentsProps {
   purchases: PurchaseRecord[];
   audits: PaymentAuditRecord[];
   rejections: WebhookRejectionRecord[];
+  onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 type PaymentSubTab = 'settings' | 'purchases' | 'audits';
@@ -62,6 +64,7 @@ export function AdminPayments({
   purchases,
   audits,
   rejections,
+  onShowToast,
 }: AdminPaymentsProps) {
   const { isOnline, getBlockedMessage } = useOffline();
   const isOwner = actorSession.isOwner;
@@ -139,12 +142,13 @@ export function AdminPayments({
 
   const handleCopyWebhookUrl = async () => {
     if (!webhookUrl) return;
-    try {
-      await navigator.clipboard.writeText(webhookUrl);
+    const ok = await copyTextWithFallback(webhookUrl);
+    if (ok) {
       setCopiedWebhook(true);
+      onShowToast?.('ওয়েবহুক URL কপি করা হয়েছে।', 'success');
       setTimeout(() => setCopiedWebhook(false), 2000);
-    } catch {
-      // Ignore clipboard failure
+    } else {
+      onShowToast?.('ওয়েবহুক URL কপি করা যায়নি। ম্যানুয়ালি কপি করুন।', 'error');
     }
   };
 
@@ -156,10 +160,20 @@ export function AdminPayments({
     setEditingPv(true);
   };
 
+  const handleCancelEditPv = () => {
+    setPvBaseUrl(config.baseUrl);
+    setPvStoreKey('');
+    setPvWebhookSecret('');
+    setPvNotice(null);
+    setEditingPv(false);
+  };
+
   const handleSavePv = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isOnline) {
-      setPvNotice({ ok: false, text: getBlockedMessage() });
+      const msg = getBlockedMessage();
+      setPvNotice({ ok: false, text: msg });
+      onShowToast?.(msg, 'error');
       return;
     }
     setSavingPv(true);
@@ -174,15 +188,16 @@ export function AdminPayments({
 
       const res = await saveAdminPaymentSettings(payload);
       setConfig(res.config);
+      setPvBaseUrl(res.config.baseUrl);
       setPvStoreKey('');
       setPvWebhookSecret('');
       setEditingPv(false);
       setPvNotice({ ok: true, text: res.message });
+      onShowToast?.(res.message || 'PayVerify সেটিংস সংরক্ষিত ও লক করা হয়েছে।', 'success');
     } catch (err) {
-      setPvNotice({
-        ok: false,
-        text: err instanceof Error ? err.message : 'PayVerify সেটিংস সংরক্ষণ করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'PayVerify সেটিংস সংরক্ষণ করা যায়নি।';
+      setPvNotice({ ok: false, text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSavingPv(false);
     }
@@ -190,7 +205,9 @@ export function AdminPayments({
 
   const handleTestConnection = async () => {
     if (!isOnline) {
-      setTestResult({ ok: false, text: getBlockedMessage() });
+      const msg = getBlockedMessage();
+      setTestResult({ ok: false, text: msg });
+      onShowToast?.(msg, 'error');
       return;
     }
     setTestingConn(true);
@@ -198,11 +215,14 @@ export function AdminPayments({
     try {
       const res = await testAdminPayVerifyConnection();
       setTestResult({ ok: res.ok, text: res.messageBn });
+      onShowToast?.(res.messageBn, res.ok ? 'success' : 'error');
     } catch (err) {
-      setTestResult({
-        ok: false,
-        text: err instanceof Error ? err.message : 'সংযোগ পরীক্ষা ব্যর্থ হয়েছে।',
-      });
+      const msg =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : 'PayVerify সংযোগ পরীক্ষা ব্যর্থ হয়েছে।';
+      setTestResult({ ok: false, text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setTestingConn(false);
     }
@@ -215,10 +235,19 @@ export function AdminPayments({
     setEditingRate(true);
   };
 
+  const handleCancelEditRate = () => {
+    setRateInput(String(config.topUpRateBdt));
+    setMinSmsInput(String(config.minTopUpSms));
+    setRateNotice(null);
+    setEditingRate(false);
+  };
+
   const handleSaveRate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isOnline) {
-      setRateNotice({ ok: false, text: getBlockedMessage() });
+      const msg = getBlockedMessage();
+      setRateNotice({ ok: false, text: msg });
+      onShowToast?.(msg, 'error');
       return;
     }
     setSavingRate(true);
@@ -234,12 +263,13 @@ export function AdminPayments({
       setRateInput(String(res.config.topUpRateBdt));
       setMinSmsInput(String(res.config.minTopUpSms));
       setEditingRate(false);
-      setRateNotice({ ok: true, text: 'টপ-আপ রেট ও সর্বনিম্ন SMS সংখ্যা সংরক্ষিত হয়েছে।' });
+      const okMsg = 'টপ-আপ রেট ও সর্বনিম্ন SMS সংখ্যা সংরক্ষিত হয়েছে।';
+      setRateNotice({ ok: true, text: okMsg });
+      onShowToast?.(okMsg, 'success');
     } catch (err) {
-      setRateNotice({
-        ok: false,
-        text: err instanceof Error ? err.message : 'রেট সংরক্ষণ করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'রেট সংরক্ষণ করা যায়নি।';
+      setRateNotice({ ok: false, text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSavingRate(false);
     }
@@ -329,9 +359,17 @@ export function AdminPayments({
           {loadError && (
             <div
               role="alert"
-              className="rounded-[16px] bg-[#FDF2F2] border border-[#F5C6C6] p-4 text-sm text-[#9B1C1C]"
+              className="rounded-[16px] bg-[#FDF2F2] border border-[#F5C6C6] p-4 text-sm text-[#9B1C1C] flex flex-wrap items-center justify-between gap-3"
             >
-              {loadError}
+              <span>{loadError}</span>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void loadSettings()}
+                className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#F5C6C6] bg-white text-[#9B1C1C] text-xs font-semibold hover:bg-[#FFF5F5] cursor-pointer"
+              >
+                আবার চেষ্টা করুন
+              </button>
             </div>
           )}
 
@@ -353,8 +391,9 @@ export function AdminPayments({
                   <>
                     <button
                       type="button"
+                      data-testid="payverify-test-conn-btn"
                       disabled={testingConn || loading}
-                      onClick={handleTestConnection}
+                      onClick={() => void handleTestConnection()}
                       className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#0E6B5C]/30 text-[#0E6B5C] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-[#EEF6F4] disabled:opacity-60 cursor-pointer"
                     >
                       <Wifi className="w-4 h-4" />
@@ -362,6 +401,7 @@ export function AdminPayments({
                     </button>
                     <button
                       type="button"
+                      data-testid="payverify-edit-btn"
                       disabled={loading}
                       onClick={handleStartEditPv}
                       className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0E6B5C] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
@@ -548,7 +588,7 @@ export function AdminPayments({
                   <button
                     type="button"
                     disabled={savingPv}
-                    onClick={() => setEditingPv(false)}
+                    onClick={handleCancelEditPv}
                     className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
                   >
                     বাতিল
@@ -630,69 +670,52 @@ export function AdminPayments({
               </div>
             )}
 
-            {!editingRate ? (
+            <form onSubmit={handleSaveRate} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] p-4 space-y-1">
-                  <div className="text-xs font-medium text-[#5A6A65]">প্রতি SMS মূল্য (কাস্টম রিচার্জ)</div>
-                  <div
+                <div className="space-y-1.5">
+                  <label htmlFor="topup-rate-input" className="block text-sm font-medium text-[#2A3A35]">
+                    প্রতি SMS মূল্য (৳)
+                  </label>
+                  <input
+                    id="topup-rate-input"
                     data-testid="saved-topup-rate"
-                    className="text-2xl font-bold text-[#0E6B5C] tabular-nums"
-                  >
-                    ৳{formatBdtAmount(config.topUpRateBdt)}
-                  </div>
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max="1000"
+                    required
+                    disabled={!editingRate || savingRate}
+                    value={editingRate ? rateInput : String(config.topUpRateBdt)}
+                    onChange={(e) => setRateInput(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border font-mono text-sm font-semibold tabular-nums disabled:bg-[#FAF6F0] disabled:border-[#E2DBD0] disabled:text-[#0E6B5C] disabled:cursor-not-allowed bg-white border-[#0E6B5C] focus:outline-none"
+                  />
                 </div>
-                <div className="rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] p-4 space-y-1">
-                  <div className="text-xs font-medium text-[#5A6A65]">সর্বনিম্ন টপ-আপ SMS</div>
-                  <div
+                <div className="space-y-1.5">
+                  <label htmlFor="min-topup-input" className="block text-sm font-medium text-[#2A3A35]">
+                    সর্বনিম্ন টপ-আপ SMS
+                  </label>
+                  <input
+                    id="min-topup-input"
                     data-testid="saved-min-topup"
-                    className="text-2xl font-bold text-[#122622] tabular-nums"
-                  >
-                    {formatNumber(config.minTopUpSms)} SMS
-                  </div>
+                    type="number"
+                    step="1"
+                    min="1"
+                    max="1000000"
+                    required
+                    disabled={!editingRate || savingRate}
+                    value={editingRate ? minSmsInput : String(config.minTopUpSms)}
+                    onChange={(e) => setMinSmsInput(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border font-mono text-sm font-semibold tabular-nums disabled:bg-[#FAF6F0] disabled:border-[#E2DBD0] disabled:text-[#122622] disabled:cursor-not-allowed bg-white border-[#0E6B5C] focus:outline-none"
+                  />
                 </div>
               </div>
-            ) : (
-              <form onSubmit={handleSaveRate} className="space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="space-y-1.5">
-                    <label htmlFor="topup-rate-input" className="block text-sm font-medium text-[#2A3A35]">
-                      প্রতি SMS মূল্য (৳)
-                    </label>
-                    <input
-                      id="topup-rate-input"
-                      type="number"
-                      step="0.01"
-                      min="0.01"
-                      max="1000"
-                      required
-                      value={rateInput}
-                      onChange={(e) => setRateInput(e.target.value)}
-                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm tabular-nums focus:outline-none focus:border-[#0E6B5C]"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label htmlFor="min-topup-input" className="block text-sm font-medium text-[#2A3A35]">
-                      সর্বনিম্ন টপ-আপ SMS
-                    </label>
-                    <input
-                      id="min-topup-input"
-                      type="number"
-                      step="1"
-                      min="1"
-                      max="1000000"
-                      required
-                      value={minSmsInput}
-                      onChange={(e) => setMinSmsInput(e.target.value)}
-                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm tabular-nums focus:outline-none focus:border-[#0E6B5C]"
-                    />
-                  </div>
-                </div>
 
+              {editingRate && (
                 <div className="flex justify-end gap-2.5 pt-2">
                   <button
                     type="button"
                     disabled={savingRate}
-                    onClick={() => setEditingRate(false)}
+                    onClick={handleCancelEditRate}
                     className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
                   >
                     বাতিল
@@ -705,8 +728,8 @@ export function AdminPayments({
                     {savingRate ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
                   </button>
                 </div>
-              </form>
-            )}
+              )}
+            </form>
           </div>
         </div>
       )}

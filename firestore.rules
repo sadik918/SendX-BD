@@ -156,14 +156,33 @@ service cloud.firestore {
 
     function isValidPlan(data, planId) {
       return data.keys().hasAll(['id', 'name', 'smsCount', 'priceBdt', 'isPopular', 'sortOrder', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'name', 'smsCount', 'priceBdt', 'isPopular', 'sortOrder', 'tenantId', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'smsCount', 'priceBdt', 'isPopular', 'isActive', 'sortOrder', 'tenantId', 'updatedAt']) &&
         data.id is string && data.id == planId && isValidId(data.id) && data.id.size() <= 64 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
         data.smsCount is int && data.smsCount > 0 && data.smsCount <= 10000000 &&
         data.priceBdt is int && data.priceBdt > 0 && data.priceBdt <= 10000000 &&
         data.isPopular is bool &&
+        (!('isActive' in data) || data.isActive is bool) &&
         data.sortOrder is int && data.sortOrder >= 1 && data.sortOrder <= 100 &&
         isValidOptionalTenantId(data) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCoupon(data, couponId) {
+      return data.keys().hasAll(['id', 'code', 'discountType', 'discountValue', 'usedCount', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'code', 'discountType', 'discountValue', 'maxUses', 'usedCount', 'expiresAt', 'isActive', 'note', 'createdBy', 'tenantId', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == couponId && isValidId(data.id) && data.id.size() <= 64 &&
+        data.code is string && data.code.size() >= 3 && data.code.size() <= 32 &&
+        (data.discountType == 'percent' || data.discountType == 'flat') &&
+        data.discountValue is number && data.discountValue > 0 && data.discountValue <= 1000000 &&
+        (!('maxUses' in data) || data.maxUses == null || (data.maxUses is int && data.maxUses >= 1 && data.maxUses <= 1000000)) &&
+        data.usedCount is int && data.usedCount >= 0 &&
+        (!('expiresAt' in data) || data.expiresAt == null || (data.expiresAt is string && data.expiresAt.size() <= 32)) &&
+        data.isActive is bool &&
+        (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 160)) &&
+        (!('createdBy' in data) || data.createdBy == null || (data.createdBy is string && data.createdBy.size() <= 128)) &&
+        isValidOptionalTenantId(data) &&
+        data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
@@ -368,10 +387,33 @@ service cloud.firestore {
 
     function isValidPublicSettings(data) {
       return data.keys().hasAll(['contactPhone', 'contactEmail', 'contactAddress', 'updatedAt']) &&
-        data.keys().hasOnly(['contactPhone', 'contactEmail', 'contactAddress', 'updatedAt']) &&
+        data.keys().hasOnly(['contactPhone', 'contactWhatsapp', 'contactEmail', 'contactAddress', 'updatedAt']) &&
         data.contactPhone is string && data.contactPhone.size() <= 40 &&
+        (!('contactWhatsapp' in data) || (data.contactWhatsapp is string && data.contactWhatsapp.size() <= 40)) &&
         data.contactEmail is string && data.contactEmail.size() <= 120 &&
         data.contactAddress is string && data.contactAddress.size() <= 200 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAnnouncement(data, announcementId) {
+      return data.keys().hasAll(['id', 'title', 'message', 'tone', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'title', 'message', 'tone', 'startsAtMs', 'endsAtMs',
+          'isActive', 'ctaLabel', 'ctaUrl', 'createdBy', 'tenantId',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == announcementId && isValidId(data.id) &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 120 &&
+        data.message is string && data.message.size() >= 5 && data.message.size() <= 500 &&
+        (data.tone == 'info' || data.tone == 'warning' || data.tone == 'success') &&
+        (!('startsAtMs' in data) || data.startsAtMs == null || data.startsAtMs is int) &&
+        (!('endsAtMs' in data) || data.endsAtMs == null || data.endsAtMs is int) &&
+        data.isActive is bool &&
+        (!('ctaLabel' in data) || data.ctaLabel == null || (data.ctaLabel is string && data.ctaLabel.size() <= 60)) &&
+        (!('ctaUrl' in data) || data.ctaUrl == null || (data.ctaUrl is string && data.ctaUrl.size() <= 240)) &&
+        (!('createdBy' in data) || data.createdBy == null || (data.createdBy is string && data.createdBy.size() <= 128)) &&
+        isValidOptionalTenantId(data) &&
+        data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
@@ -519,7 +561,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 2. Plans (public read for landing page; Super Admin / Tenant Admin write)
+    // 2. Plans (public read for landing page; Super Admin / Tenant Admin write & delete)
     match /plans/{planId} {
       allow get: if isValidId(planId);
       allow list: if true;
@@ -535,11 +577,37 @@ service cloud.firestore {
         incoming().id == existing().id &&
         docTenantId(incoming()) == docTenantId(existing()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'smsCount', 'priceBdt', 'isPopular', 'sortOrder', 'updatedAt'
+          'name', 'smsCount', 'priceBdt', 'isPopular', 'isActive', 'sortOrder', 'updatedAt'
         ]) &&
         incoming().updatedAt == request.time;
 
-      allow delete: if false;
+      allow delete: if isValidId(planId) &&
+        ((isAdmin() && docTenantId(existing()) == null) || isBackendService() || isTenantAdminFor(docTenantId(existing())) || isTenantStaffWithPerm(docTenantId(existing()), 'managePlans'));
+    }
+
+    // 2B. Coupons (Admin / Tenant Admin / manageCoupons Staff CRUD)
+    match /coupons/{couponId} {
+      allow get, list: if isAdmin() || isBackendService() || hasStaffPerm('manageCoupons') ||
+        isTenantAdminFor(docTenantId(existing())) || isTenantStaffWithPerm(docTenantId(existing()), 'manageCoupons');
+
+      allow create: if isValidId(couponId) &&
+        ((isAdmin() && docTenantId(incoming()) == null) || isBackendService() || hasStaffPerm('manageCoupons') || isTenantAdminFor(docTenantId(incoming())) || isTenantStaffWithPerm(docTenantId(incoming()), 'manageCoupons')) &&
+        isValidCoupon(incoming(), couponId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(couponId) &&
+        ((isAdmin() && docTenantId(existing()) == null) || isBackendService() || hasStaffPerm('manageCoupons') || isTenantAdminFor(docTenantId(existing())) || isTenantStaffWithPerm(docTenantId(existing()), 'manageCoupons')) &&
+        isValidCoupon(incoming(), couponId) &&
+        incoming().id == existing().id &&
+        docTenantId(incoming()) == docTenantId(existing()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'isActive', 'usedCount', 'maxUses', 'expiresAt', 'note', 'updatedAt'
+        ]) &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(couponId) &&
+        ((isAdmin() && docTenantId(existing()) == null) || isBackendService() || hasStaffPerm('manageCoupons') || isTenantAdminFor(docTenantId(existing())) || isTenantStaffWithPerm(docTenantId(existing()), 'manageCoupons'));
     }
 
     // 3. Wallets / Ledger (append-only, strict per-customer isolation)
@@ -1639,6 +1707,24 @@ service cloud.firestore {
       );
       allow list: if isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(existing()));
       allow create, update, delete: if isValidId(paymentId) && isBackendService();
+    }
+
+    // 23. Merchant Announcement Banners
+    match /announcements/{announcementId} {
+      allow get, list: if isSignedIn();
+      allow create: if isValidId(announcementId) &&
+        (isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(incoming()))) &&
+        isValidAnnouncement(incoming(), announcementId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(announcementId) &&
+        (isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(existing()))) &&
+        isValidAnnouncement(incoming(), announcementId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(announcementId) &&
+        (isAdmin() || isBackendService() || isTenantAdminFor(docTenantId(existing())));
     }
   }
 }

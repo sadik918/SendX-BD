@@ -36,13 +36,16 @@ export const ADMIN_TABS = [
   'dashboard',
   'alerts',
   'gateway',
+  'gateway_health',
   'payments',
   'profit',
   'reports',
   'customers',
   'abuse',
   'support',
+  'announcements',
   'plans',
+  'coupons',
   'simstock',
   'queue',
   'providers',
@@ -143,7 +146,8 @@ export function parseAdminTabFromPath(pathname: string): AdminTabId {
   }
   if (p === '/admin' || p === '/admin/dashboard') return 'dashboard';
   if (p.startsWith('/admin/')) {
-    const seg = p.slice('/admin/'.length).split('/')[0];
+    const rawSeg = p.slice('/admin/'.length).split('/')[0];
+    const seg = rawSeg === 'gateway-health' ? 'gateway_health' : rawSeg;
     if ((ADMIN_TABS as readonly string[]).includes(seg)) {
       return seg as AdminTabId;
     }
@@ -157,7 +161,8 @@ export function buildMerchantTabPath(tab: MerchantTabId, tenantSlug?: string | n
 }
 
 export function buildAdminTabPath(tab: AdminTabId, tenantSlug?: string | null): string {
-  const base = tab === 'dashboard' ? '/admin' : `/admin/${tab}`;
+  const slug = tab === 'gateway_health' ? 'gateway-health' : tab;
+  const base = tab === 'dashboard' ? '/admin' : `/admin/${slug}`;
   return buildTenantPrefixedPath(base, tenantSlug);
 }
 

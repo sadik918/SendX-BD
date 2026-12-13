@@ -100,6 +100,8 @@ interface SendXAppProps {
 
 function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
   const { effectiveTheme, language, tr } = usePreferences();
+  const languageRef = useRef(language);
+  languageRef.current = language;
 
   const [locationState, setLocationState] = useState(() => ({
     pathname: typeof window !== 'undefined' ? window.location.pathname : '/',
@@ -475,11 +477,12 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         if (cancelled) return;
 
         if (status.sessionRevoked || status.sessionIdleExpired) {
+          const curLang = languageRef.current;
           const revokedMsg = status.sessionIdleExpired
-            ? language === 'en'
+            ? curLang === 'en'
               ? 'Your session expired due to inactivity. Please log in again.'
               : 'দীর্ঘ সময় নিষ্ক্রিয় থাকায় আপনার সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার লগইন করুন।'
-            : language === 'en'
+            : curLang === 'en'
               ? 'Your session has been revoked. Please log in again.'
               : 'আপনার সেশন বাতিল করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।';
           if (resolved.portal === 'admin') {
@@ -522,7 +525,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             try {
               const rec = await recordLoginSuccessApi('admin');
               if (rec.previousFailedCount > 0 && rec.noticeBn) {
-                setLoginSecurityNotice(language === 'en' ? rec.noticeEn || rec.noticeBn : rec.noticeBn);
+                setLoginSecurityNotice(languageRef.current === 'en' ? rec.noticeEn || rec.noticeBn : rec.noticeBn);
               }
               if (rec.totpRequired) needsTotp = true;
             } catch {
@@ -557,7 +560,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         if (resolved.portal === 'merchant') {
           if (!status.merchantAllowed) {
             const merchantMsg =
-              language === 'en'
+              languageRef.current === 'en'
                 ? status.merchantRejectedReasonEn ||
                   status.merchantRejectedReasonBn ||
                   'This account cannot access the merchant portal.'
@@ -576,7 +579,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             try {
               const rec = await recordLoginSuccessApi('merchant');
               if (rec.previousFailedCount > 0 && rec.noticeBn) {
-                setLoginSecurityNotice(language === 'en' ? rec.noticeEn || rec.noticeBn : rec.noticeBn);
+                setLoginSecurityNotice(languageRef.current === 'en' ? rec.noticeEn || rec.noticeBn : rec.noticeBn);
               }
               if (rec.totpRequired) needsTotp = true;
             } catch {
@@ -608,7 +611,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         const isApiDown = err instanceof ApiUnavailableError;
         if (resolved.portal === 'admin') {
           if (isApiDown) {
-            setAdminExternalError(getFriendlyApiErrorMessage(language));
+            setAdminExternalError(getFriendlyApiErrorMessage(languageRef.current));
             setAdminRejectedReason(null);
           } else {
             setAdminRejectedReason({
@@ -621,8 +624,8 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         } else if (resolved.portal === 'merchant') {
           setMerchantExternalError(
             isApiDown
-              ? getFriendlyApiErrorMessage(language)
-              : language === 'en'
+              ? getFriendlyApiErrorMessage(languageRef.current)
+              : languageRef.current === 'en'
                 ? 'Could not verify your session. Please log in again.'
                 : 'সেশন যাচাই করা যায়নি। অনুগ্রহ করে আবার লগইন করুন।'
           );
@@ -650,7 +653,6 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
     resolved.authMode,
     locationState.search,
     navigateTo,
-    language,
   ]);
 
   // Periodic active-session heartbeat to enforce idle timeouts & remote revocations

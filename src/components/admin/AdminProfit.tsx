@@ -17,6 +17,7 @@ import type {
   UserProfile,
 } from '../../types/models';
 import { logAdminExportAuditApi } from '../../services/firestoreService';
+import { copyTextWithFallback } from '../../utils/adminTabHelpers';
 import {
   buildMonthlyProfitShareTextBn,
   buildProfitDateRange,
@@ -99,22 +100,27 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
       return;
     }
     try {
-      await logAdminExportAuditApi({
-        exportType: isSingleUserMode ? 'cost_summary_csv' : 'profit_summary_csv',
-        recordCount: summary.planMargins.length + summary.customerMargins.length + 1,
-        filterSummary: periodRangeLabelBn,
-      });
       const csv = exportProfitSummaryToCsv(summary);
       const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `${isSingleUserMode ? 'sendx-cost' : 'sendx-profit'}-${dateRange.startDateYmd}-${dateRange.endDateYmd}.csv`;
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
-      onShowToast('CSV ডাউনলোড হয়েছে।', 'success');
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+      // Audit logging is best-effort so Worker 501/offline never blocks CSV download
+      void logAdminExportAuditApi({
+        exportType: isSingleUserMode ? 'cost_summary_csv' : 'profit_summary_csv',
+        recordCount: summary.planMargins.length + summary.customerMargins.length + 1,
+        filterSummary: periodRangeLabelBn,
+      }).catch(() => {});
+
+      onShowToast(`নির্বাচিত সময়কালের (${periodRangeLabelBn}) CSV ডাউনলোড হয়েছে।`, 'success');
     } catch (err) {
-      onShowToast(err instanceof Error ? err.message : 'এক্সপোর্ট করা যায়নি।', 'error');
+      onShowToast(err instanceof Error ? err.message : 'CSV ডাউনলোড করা যায়নি।', 'error');
     }
   };
 
@@ -124,18 +130,26 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
       return;
     }
     try {
-      await logAdminExportAuditApi({
+      const txt = buildMonthlyProfitShareTextBn(brandName, summary);
+      const copied = await copyTextWithFallback(txt);
+      if (!copied) {
+        onShowToast('ক্লিপবোর্ডে কপি করা যায়নি — অনুগ্রহ করে ব্রাউজার অনুমতি দিন।', 'error');
+        return;
+      }
+
+      setCopiedSummary(true);
+      setTimeout(() => setCopiedSummary(false), 2000);
+
+      // Audit logging is best-effort so Worker 501/offline never blocks Copy Summary
+      void logAdminExportAuditApi({
         exportType: isSingleUserMode ? 'cost_summary_text' : 'profit_summary_text',
         recordCount: 1,
         filterSummary: periodRangeLabelBn,
-      });
-      const txt = buildMonthlyProfitShareTextBn(brandName, summary);
-      await navigator.clipboard.writeText(txt);
-      setCopiedSummary(true);
-      setTimeout(() => setCopiedSummary(false), 2000);
-      onShowToast('বাংলা সারাংশ কপি হয়েছে।', 'success');
+      }).catch(() => {});
+
+      onShowToast('বাংলা সারাংশ ক্লিপবোর্ডে কপি হয়েছে।', 'success');
     } catch (err) {
-      onShowToast(err instanceof Error ? err.message : 'কপি করা যায়নি।', 'error');
+      onShowToast(err instanceof Error ? err.message : 'সারাংশ কপি করা যায়নি।', 'error');
     }
   };
 

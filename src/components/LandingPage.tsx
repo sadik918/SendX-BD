@@ -7,6 +7,7 @@ import {
   Mail,
   MapPin,
   Menu,
+  MessageCircle,
   Phone,
   RefreshCw,
   Send,
@@ -21,6 +22,7 @@ import type {
   PublicSiteContent,
   UserProfile,
 } from '../types/models';
+import { buildWhatsappUrl, validateBdContactPhone } from '../utils/adminTabHelpers';
 import { buildTenantPrefixedPath, isValidPublicContactValue } from '../utils/portalRules';
 import { DEFAULT_PUBLIC_SITE_CONTENT } from '../utils/prompt05Rules';
 import { formatNumber } from '../utils/smsUtils';
@@ -138,15 +140,22 @@ export function LandingPage({
 
   const isSingleUser = edition.mode === 'single_user';
   const rawContactPhone = branding.supportPhone || publicSettings.contactPhone;
+  const rawContactWhatsapp = publicSettings.contactWhatsapp || '';
   const rawContactEmail = branding.supportEmail || publicSettings.contactEmail;
   const rawContactAddress = publicSettings.contactAddress;
 
-  const validPhone = isValidPublicContactValue(rawContactPhone) ? rawContactPhone.trim() : null;
+  const phoneCheck = validateBdContactPhone(rawContactPhone);
+  const validPhone =
+    phoneCheck.ok && phoneCheck.normalized ? phoneCheck.normalized : null;
+  const waCheck = validateBdContactPhone(rawContactWhatsapp);
+  const validWhatsapp =
+    waCheck.ok && waCheck.normalized ? waCheck.normalized : null;
+  const validWhatsappUrl = validWhatsapp ? buildWhatsappUrl(validWhatsapp) : null;
   const validEmail = isValidPublicContactValue(rawContactEmail) ? rawContactEmail.trim() : null;
   const validAddress = isValidPublicContactValue(rawContactAddress)
     ? rawContactAddress.trim()
     : null;
-  const hasAnyValidContact = Boolean(validPhone || validEmail || validAddress);
+  const hasAnyValidContact = Boolean(validPhone || validWhatsapp || validEmail || validAddress);
 
   const steps = isSingleUser
     ? [
@@ -633,7 +642,7 @@ export function LandingPage({
                     </button>
                   )}
                 </div>
-              ) : plans.length === 0 ? (
+              ) : plans.filter((p) => p.isActive !== false).length === 0 ? (
                 <div className="card-surface p-8 text-center">
                   <p className="text-base text-[#4E5E59]">
                     {tr(
@@ -644,7 +653,7 @@ export function LandingPage({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6 items-stretch">
-                  {plans.map((plan) => {
+                  {plans.filter((p) => p.isActive !== false).map((plan) => {
                     const perSmsCost = (plan.priceBdt / Math.max(1, plan.smsCount)).toFixed(2);
                     return (
                       <div
@@ -853,7 +862,27 @@ export function LandingPage({
               {validPhone && (
                 <div className="flex items-center gap-2 tabular-nums">
                   <Phone className="w-4 h-4 brand-text shrink-0" />
-                  <span data-no-translate="true">{validPhone}</span>
+                  <a
+                    href={`tel:${validPhone}`}
+                    className="hover:underline"
+                    data-no-translate="true"
+                  >
+                    {validPhone}
+                  </a>
+                </div>
+              )}
+              {validWhatsapp && validWhatsappUrl && (
+                <div className="flex items-center gap-2 tabular-nums">
+                  <MessageCircle className="w-4 h-4 text-[#16A34A] shrink-0" />
+                  <a
+                    href={validWhatsappUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="hover:underline"
+                    data-testid="footer-whatsapp-link"
+                  >
+                    <span data-no-translate="true">WhatsApp: {validWhatsapp}</span>
+                  </a>
                 </div>
               )}
               {validEmail && (

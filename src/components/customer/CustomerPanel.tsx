@@ -9,11 +9,13 @@ import {
   Clock,
   CreditCard,
   Download,
+  ExternalLink,
   FileText,
   FlaskConical,
   Globe,
   History,
   Home,
+  Info,
   KeyRound,
   LayoutDashboard,
   LifeBuoy,
@@ -36,6 +38,7 @@ import {
   logoutAllDevicesApi,
   markCustomerNotificationReadApi,
   sendPortalPasswordResetEmail,
+  subscribeAnnouncements,
   subscribeContactGroups,
   subscribeContacts,
   subscribeCustomerApiKey,
@@ -63,6 +66,7 @@ import {
 } from '../../services/prompt12Service';
 import { fetchPublicTenantContextApi } from '../../services/prompt13Service';
 import type {
+  AnnouncementRecord,
   ApiKeyRecord,
   CampaignRecord,
   ContactGroupRecord,
@@ -95,6 +99,7 @@ import { getStatusLabelBn, getTodayDateKey } from '../../utils/gatewayRules';
 import { exportLedgerToCsv, exportMessagesToCsv } from '../../utils/prompt05Rules';
 import { computeDeliveryIntelligence, type DeliveryRange } from '../../utils/prompt08Rules';
 import { evaluateMerchantGoingLiveChecklist } from '../../utils/prompt12Rules';
+import { isAnnouncementCurrentlyVisible } from '../../utils/adminTabHelpers';
 import { AccountSecurityPanel } from '../AccountSecurityPanel';
 import { useBrand } from '../BrandContext';
 import { BrandWordmark } from '../BrandWordmark';
@@ -215,6 +220,16 @@ export function CustomerPanel({
   const [abuseStatus, setAbuseStatus] = useState<CustomerAbuseStatusPayload | null>(null);
   const [notifications, setNotifications] = useState<CustomerNotificationRecord[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicketRecord[]>([]);
+  const [announcements, setAnnouncements] = useState<AnnouncementRecord[]>([]);
+  const [dismissedAnnouncementIds, setDismissedAnnouncementIds] = useState<string[]>(() => {
+    try {
+      const raw = sessionStorage.getItem('sendx_dismissed_announcements');
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
   const [ownIntelRange, setOwnIntelRange] = useState<DeliveryRange>('7d');
 
   const [paymentSettings, setPaymentSettings] = useState<PaymentPublicSettings>({
@@ -311,6 +326,7 @@ export function CustomerPanel({
     const unsubTickets = isSingleUser
       ? () => {}
       : subscribeCustomerSupportTickets(user.uid, setSupportTickets);
+    const unsubAnnouncements = subscribeAnnouncements(setAnnouncements, tenantId ?? null);
 
     if (!isSingleUser) {
       void fetchCustomerAbuseStatusApi()
@@ -341,6 +357,7 @@ export function CustomerPanel({
       unsubCampaigns();
       unsubNotifs();
       unsubTickets();
+      unsubAnnouncements();
     };
   }, [user.uid, isSingleUser, tenantId, markSynced]);
 
@@ -358,6 +375,25 @@ export function CustomerPanel({
   const sentCount = messages.filter((m) => m.status === 'sent' || m.status === 'delivered').length;
   const unreadTicketCount = supportTickets.filter((t) => t.unreadByCustomer).length;
   const unreadNotifs = notifications.filter((n) => !n.isRead);
+
+  const visibleAnnouncements = useMemo(() => {
+    const now = Date.now();
+    return announcements.filter(
+      (a) => isAnnouncementCurrentlyVisible(a, now) && !dismissedAnnouncementIds.includes(a.id)
+    );
+  }, [announcements, dismissedAnnouncementIds]);
+
+  const handleDismissAnnouncement = (id: string) => {
+    setDismissedAnnouncementIds((prev) => {
+      const next = prev.includes(id) ? prev : [...prev, id];
+      try {
+        sessionStorage.setItem('sendx_dismissed_announcements', JSON.stringify(next));
+      } catch {
+        // ignore storage restrictions
+      }
+      return next;
+    });
+  };
 
   const ownDeliveryIntel = useMemo(
     () =>
@@ -760,6 +796,61 @@ export function CustomerPanel({
               </button>
             </div>
           )}
+          {visibleAnnouncements.map((ann) => {
+            const toneBox =
+              ann.tone === 'warning'
+                ? 'bg-[#FFF8EB] border-[#E9A426] text-[#7A4F00]'
+                : ann.tone === 'success'
+                  ? 'bg-[#ECFDF5] border-[#0E6B5C]/40 text-[#0A4F43]'
+                  : 'bg-[#EEF6F4] border-[#0E6B5C]/30 text-[#122622]';
+            const ToneIcon =
+              ann.tone === 'warning'
+                ? AlertTriangle
+                : ann.tone === 'success'
+                  ? CheckCircle2
+                  : Info;
+            return (
+              <div
+                key={ann.id}
+                role="status"
+                data-testid="merchant-announcement-banner"
+                className={`rounded-[16px] border px-4 py-3.5 flex items-start justify-between gap-3 text-xs sm:text-sm ${toneBox}`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <ToneIcon className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="min-w-0 space-y-0.5">
+                    <div data-no-translate="true" className="font-bold break-words">
+                      {ann.title}
+                    </div>
+                    <p data-no-translate="true" className="opacity-95 break-words">
+                      {ann.message}
+                    </p>
+                    {ann.ctaLabel && ann.ctaUrl && (
+                      <div className="pt-1">
+                        <a
+                          href={ann.ctaUrl}
+                          target={/^https?:\/\//i.test(ann.ctaUrl) ? '_blank' : undefined}
+                          rel={/^https?:\/\//i.test(ann.ctaUrl) ? 'noopener noreferrer' : undefined}
+                          className="inline-flex items-center gap-1 font-bold underline"
+                        >
+                          <span data-no-translate="true">{ann.ctaLabel}</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleDismissAnnouncement(ann.id)}
+                  aria-label={tr('ঘোষণা বন্ধ করুন', 'Dismiss announcement')}
+                  className="min-h-[32px] min-w-[32px] rounded-lg hover:bg-black/5 flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            );
+          })}
           <PWAInstallBanner portal="merchant" brandName={branding.brandName} />
           {activeTab === 'dashboard' && (
             <div className="space-y-6">

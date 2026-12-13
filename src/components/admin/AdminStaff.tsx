@@ -91,6 +91,11 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
     getPresetPermissions('support')
   );
   const [submittingInvite, setSubmittingInvite] = useState(false);
+  const [inviteFieldErrors, setInviteFieldErrors] = useState<{
+    name?: string;
+    email?: string;
+    form?: string;
+  }>({});
 
   // Created/Resent invite link popup
   const [generatedLink, setGeneratedLink] = useState<{
@@ -150,17 +155,22 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
 
   const handleSubmitInvite = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingInvite) return;
     const cleanName = inviteName.trim();
     const cleanEmail = inviteEmail.trim().toLowerCase();
+    const nextErrors: { name?: string; email?: string } = {};
     if (cleanName.length < 2) {
-      onShowToast('স্টাফের নাম লিখুন।', 'error');
-      return;
+      nextErrors.name = 'স্টাফের নাম কমপক্ষে ২ অক্ষরের হতে হবে।';
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      onShowToast('সঠিক ইমেইল ঠিকানা লিখুন।', 'error');
+      nextErrors.email = 'সঠিক ইমেইল ঠিকানা লিখুন।';
+    }
+    if (Object.keys(nextErrors).length > 0) {
+      setInviteFieldErrors(nextErrors);
       return;
     }
 
+    setInviteFieldErrors({});
     setSubmittingInvite(true);
     try {
       const res = await inviteAdminStaffApi({
@@ -184,7 +194,9 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
       onShowToast(res.message, 'success');
       await loadStaff();
     } catch (err) {
-      onShowToast(err instanceof Error ? err.message : 'আমন্ত্রণ তৈরি করা যায়নি।', 'error');
+      const msg = err instanceof Error ? err.message : 'আমন্ত্রণ তৈরি করা যায়নি।';
+      setInviteFieldErrors({ form: msg });
+      onShowToast(msg, 'error');
     } finally {
       setSubmittingInvite(false);
     }
@@ -197,7 +209,7 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
   };
 
   const handleSavePermissions = async () => {
-    if (!editingStaff) return;
+    if (savingPerms || !editingStaff) return;
     setSavingPerms(true);
     try {
       const res = await updateAdminStaffPermissionsApi(editingStaff.id, {
@@ -579,10 +591,18 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                     type="text"
                     required
                     value={inviteName}
-                    onChange={(e) => setInviteName(e.target.value)}
+                    onChange={(e) => {
+                      setInviteName(e.target.value);
+                      setInviteFieldErrors((prev) => ({ ...prev, name: undefined }));
+                    }}
                     placeholder="যেমন: তানভীর আহমেদ"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C7] bg-[#FAF6F0]/40 text-sm focus:outline-none focus:border-[#0E6B5C]"
                   />
+                  {inviteFieldErrors.name && (
+                    <p role="alert" className="text-xs font-medium text-[#B42318] mt-1">
+                      {inviteFieldErrors.name}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-[#122622] mb-1.5">
@@ -592,12 +612,28 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                     type="email"
                     required
                     value={inviteEmail}
-                    onChange={(e) => setInviteEmail(e.target.value)}
+                    onChange={(e) => {
+                      setInviteEmail(e.target.value);
+                      setInviteFieldErrors((prev) => ({ ...prev, email: undefined }));
+                    }}
                     placeholder="staff@example.com"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C7] bg-[#FAF6F0]/40 text-sm focus:outline-none focus:border-[#0E6B5C]"
                   />
+                  {inviteFieldErrors.email && (
+                    <p role="alert" className="text-xs font-medium text-[#B42318] mt-1">
+                      {inviteFieldErrors.email}
+                    </p>
+                  )}
                 </div>
               </div>
+              {inviteFieldErrors.form && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3.5 py-2.5 text-xs font-medium text-[#9B1C1C]"
+                >
+                  {inviteFieldErrors.form}
+                </div>
+              )}
 
               <div>
                 <div className="text-xs font-semibold text-[#122622] mb-2">ভূমিকার ধরন</div>

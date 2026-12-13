@@ -83,7 +83,11 @@ function UsageBar({
   );
 }
 
-export function AdminProviders() {
+interface AdminProvidersProps {
+  onShowToast?: (msg: string, type?: 'success' | 'error') => void;
+}
+
+export function AdminProviders({ onShowToast }: AdminProvidersProps = {}) {
   const { tr, formatDateTime } = usePreferences();
   const { isOnline, getBlockedMessage } = useOffline();
 
@@ -251,9 +255,32 @@ export function AdminProviders() {
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creating) return;
     setCreateError(null);
     if (!isOnline) {
-      setCreateError(getBlockedMessage());
+      const msg = getBlockedMessage();
+      setCreateError(msg);
+      onShowToast?.(msg, 'error');
+      return;
+    }
+    if (cBrandName.trim().length < 2) {
+      const msg = 'ব্র্যান্ডের নাম কমপক্ষে ২ অক্ষরের হতে হবে।';
+      setCreateError(msg);
+      return;
+    }
+    if (!cBoundDomain.trim() || !cBoundDomain.trim().includes('.')) {
+      const msg = 'সঠিক ডোমেইন নাম লিখুন (যেমন: sms.example.com)।';
+      setCreateError(msg);
+      return;
+    }
+    if (!cIsLifetime && !cExpiryDate) {
+      const msg = 'লাইসেন্সের মেয়াদের তারিখ নির্বাচন করুন অথবা লাইফটাইম চালু করুন।';
+      setCreateError(msg);
+      return;
+    }
+    if (cPricePaidBdt.trim() && (Number.isNaN(Number(cPricePaidBdt)) || Number(cPricePaidBdt) < 0)) {
+      const msg = 'সঠিক পরিশোধিত টাকার পরিমাণ দিন।';
+      setCreateError(msg);
       return;
     }
     setCreating(true);
@@ -277,9 +304,12 @@ export function AdminProviders() {
       });
       setCreateOpen(false);
       setCreatedResult(res);
+      onShowToast?.(`"${cBrandName.trim()}" প্রোভাইডার তৈরি হয়েছে।`, 'success');
       await loadProviders();
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : 'প্রোভাইডার তৈরি করা যায়নি।');
+      const msg = err instanceof Error ? err.message : 'প্রোভাইডার তৈরি করা যায়নি।';
+      setCreateError(msg);
+      onShowToast?.(msg, 'error');
     } finally {
       setCreating(false);
     }
@@ -317,9 +347,26 @@ export function AdminProviders() {
 
   const handleDetailActionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedRow || !actionMode) return;
+    if (actionBusy || !selectedRow || !actionMode) return;
     if (!isOnline) {
-      setActionFeedback({ type: 'err', text: getBlockedMessage() });
+      const msg = getBlockedMessage();
+      setActionFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
+      return;
+    }
+    if (actionMode === 'payment' && (!Number.isFinite(Number(pAmount)) || Number(pAmount) <= 0)) {
+      const msg = 'সঠিক পেমেন্ট পরিমাণ লিখুন (০-এর বেশি)।';
+      setActionFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
+      return;
+    }
+    if (
+      (actionMode === 'suspend' || actionMode === 'reset_binding' || actionMode === 'soft_delete') &&
+      mReason.trim().length < 3
+    ) {
+      const msg = 'এই কাজের জন্য কারণ লেখা বাধ্যতামূলক (কমপক্ষে ৩ অক্ষর)।';
+      setActionFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
       return;
     }
     setActionBusy(true);
@@ -359,64 +406,66 @@ export function AdminProviders() {
         msg = await softDeleteProviderApi(tid, mReason.trim(), mConfirmText.trim());
       }
       setActionFeedback({ type: 'ok', text: msg });
+      onShowToast?.(msg || 'আপডেট সম্পন্ন হয়েছে।', 'success');
       setActionMode(null);
       await loadProviders();
     } catch (err) {
-      setActionFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'কাজটি সম্পন্ন করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'কাজটি সম্পন্ন করা যায়নি।';
+      setActionFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setActionBusy(false);
     }
   };
 
   const handleRestore = async (tid: string) => {
+    if (actionBusy) return;
     setActionBusy(true);
     setActionFeedback(null);
     try {
       const msg = await restoreProviderApi(tid);
       setActionFeedback({ type: 'ok', text: msg });
+      onShowToast?.(msg, 'success');
       await loadProviders();
     } catch (err) {
-      setActionFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'পুনরুদ্ধার করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'পুনরুদ্ধার করা যায়নি।';
+      setActionFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setActionBusy(false);
     }
   };
 
   const handlePurge = async (tid: string) => {
+    if (actionBusy) return;
     setActionBusy(true);
     setActionFeedback(null);
     try {
       const msg = await purgeProviderApi(tid);
       setActionFeedback({ type: 'ok', text: msg });
+      onShowToast?.(msg, 'success');
       setSelectedTenantId(null);
       await loadProviders();
     } catch (err) {
-      setActionFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'মুছে ফেলা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'মুছে ফেলা যায়নি।';
+      setActionFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setActionBusy(false);
     }
   };
 
   const handleInspect = async (tid: string) => {
+    if (inspecting) return;
     setInspecting(true);
     setActionFeedback(null);
     try {
       const data = await inspectProviderDiagnosticsApi(tid);
       setInspectionResult(data);
     } catch (err) {
-      setActionFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'ডায়াগনস্টিকস লোড করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'ডায়াগনস্টিকস লোড করা যায়নি।';
+      setActionFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setInspecting(false);
     }
@@ -425,12 +474,13 @@ export function AdminProviders() {
   const handleExport = async (tid: string, slug: string) => {
     try {
       await exportProviderMetadataApi(tid, slug);
-      setActionFeedback({ type: 'ok', text: tr('টেন্যান্ট মেটাডাটা JSON ডাউনলোড হয়েছে।', 'Tenant metadata JSON downloaded.') });
+      const msg = tr('টেন্যান্ট মেটাডাটা JSON ডাউনলোড হয়েছে।', 'Tenant metadata JSON downloaded.');
+      setActionFeedback({ type: 'ok', text: msg });
+      onShowToast?.(msg, 'success');
     } catch (err) {
-      setActionFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'এক্সপোর্ট করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'এক্সপোর্ট করা যায়নি।';
+      setActionFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     }
   };
 

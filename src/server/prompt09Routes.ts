@@ -55,6 +55,7 @@ import {
   setTenantSettingDoc,
 } from './prompt13Routes';
 import { evaluateTenantBoundary, normalizeTenantId } from '../utils/prompt13Rules';
+import { validateCouponInput } from '../utils/adminTabHelpers';
 
 const STAFF_INVITE_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
 
@@ -1484,17 +1485,74 @@ export function registerPrompt09Routes(params: {
   });
 
   // ---------------------------------------------------------------------------
-  // 5. AUDITED PLAN EDITING (/api/admin/plans/:planId)
+  // 5. AUDITED PLAN CRUD (/api/admin/plans & /api/admin/plans/:planId)
   // ---------------------------------------------------------------------------
+  app.post('/api/admin/plans', async (req, res) => {
+    const actor = await authGate(req, res, { permission: 'managePlans' });
+    if (!actor) return;
+
+    const requestedId = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+    const planId = /^[a-zA-Z0-9_-]{1,64}$/.test(requestedId)
+      ? requestedId
+      : randomDocId('plan');
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 60) : '';
+    const smsCount = Math.floor(Number(req.body?.smsCount || 0));
+    const priceBdt = Math.floor(Number(req.body?.priceBdt || 0));
+    const isPopular = Boolean(req.body?.isPopular);
+    const isActive = req.body?.isActive === undefined ? true : Boolean(req.body?.isActive);
+    const sortOrder = Math.max(1, Math.min(100, Math.floor(Number(req.body?.sortOrder || 1))));
+
+    if (!name || smsCount <= 0 || priceBdt <= 0) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_PLAN', message: 'প্ল্যানের নাম, SMS সংখ্যা ও মূল্য সঠিকভাবে লিখুন।' });
+      return;
+    }
+
+    try {
+      const { db } = await getBackendService();
+      const ref = doc(db, 'plans', planId);
+      await setDoc(ref, {
+        id: planId,
+        tenantId: actor.tenantId,
+        name,
+        smsCount,
+        priceBdt,
+        isPopular,
+        isActive,
+        sortOrder,
+        updatedAt: serverTimestamp(),
+      });
+
+      await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
+        category: 'plans',
+        action: 'plan_created',
+        detailBn: `"${name}" নতুন প্ল্যান তৈরি করা হয়েছে (${smsCount} SMS, ৳${priceBdt})।`,
+        targetId: planId,
+        targetLabel: name,
+        beforeValue: null,
+        afterValue: `${name} · ${smsCount} SMS · ৳${priceBdt}`,
+        actorRole: actor.isOwner ? 'owner' : 'staff',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
+      });
+
+      res.status(201).json({ ok: true, id: planId, message: `"${name}" নতুন প্ল্যান তৈরি হয়েছে।` });
+    } catch {
+      res.status(500).json({ ok: false, errorCode: 'PLAN_CREATE_FAILED', message: 'নতুন প্ল্যান তৈরি করা যায়নি।' });
+    }
+  });
+
   app.post('/api/admin/plans/:planId', async (req, res) => {
     const actor = await authGate(req, res, { permission: 'managePlans' });
     if (!actor) return;
 
     const planId = String(req.params.planId || '').trim();
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 60) : '';
     const smsCount = Math.floor(Number(req.body?.smsCount || 0));
     const priceBdt = Math.floor(Number(req.body?.priceBdt || 0));
     const isPopular = Boolean(req.body?.isPopular);
+    const hasIsActive = typeof req.body?.isActive === 'boolean';
 
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(planId) || !name || smsCount <= 0 || priceBdt <= 0) {
       res.status(400).json({ ok: false, errorCode: 'INVALID_PLAN', message: 'প্ল্যানের নাম, SMS সংখ্যা ও মূল্য সঠিকভাবে লিখুন।' });
@@ -1517,6 +1575,12 @@ export function registerPrompt09Routes(params: {
         return;
       }
 
+      const nextActive = hasIsActive
+        ? Boolean(req.body.isActive)
+        : prev && typeof prev.isActive === 'boolean'
+          ? prev.isActive
+          : true;
+
       await setDoc(
         ref,
         {
@@ -1526,7 +1590,13 @@ export function registerPrompt09Routes(params: {
           smsCount,
           priceBdt,
           isPopular,
-          sortOrder: prev && typeof prev.sortOrder === 'number' ? prev.sortOrder : 1,
+          isActive: nextActive,
+          sortOrder:
+            typeof req.body?.sortOrder === 'number' && Number.isFinite(req.body.sortOrder)
+              ? Math.max(1, Math.min(100, Math.floor(req.body.sortOrder)))
+              : prev && typeof prev.sortOrder === 'number'
+                ? prev.sortOrder
+                : 1,
           updatedAt: serverTimestamp(),
         },
         { merge: true }
@@ -1536,11 +1606,11 @@ export function registerPrompt09Routes(params: {
         tenantId: actor.tenantId,
         category: 'plans',
         action: 'plan_updated',
-        detailBn: `"${name}" প্ল্যান আপডেট করা হয়েছে (${smsCount} SMS, ৳${priceBdt})।`,
+        detailBn: `"${name}" প্ল্যান আপডেট করা হয়েছে (${smsCount} SMS, ৳${priceBdt}, ${nextActive ? 'সক্রিয়' : 'নিষ্ক্রিয়'})।`,
         targetId: planId,
         targetLabel: name,
         beforeValue: prev ? `${String(prev.name || '')} · ${Number(prev.smsCount || 0)} SMS · ৳${Number(prev.priceBdt || 0)}` : null,
-        afterValue: `${name} · ${smsCount} SMS · ৳${priceBdt}`,
+        afterValue: `${name} · ${smsCount} SMS · ৳${priceBdt} · ${nextActive ? 'সক্রিয়' : 'নিষ্ক্রিয়'}`,
         actorRole: actor.isOwner ? 'owner' : 'staff',
         adminUid: actor.uid,
         adminName: actor.name,
@@ -1550,6 +1620,284 @@ export function registerPrompt09Routes(params: {
       res.json({ ok: true, message: `"${name}" প্ল্যান সংরক্ষিত হয়েছে।` });
     } catch {
       res.status(500).json({ ok: false, errorCode: 'PLAN_SAVE_FAILED', message: 'প্ল্যান সংরক্ষণ করা যায়নি।' });
+    }
+  });
+
+  app.delete('/api/admin/plans/:planId', async (req, res) => {
+    const actor = await authGate(req, res, { permission: 'managePlans' });
+    if (!actor) return;
+
+    const planId = String(req.params.planId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(planId)) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_PLAN_ID', message: 'সঠিক প্ল্যান আইডি পাওয়া যায়নি।' });
+      return;
+    }
+
+    try {
+      const { db } = await getBackendService();
+      const ref = doc(db, 'plans', planId);
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        res.status(404).json({ ok: false, errorCode: 'PLAN_NOT_FOUND', message: 'প্ল্যানটি পাওয়া যায়নি।' });
+        return;
+      }
+      const prev = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, prev.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `plans/${planId}`,
+          targetTenantId: normalizeTenantId(prev.tenantId),
+        });
+        return;
+      }
+
+      await deleteDoc(ref);
+
+      await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
+        category: 'plans',
+        action: 'plan_deleted',
+        detailBn: `"${String(prev.name || planId)}" প্ল্যান মুছে ফেলা হয়েছে।`,
+        targetId: planId,
+        targetLabel: String(prev.name || planId),
+        beforeValue: `${String(prev.name || '')} · ${Number(prev.smsCount || 0)} SMS · ৳${Number(prev.priceBdt || 0)}`,
+        afterValue: 'deleted',
+        actorRole: actor.isOwner ? 'owner' : 'staff',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
+      });
+
+      res.json({ ok: true, message: `"${String(prev.name || planId)}" প্ল্যান মুছে ফেলা হয়েছে।` });
+    } catch {
+      res.status(500).json({ ok: false, errorCode: 'PLAN_DELETE_FAILED', message: 'প্ল্যান মুছে ফেলা যায়নি।' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 5B. COUPONS CRUD (/api/admin/coupons)
+  // ---------------------------------------------------------------------------
+  app.get('/api/admin/coupons', async (req, res) => {
+    const actor = await authGate(req, res, { permission: 'manageCoupons' });
+    if (!actor) return;
+
+    try {
+      const { db } = await getBackendService();
+      const q = actor.tenantId
+        ? query(collection(db, 'coupons'), where('tenantId', '==', actor.tenantId), limit(200))
+        : query(collection(db, 'coupons'), limit(200));
+      const snap = await getDocs(q);
+      const items = snap.docs
+        .map((d): Record<string, unknown> => ({ id: d.id, ...(d.data() as Record<string, unknown>) }))
+        .filter((item) => evaluateTenantBoundary(actor.tenantId, item.tenantId).allowed);
+      res.json({ ok: true, items });
+    } catch {
+      res.status(500).json({ ok: false, errorCode: 'COUPON_LIST_FAILED', message: 'কুপন তালিকা লোড করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/admin/coupons', async (req, res) => {
+    const actor = await authGate(req, res, { permission: 'manageCoupons' });
+    if (!actor) return;
+
+    const discountType = req.body?.discountType === 'flat' ? 'flat' : 'percent';
+    const discountValue = Number(req.body?.discountValue);
+    const maxUsesRaw = req.body?.maxUses;
+    const maxUses =
+      maxUsesRaw === null || maxUsesRaw === undefined || String(maxUsesRaw).trim() === ''
+        ? null
+        : Math.floor(Number(maxUsesRaw));
+    const expiresAt =
+      typeof req.body?.expiresAt === 'string' && req.body.expiresAt.trim()
+        ? req.body.expiresAt.trim()
+        : null;
+    const note =
+      typeof req.body?.note === 'string' && req.body.note.trim()
+        ? req.body.note.trim().slice(0, 120)
+        : null;
+    const isActive = req.body?.isActive === undefined ? true : Boolean(req.body.isActive);
+
+    const check = validateCouponInput({
+      code: String(req.body?.code || ''),
+      discountType,
+      discountValue,
+      maxUses,
+      expiresAt,
+    });
+    if (!check.ok) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_COUPON', message: check.errorBn });
+      return;
+    }
+
+    const couponId = actor.tenantId
+      ? `cpn_${actor.tenantId}_${check.normalizedCode.toLowerCase()}`
+      : `cpn_${check.normalizedCode.toLowerCase()}`;
+
+    try {
+      const { db } = await getBackendService();
+      const ref = doc(db, 'coupons', couponId);
+      const existing = await getDoc(ref);
+      if (existing.exists()) {
+        res.status(409).json({
+          ok: false,
+          errorCode: 'COUPON_EXISTS',
+          message: `"${check.normalizedCode}" কোডটি আগেই তৈরি করা আছে। অন্য কোড দিন।`,
+        });
+        return;
+      }
+
+      await setDoc(ref, {
+        id: couponId,
+        tenantId: actor.tenantId,
+        code: check.normalizedCode,
+        discountType,
+        discountValue,
+        maxUses,
+        usedCount: 0,
+        expiresAt,
+        isActive,
+        note,
+        createdBy: actor.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
+        category: 'plans',
+        action: 'coupon_created',
+        detailBn: `"${check.normalizedCode}" কুপন তৈরি করা হয়েছে (${discountType === 'percent' ? `${discountValue}%` : `৳${discountValue}`})।`,
+        targetId: couponId,
+        targetLabel: check.normalizedCode,
+        beforeValue: null,
+        afterValue: `${check.normalizedCode} · ${discountType} ${discountValue}`,
+        actorRole: actor.isOwner ? 'owner' : 'staff',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
+      });
+
+      res.status(201).json({ ok: true, id: couponId, message: `"${check.normalizedCode}" কুপন তৈরি হয়েছে।` });
+    } catch {
+      res.status(500).json({ ok: false, errorCode: 'COUPON_CREATE_FAILED', message: 'কুপন তৈরি করা যায়নি।' });
+    }
+  });
+
+  app.patch('/api/admin/coupons/:couponId', async (req, res) => {
+    const actor = await authGate(req, res, { permission: 'manageCoupons' });
+    if (!actor) return;
+
+    const couponId = String(req.params.couponId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(couponId) || typeof req.body?.isActive !== 'boolean') {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_COUPON_PATCH', message: 'সঠিক তথ্য দিন।' });
+      return;
+    }
+
+    try {
+      const { db } = await getBackendService();
+      const ref = doc(db, 'coupons', couponId);
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        res.status(404).json({ ok: false, errorCode: 'COUPON_NOT_FOUND', message: 'কুপনটি পাওয়া যায়নি।' });
+        return;
+      }
+      const prev = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, prev.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `coupons/${couponId}`,
+          targetTenantId: normalizeTenantId(prev.tenantId),
+        });
+        return;
+      }
+
+      const nextActive = Boolean(req.body.isActive);
+      await updateDoc(ref, {
+        isActive: nextActive,
+        updatedAt: serverTimestamp(),
+      });
+
+      await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
+        category: 'plans',
+        action: nextActive ? 'coupon_activated' : 'coupon_deactivated',
+        detailBn: `"${String(prev.code || couponId)}" কুপন ${nextActive ? 'সক্রিয়' : 'নিষ্ক্রিয়'} করা হয়েছে।`,
+        targetId: couponId,
+        targetLabel: String(prev.code || couponId),
+        beforeValue: prev.isActive ? 'সক্রিয়' : 'নিষ্ক্রিয়',
+        afterValue: nextActive ? 'সক্রিয়' : 'নিষ্ক্রিয়',
+        actorRole: actor.isOwner ? 'owner' : 'staff',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
+      });
+
+      res.json({
+        ok: true,
+        isActive: nextActive,
+        message: nextActive
+          ? `"${String(prev.code || couponId)}" কুপন সক্রিয় হয়েছে।`
+          : `"${String(prev.code || couponId)}" কুপন নিষ্ক্রিয় হয়েছে।`,
+      });
+    } catch {
+      res.status(500).json({ ok: false, errorCode: 'COUPON_UPDATE_FAILED', message: 'কুপন আপডেট করা যায়নি।' });
+    }
+  });
+
+  app.delete('/api/admin/coupons/:couponId', async (req, res) => {
+    const actor = await authGate(req, res, { permission: 'manageCoupons' });
+    if (!actor) return;
+
+    const couponId = String(req.params.couponId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(couponId)) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_COUPON_ID', message: 'সঠিক কুপন আইডি দিন।' });
+      return;
+    }
+
+    try {
+      const { db } = await getBackendService();
+      const ref = doc(db, 'coupons', couponId);
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        res.status(404).json({ ok: false, errorCode: 'COUPON_NOT_FOUND', message: 'কুপনটি পাওয়া যায়নি।' });
+        return;
+      }
+      const prev = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, prev.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `coupons/${couponId}`,
+          targetTenantId: normalizeTenantId(prev.tenantId),
+        });
+        return;
+      }
+
+      await deleteDoc(ref);
+
+      await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
+        category: 'plans',
+        action: 'coupon_deleted',
+        detailBn: `"${String(prev.code || couponId)}" কুপন মুছে ফেলা হয়েছে।`,
+        targetId: couponId,
+        targetLabel: String(prev.code || couponId),
+        beforeValue: String(prev.code || couponId),
+        afterValue: 'deleted',
+        actorRole: actor.isOwner ? 'owner' : 'staff',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
+      });
+
+      res.json({ ok: true, message: `"${String(prev.code || couponId)}" কুপন মুছে ফেলা হয়েছে।` });
+    } catch {
+      res.status(500).json({ ok: false, errorCode: 'COUPON_DELETE_FAILED', message: 'কুপন মুছে ফেলা যায়নি।' });
     }
   });
 

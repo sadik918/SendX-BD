@@ -16,17 +16,24 @@ import {
 } from '../../services/firestoreService';
 import type {
   AdminActorSession,
+  GatewayDeviceRecord,
   OwnerAlertRecord,
   OwnerAlertRuleSettings,
   OwnerAlertTargetTab,
 } from '../../types/models';
+import {
+  buildLiveGatewayOfflineAlert,
+  LIVE_GATEWAY_OFFLINE_ALERT_ID,
+} from '../../utils/adminTabHelpers';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 
 interface AdminAlertsProps {
   actorSession?: AdminActorSession;
   alerts: OwnerAlertRecord[];
   rules: OwnerAlertRuleSettings;
+  gatewayDevices?: GatewayDeviceRecord[];
   onNavigateTab: (tab: OwnerAlertTargetTab) => void;
+  onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 const TARGET_TAB_LABELS: Record<OwnerAlertTargetTab, string> = {
@@ -42,7 +49,14 @@ const TARGET_TAB_LABELS: Record<OwnerAlertTargetTab, string> = {
   customers: 'গ্রাহক তালিকা দেখুন',
 };
 
-export function AdminAlerts({ actorSession, alerts, rules, onNavigateTab }: AdminAlertsProps) {
+export function AdminAlerts({
+  actorSession,
+  alerts,
+  rules,
+  gatewayDevices = [],
+  onNavigateTab,
+  onShowToast,
+}: AdminAlertsProps) {
   const isOwner = actorSession ? actorSession.isOwner : true;
   const [subTab, setSubTab] = useState<'active' | 'resolved' | 'rules'>('active');
   const [evaluating, setEvaluating] = useState(false);
@@ -60,34 +74,50 @@ export function AdminAlerts({ actorSession, alerts, rules, onNavigateTab }: Admi
     setLicenceDays(String(rules.licenceExpiryWarningDays));
   }, [rules]);
 
-  const activeAlerts = alerts.filter((a) => a.status === 'active');
+  const liveGatewayAlert = buildLiveGatewayOfflineAlert(gatewayDevices, alerts);
+  const activeAlerts = [
+    ...(liveGatewayAlert ? [liveGatewayAlert] : []),
+    ...alerts.filter((a) => a.status === 'active'),
+  ];
   const resolvedAlerts = alerts.filter((a) => a.status === 'resolved');
-  const unreadCount = activeAlerts.filter((a) => !a.isRead).length;
+  const persistableUnreadCount = alerts.filter((a) => a.status === 'active' && !a.isRead).length;
 
   const handleEvaluateNow = async () => {
+    if (evaluating) return;
     setEvaluating(true);
     setFeedback(null);
     try {
       await evaluateOwnerAlertsApi();
-      setFeedback({ type: 'ok', text: 'সর্বশেষ সিস্টেম অবস্থা যাচাই সম্পন্ন হয়েছে।' });
-    } catch {
-      setFeedback({ type: 'err', text: 'অ্যালার্ট যাচাই করতে সমস্যা হয়েছে।' });
+      const okMsg = 'সর্বশেষ সিস্টেম অবস্থা যাচাই সম্পন্ন হয়েছে।';
+      setFeedback({ type: 'ok', text: okMsg });
+      onShowToast?.(okMsg, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'অ্যালার্ট যাচাই করতে সমস্যা হয়েছে।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setEvaluating(false);
     }
   };
 
   const handleMarkAllRead = async () => {
+    if (markingAll) return;
     setMarkingAll(true);
     try {
       await markAllOwnerAlertsReadApi();
+      onShowToast?.('সব অ্যালার্ট পঠিত হিসেবে চিহ্নিত হয়েছে।', 'success');
+    } catch (err) {
+      onShowToast?.(
+        err instanceof Error ? err.message : 'অ্যালার্ট আপডেট করা যায়নি।',
+        'error'
+      );
     } finally {
       setMarkingAll(false);
     }
   };
 
   const handleOpenAlertTarget = async (alert: OwnerAlertRecord) => {
-    if (!alert.isRead) {
+    if (!alert.isRead && alert.id !== LIVE_GATEWAY_OFFLINE_ALERT_ID) {
       void markOwnerAlertReadApi(alert.id).catch(() => {});
     }
     onNavigateTab(alert.targetTab);
@@ -95,6 +125,7 @@ export function AdminAlerts({ actorSession, alerts, rules, onNavigateTab }: Admi
 
   const handleSaveRules = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingRules) return;
     setSavingRules(true);
     setFeedback(null);
     try {
@@ -104,11 +135,11 @@ export function AdminAlerts({ actorSession, alerts, rules, onNavigateTab }: Admi
         licenceExpiryWarningDays: Math.max(1, Math.floor(Number(licenceDays) || 7)),
       });
       setFeedback({ type: 'ok', text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'নিয়ম সংরক্ষণ করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'নিয়ম সংরক্ষণ করা যায়নি।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSavingRules(false);
     }
@@ -120,7 +151,7 @@ export function AdminAlerts({ actorSession, alerts, rules, onNavigateTab }: Admi
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">সিস্টেম অ্যালার্ট</h1>
 
         <div className="flex flex-wrap items-center gap-2">
-          {unreadCount > 0 && (
+          {persistableUnreadCount > 0 && (
             <button
               type="button"
               disabled={markingAll}
@@ -128,7 +159,7 @@ export function AdminAlerts({ actorSession, alerts, rules, onNavigateTab }: Admi
               className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#DFD8CC] bg-white text-xs font-semibold text-[#122622] inline-flex items-center gap-1.5 cursor-pointer"
             >
               <CheckCheck className="w-4 h-4 brand-text" />
-              সব পঠিত ({formatNumber(unreadCount)})
+              সব পঠিত ({formatNumber(persistableUnreadCount)})
             </button>
           )}
           <button
@@ -247,7 +278,9 @@ export function AdminAlerts({ actorSession, alerts, rules, onNavigateTab }: Admi
                         </div>
                         <p className="text-sm text-[#2A3A35] leading-relaxed">{alert.messageBn}</p>
                         <div className="text-xs text-[#6B7A75] tabular-nums">
-                          সর্বশেষ আপডেট: {formatDateTime(alert.updatedAt || alert.createdAt)}
+                          {alert.id === LIVE_GATEWAY_OFFLINE_ALERT_ID
+                            ? 'লাইভ অবস্থা · গেটওয়ে ফোন অনলাইন হলে স্বয়ংক্রিয়ভাবে সমাধান হবে'
+                            : `সর্বশেষ আপডেট: ${formatDateTime(alert.updatedAt || alert.createdAt)}`}
                         </div>
                       </div>
                     </div>

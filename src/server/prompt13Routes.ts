@@ -2403,6 +2403,10 @@ export function registerPrompt13Routes(params: {
 
     const contactPhone =
       typeof req.body?.contactPhone === 'string' ? req.body.contactPhone.trim().slice(0, 40) : '';
+    const contactWhatsapp =
+      typeof req.body?.contactWhatsapp === 'string'
+        ? req.body.contactWhatsapp.trim().slice(0, 40)
+        : '';
     const contactEmail =
       typeof req.body?.contactEmail === 'string' ? req.body.contactEmail.trim().slice(0, 120) : '';
     const contactAddress =
@@ -2414,6 +2418,7 @@ export function registerPrompt13Routes(params: {
       const { db } = await getBackendService();
       await setTenantSettingDoc(db, actor.tenantId, 'public', {
         contactPhone,
+        contactWhatsapp,
         contactEmail,
         contactAddress,
       });

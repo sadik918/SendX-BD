@@ -42,11 +42,15 @@ import type {
   AdminAuditCategory,
   AdminAuditRecord,
   AdminStaffRecord,
+  AnnouncementRecord,
+  AnnouncementTone,
   ApiKeyRecord,
   BrandingSettings,
   CampaignRecord,
   ContactGroupRecord,
   ContactRecord,
+  CouponDiscountType,
+  CouponRecord,
   CustomerAbuseLimitRecord,
   CustomerNotificationRecord,
   CustomerWebhookConfig,
@@ -111,7 +115,13 @@ import {
   validateBdPhone,
 } from '../utils/smsUtils';
 
-import { apiFetch } from '../config/apiConfig';
+import { apiFetch, ApiUnavailableError } from '../config/apiConfig';
+import {
+  buildPairingApiErrorPresentation,
+  normalizeCouponCode,
+  validateCouponInput,
+  type PairingErrorPresentation,
+} from '../utils/adminTabHelpers';
 import {
   getActiveTenantRequestContext,
   getTenantRequestHeaders,
@@ -530,7 +540,14 @@ export function subscribePublicSettings(
     targetRef,
     (snap) => {
       if (snap.exists()) {
-        onChange(snap.data() as PublicSettings);
+        const raw = snap.data() as PublicSettings;
+        onChange({
+          contactPhone: raw.contactPhone || '',
+          contactWhatsapp: raw.contactWhatsapp || '',
+          contactEmail: raw.contactEmail || '',
+          contactAddress: raw.contactAddress || '',
+          updatedAt: raw.updatedAt ?? null,
+        });
       } else {
         onChange({ ...DEFAULT_PUBLIC_SETTINGS });
       }
@@ -1159,25 +1176,45 @@ export async function saveSimAlertSettings(settings: {
 
 export async function savePublicContactSettings(settings: {
   contactPhone: string;
+  contactWhatsapp?: string;
   contactEmail: string;
   contactAddress: string;
 }): Promise<void> {
-  const token = await getAuthBearerToken();
-  const res = await tenantFetch('/api/admin/public-contact', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({
-      contactPhone: settings.contactPhone.trim().slice(0, 40),
-      contactEmail: settings.contactEmail.trim().slice(0, 120),
-      contactAddress: settings.contactAddress.trim().slice(0, 200),
-    }),
-  });
-  const data = (await res.json()) as { ok?: boolean; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'যোগাযোগের তথ্য সংরক্ষণ করা যায়নি।');
+  const payload = {
+    contactPhone: settings.contactPhone.trim().slice(0, 40),
+    contactWhatsapp: (settings.contactWhatsapp ?? '').trim().slice(0, 40),
+    contactEmail: settings.contactEmail.trim().slice(0, 120),
+    contactAddress: settings.contactAddress.trim().slice(0, 200),
+  };
+
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch('/api/admin/public-contact', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (res.ok && data.ok) {
+      return;
+    }
+    if (res.status !== 404 && res.status !== 501) {
+      throw new Error(data.message || 'যোগাযোগের তথ্য সংরক্ষণ করা যায়নি।');
+    }
+  } catch (err) {
+    // Fallback to direct Firestore settings/public write when Worker returns 501/unavailable
+    try {
+      await setDoc(doc(db, 'settings', 'public'), {
+        ...payload,
+        updatedAt: serverTimestamp(),
+      });
+      return;
+    } catch {
+      throw err instanceof Error ? err : new Error('যোগাযোগের তথ্য সংরক্ষণ করা যায়নি।');
+    }
   }
 }
 
@@ -1312,6 +1349,18 @@ export interface GeneratedPairingCodeResult {
   qrDataUrl?: string;
 }
 
+export class PairingApiError extends Error {
+  readonly presentation: PairingErrorPresentation;
+  readonly httpStatus: number | null;
+
+  constructor(presentation: PairingErrorPresentation, httpStatus: number | null = null) {
+    super(presentation.messageBn);
+    this.name = 'PairingApiError';
+    this.presentation = presentation;
+    this.httpStatus = httpStatus;
+  }
+}
+
 /**
  * Generates a single-use 6-digit pairing code (valid 10 min) on the backend API.
  * Cloudflare Worker returns { code, serverUrl, qrPayload, expiresAtMs } (no qrDataUrl);
@@ -1320,20 +1369,38 @@ export interface GeneratedPairingCodeResult {
 export async function requestPairingCode(_adminUid?: string): Promise<GeneratedPairingCodeResult> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
-    throw new Error('অ্যাডমিন লগইন সেশন পাওয়া যায়নি।');
+    throw new PairingApiError(
+      buildPairingApiErrorPresentation({
+        httpStatus: 401,
+        apiMessage: 'অ্যাডমিন লগইন সেশন পাওয়া যায়নি।',
+      }),
+      401
+    );
   }
 
-  const idToken = await currentUser.getIdToken();
-  const res = await tenantFetch('/api/admin/pairing-code', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify({}),
-  });
+  let res: Response;
+  try {
+    const idToken = await currentUser.getIdToken();
+    res = await tenantFetch('/api/admin/pairing-code', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({}),
+    });
+  } catch (err) {
+    const httpStatus = err instanceof ApiUnavailableError ? err.httpStatus : null;
+    throw new PairingApiError(
+      buildPairingApiErrorPresentation({
+        httpStatus,
+        fallbackError: err,
+      }),
+      httpStatus
+    );
+  }
 
-  const data = (await res.json()) as {
+  let data: {
     code?: string;
     pairingToken?: string;
     expiresAtMs?: number;
@@ -1341,7 +1408,21 @@ export async function requestPairingCode(_adminUid?: string): Promise<GeneratedP
     qrPayload?: string;
     qrDataUrl?: string;
     message?: string;
-  };
+    messageBn?: string;
+    error?: string;
+    errorCode?: string;
+  } = {};
+  try {
+    data = (await res.json()) as typeof data;
+  } catch (err) {
+    throw new PairingApiError(
+      buildPairingApiErrorPresentation({
+        httpStatus: res.status || null,
+        fallbackError: err,
+      }),
+      res.status || null
+    );
+  }
 
   const serverUrl = typeof data.serverUrl === 'string' ? data.serverUrl.trim() : '';
   const code = typeof data.code === 'string' ? data.code.trim() : '';
@@ -1354,7 +1435,15 @@ export async function requestPairingCode(_adminUid?: string): Promise<GeneratedP
         : '';
 
   if (!res.ok || !code || !expiresAtMs || !serverUrl || !qrPayload) {
-    throw new Error(data.message || 'পেয়ারিং কোড তৈরি করতে সমস্যা হয়েছে।');
+    throw new PairingApiError(
+      buildPairingApiErrorPresentation({
+        httpStatus: res.status || null,
+        apiMessage: data.messageBn || data.message || null,
+        apiError: data.error || null,
+        errorCode: data.errorCode || null,
+      }),
+      res.status || null
+    );
   }
 
   return {
@@ -3916,22 +4005,464 @@ export async function adminToggleCustomerStatusApi(
 
 export async function adminSavePlanApi(
   planId: string,
-  payload: { name: string; smsCount: number; priceBdt: number; isPopular: boolean; sortOrder?: number }
-): Promise<{ message: string }> {
-  const token = await getAuthBearerToken();
-  const res = await tenantFetch(`/api/admin/plans/${encodeURIComponent(planId)}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as { ok?: boolean; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'প্ল্যান সংরক্ষণ করা যায়নি।');
+  payload: {
+    name: string;
+    smsCount: number;
+    priceBdt: number;
+    isPopular: boolean;
+    isActive?: boolean;
+    sortOrder?: number;
   }
-  return { message: data.message || 'প্ল্যান আপডেট হয়েছে।' };
+): Promise<{ message: string }> {
+  const cleanName = payload.name.trim().slice(0, 60);
+  const smsCount = Math.floor(payload.smsCount);
+  const priceBdt = Math.floor(payload.priceBdt);
+  if (!cleanName || !Number.isInteger(smsCount) || smsCount <= 0 || !Number.isInteger(priceBdt) || priceBdt <= 0) {
+    throw new Error('প্ল্যানের নাম, SMS সংখ্যা ও মূল্য সঠিকভাবে লিখুন।');
+  }
+
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch(`/api/admin/plans/${encodeURIComponent(planId)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ ...payload, name: cleanName, smsCount, priceBdt }),
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (res.ok && data.ok) {
+      return { message: data.message || 'প্ল্যান আপডেট হয়েছে।' };
+    }
+    if (res.status !== 501 && res.status !== 404) {
+      throw new Error(data.message || 'প্ল্যান সংরক্ষণ করা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && err instanceof Error && !err.message.includes('501')) {
+      throw err;
+    }
+  }
+
+  // Fallback to direct Firestore SDK write when Worker route is unavailable
+  const updateBody: Record<string, unknown> = {
+    name: cleanName,
+    smsCount,
+    priceBdt,
+    isPopular: Boolean(payload.isPopular),
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof payload.sortOrder === 'number' && Number.isInteger(payload.sortOrder)) {
+    updateBody.sortOrder = payload.sortOrder;
+  }
+  if (typeof payload.isActive === 'boolean') {
+    updateBody.isActive = payload.isActive;
+  }
+  try {
+    await updateDoc(doc(db, 'plans', planId), updateBody);
+    return { message: `"${cleanName}" প্ল্যান সংরক্ষিত হয়েছে।` };
+  } catch (err) {
+    // If existing deployed rules reject isActive field on update, retry core fields
+    if (typeof payload.isActive === 'boolean') {
+      delete updateBody.isActive;
+      try {
+        await updateDoc(doc(db, 'plans', planId), updateBody);
+        return { message: `"${cleanName}" প্ল্যান সংরক্ষিত হয়েছে।` };
+      } catch {
+        // fall through to throw clean error
+      }
+    }
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore অনুমতি নেই — প্ল্যান আপডেটের জন্য firestore.rules আপডেট বা অ্যাডমিন লগইন যাচাই করুন।'
+        : 'প্ল্যান সংরক্ষণ করা যায়নি।'
+    );
+  }
+}
+
+export async function adminCreatePlanApi(payload: {
+  name: string;
+  smsCount: number;
+  priceBdt: number;
+  isPopular: boolean;
+  sortOrder: number;
+}): Promise<{ id: string; message: string }> {
+  const cleanName = payload.name.trim().slice(0, 60);
+  const smsCount = Math.floor(payload.smsCount);
+  const priceBdt = Math.floor(payload.priceBdt);
+  const sortOrder = Math.max(1, Math.min(100, Math.floor(payload.sortOrder || 1)));
+
+  if (!cleanName || !Number.isInteger(smsCount) || smsCount <= 0 || !Number.isInteger(priceBdt) || priceBdt <= 0) {
+    throw new Error('প্ল্যানের নাম, SMS সংখ্যা ও মূল্য সঠিকভাবে লিখুন।');
+  }
+
+  const planId = createRandomDocId('plan');
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch('/api/admin/plans', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        id: planId,
+        name: cleanName,
+        smsCount,
+        priceBdt,
+        isPopular: Boolean(payload.isPopular),
+        isActive: true,
+        sortOrder,
+      }),
+    });
+    const data = (await res.json()) as { ok?: boolean; id?: string; message?: string };
+    if (res.ok && data.ok) {
+      return { id: data.id || planId, message: data.message || `"${cleanName}" নতুন প্ল্যান তৈরি হয়েছে।` };
+    }
+    if (res.status !== 501 && res.status !== 404) {
+      throw new Error(data.message || 'নতুন প্ল্যান তৈরি করা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && err instanceof Error && !err.message.includes('501')) {
+      throw err;
+    }
+  }
+
+  // Fallback: direct Firestore create (matches firestore.rules isValidPlan)
+  try {
+    await setDoc(doc(db, 'plans', planId), {
+      id: planId,
+      name: cleanName,
+      smsCount,
+      priceBdt,
+      isPopular: Boolean(payload.isPopular),
+      sortOrder,
+      updatedAt: serverTimestamp(),
+    });
+    return { id: planId, message: `"${cleanName}" নতুন প্ল্যান তৈরি হয়েছে।` };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore অনুমতি নেই — নতুন প্ল্যান তৈরির জন্য অ্যাডমিন অ্যাকাউন্ট যাচাই করুন।'
+        : 'নতুন প্ল্যান তৈরি করা যায়নি।'
+    );
+  }
+}
+
+export async function adminTogglePlanActiveApi(
+  plan: PlanRecord,
+  nextActive: boolean
+): Promise<{ message: string }> {
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch(`/api/admin/plans/${encodeURIComponent(plan.id)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        name: plan.name,
+        smsCount: plan.smsCount,
+        priceBdt: plan.priceBdt,
+        isPopular: plan.isPopular,
+        isActive: nextActive,
+        sortOrder: plan.sortOrder,
+      }),
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (res.ok && data.ok) {
+      return {
+        message:
+          data.message ||
+          (nextActive ? `"${plan.name}" প্ল্যান সক্রিয় করা হয়েছে।` : `"${plan.name}" প্ল্যান নিষ্ক্রিয় করা হয়েছে।`),
+      };
+    }
+    if (res.status !== 501 && res.status !== 404) {
+      throw new Error(data.message || 'প্ল্যানের অবস্থা পরিবর্তন করা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && err instanceof Error && !err.message.includes('501')) {
+      throw err;
+    }
+  }
+
+  try {
+    await updateDoc(doc(db, 'plans', plan.id), {
+      isActive: nextActive,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      message: nextActive
+        ? `"${plan.name}" প্ল্যান সক্রিয় করা হয়েছে।`
+        : `"${plan.name}" প্ল্যান নিষ্ক্রিয় করা হয়েছে।`,
+    };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore রুল আপডেট প্রয়োজন: প্ল্যান সক্রিয়/নিষ্ক্রিয় করতে সর্বশেষ firestore.rules ডেপ্লয় করুন।'
+        : 'প্ল্যানের অবস্থা পরিবর্তন করা যায়নি।'
+    );
+  }
+}
+
+export async function adminDeletePlanApi(plan: PlanRecord): Promise<{ message: string }> {
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch(`/api/admin/plans/${encodeURIComponent(plan.id)}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (res.ok && data.ok) {
+      return { message: data.message || `"${plan.name}" প্ল্যান মুছে ফেলা হয়েছে।` };
+    }
+    if (res.status !== 501 && res.status !== 404) {
+      throw new Error(data.message || 'প্ল্যান মুছে ফেলা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && err instanceof Error && !err.message.includes('501')) {
+      throw err;
+    }
+  }
+
+  try {
+    await deleteDoc(doc(db, 'plans', plan.id));
+    return { message: `"${plan.name}" প্ল্যান মুছে ফেলা হয়েছে।` };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore রুল আপডেট প্রয়োজন: প্ল্যান মুছতে সর্বশেষ firestore.rules ডেপ্লয় করুন।'
+        : 'প্ল্যান মুছে ফেলা যায়নি।'
+    );
+  }
+}
+
+// =============================================================================
+// Coupons CRUD + Real-Time Subscription
+// =============================================================================
+
+export function subscribeCoupons(
+  onChange: (coupons: CouponRecord[]) => void,
+  onError?: (err: unknown) => void,
+  tenantId: string | null = null
+): Unsubscribe {
+  const q = tenantId
+    ? query(collection(db, 'coupons'), where('tenantId', '==', tenantId), limit(200))
+    : query(collection(db, 'coupons'), orderBy('createdAt', 'desc'), limit(200));
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs
+        .map((d) => ({ ...(d.data() as CouponRecord), id: d.id }))
+        .filter((c) => (tenantId ? c.tenantId === tenantId : !c.tenantId));
+      onChange(items);
+    },
+    (err) => {
+      if (onError) onError(err);
+      else onChange([]);
+    }
+  );
+}
+
+export async function adminCreateCouponApi(payload: {
+  code: string;
+  discountType: CouponDiscountType;
+  discountValue: number;
+  maxUses: number | null;
+  expiresAt: string | null;
+  isActive: boolean;
+  note?: string | null;
+}): Promise<{ id: string; message: string }> {
+  const check = validateCouponInput({
+    code: payload.code,
+    discountType: payload.discountType,
+    discountValue: payload.discountValue,
+    maxUses: payload.maxUses,
+    expiresAt: payload.expiresAt,
+  });
+  if (!check.ok) {
+    throw new Error(check.errorBn);
+  }
+  const normalizedCode = check.normalizedCode;
+  const cleanNote = payload.note ? payload.note.trim().slice(0, 120) : null;
+
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch('/api/admin/coupons', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        code: normalizedCode,
+        discountType: payload.discountType,
+        discountValue: Number(payload.discountValue),
+        maxUses: payload.maxUses,
+        expiresAt: payload.expiresAt || null,
+        isActive: Boolean(payload.isActive),
+        note: cleanNote,
+      }),
+    });
+    const data = (await res.json()) as { ok?: boolean; id?: string; message?: string };
+    if (res.ok && data.ok) {
+      return { id: data.id || normalizedCode, message: data.message || `"${normalizedCode}" কুপন তৈরি হয়েছে।` };
+    }
+    if (res.status !== 501 && res.status !== 404) {
+      throw new Error(data.message || 'কুপন তৈরি করা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && err instanceof Error && !err.message.includes('501')) {
+      throw err;
+    }
+  }
+
+  // Fallback to direct Firestore SDK create
+  const couponId = `cpn_${normalizedCode.toLowerCase()}`;
+  const existing = await getDoc(doc(db, 'coupons', couponId)).catch(() => null);
+  if (existing && existing.exists()) {
+    throw new Error(`"${normalizedCode}" কোডটি আগেই তৈরি করা আছে। অন্য কোড দিন।`);
+  }
+
+  try {
+    await setDoc(doc(db, 'coupons', couponId), {
+      id: couponId,
+      code: normalizedCode,
+      discountType: payload.discountType,
+      discountValue: Number(payload.discountValue),
+      maxUses: payload.maxUses,
+      usedCount: 0,
+      expiresAt: payload.expiresAt || null,
+      isActive: Boolean(payload.isActive),
+      note: cleanNote,
+      createdBy: auth.currentUser?.uid || null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return { id: couponId, message: `"${normalizedCode}" কুপন তৈরি হয়েছে।` };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore রুল আপডেট প্রয়োজন: কুপন সংরক্ষণের জন্য সর্বশেষ firestore.rules ডেপ্লয় করুন।'
+        : 'কুপন তৈরি করা যায়নি।'
+    );
+  }
+}
+
+export async function adminToggleCouponApi(
+  coupon: CouponRecord,
+  nextActive: boolean
+): Promise<{ message: string }> {
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch(`/api/admin/coupons/${encodeURIComponent(coupon.id)}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ isActive: nextActive }),
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (res.ok && data.ok) {
+      return {
+        message:
+          data.message ||
+          (nextActive ? `"${coupon.code}" কুপন সক্রিয় হয়েছে।` : `"${coupon.code}" কুপন নিষ্ক্রিয় হয়েছে।`),
+      };
+    }
+    if (res.status !== 501 && res.status !== 404) {
+      throw new Error(data.message || 'কুপনের অবস্থা পরিবর্তন করা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && err instanceof Error && !err.message.includes('501')) {
+      throw err;
+    }
+  }
+
+  try {
+    await updateDoc(doc(db, 'coupons', coupon.id), {
+      isActive: nextActive,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      message: nextActive ? `"${coupon.code}" কুপন সক্রিয় হয়েছে।` : `"${coupon.code}" কুপন নিষ্ক্রিয় হয়েছে।`,
+    };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore রুল আপডেট প্রয়োজন: কুপন আপডেটের জন্য সর্বশেষ firestore.rules ডেপ্লয় করুন।'
+        : 'কুপনের অবস্থা পরিবর্তন করা যায়নি।'
+    );
+  }
+}
+
+export async function adminDeleteCouponApi(coupon: CouponRecord): Promise<{ message: string }> {
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch(`/api/admin/coupons/${encodeURIComponent(coupon.id)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (res.ok && data.ok) {
+      return { message: data.message || `"${coupon.code}" কুপন মুছে ফেলা হয়েছে।` };
+    }
+    if (res.status !== 501 && res.status !== 404) {
+      throw new Error(data.message || 'কুপন মুছে ফেলা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && err instanceof Error && !err.message.includes('501')) {
+      throw err;
+    }
+  }
+
+  try {
+    await deleteDoc(doc(db, 'coupons', coupon.id));
+    return { message: `"${coupon.code}" কুপন মুছে ফেলা হয়েছে।` };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore রুল আপডেট প্রয়োজন: কুপন মুছতে সর্বশেষ firestore.rules ডেপ্লয় করুন।'
+        : 'কুপন মুছে ফেলা যায়নি।'
+    );
+  }
+}
+
+export async function checkPaymentConfiguredFromFirestore(): Promise<boolean | null> {
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'paymentConfig'));
+    if (!snap.exists()) return false;
+    const d = snap.data() as Record<string, unknown>;
+    const hasBaseUrl = typeof d.baseUrl === 'string' && d.baseUrl.trim().length > 0;
+    const hasStoreKey = Boolean(d.storeKeyEnc || d.storeKeyMasked);
+    const hasWebhookSecret = Boolean(d.webhookSecretEnc || d.webhookSecretMasked);
+    return hasBaseUrl && hasStoreKey && hasWebhookSecret;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchAdminMessagesOnce(
+  tenantId: string | null = null
+): Promise<SmsMessageRecord[]> {
+  const q = tenantId
+    ? query(collection(db, 'messages'), where('tenantId', '==', tenantId), limit(300))
+    : query(collection(db, 'messages'), orderBy('createdAt', 'desc'), limit(300));
+  const snap = await getDocs(q);
+  const items = snap.docs
+    .map((d) => ({ ...(d.data() as SmsMessageRecord), id: d.id }))
+    .filter((m) => (tenantId ? m.tenantId === tenantId : !m.tenantId));
+  items.sort((a, b) => {
+    const am = a.createdAt && typeof a.createdAt.toMillis === 'function' ? a.createdAt.toMillis() : 0;
+    const bm = b.createdAt && typeof b.createdAt.toMillis === 'function' ? b.createdAt.toMillis() : 0;
+    return bm - am;
+  });
+  return items;
 }
 
 export async function adminAddSimStockApi(payload: {
@@ -4076,20 +4607,60 @@ export async function adminDismissPendingPhoneBundleApi(
 export async function adminSaveSimAlertsApi(
   settings: SimAlertSettings
 ): Promise<{ message: string }> {
-  const token = await getAuthBearerToken();
-  const res = await tenantFetch('/api/admin/sim-alerts', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(settings),
-  });
-  const data = (await res.json()) as { ok?: boolean; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'সতর্কতা সীমা সংরক্ষণ করা যায়নি।');
+  const thHigh = Math.max(0, Math.min(1000000, Math.floor(Number(settings.thresholdHigh))));
+  const thMed = Math.max(0, Math.min(1000000, Math.floor(Number(settings.thresholdMedium))));
+  const thLow = Math.max(0, Math.min(1000000, Math.floor(Number(settings.thresholdLow))));
+  if (!Number.isFinite(thHigh) || !Number.isFinite(thMed) || !Number.isFinite(thLow)) {
+    throw new Error('সঠিক সতর্কতা সীমা (সংখ্যা) লিখুন।');
   }
-  return { message: data.message || 'সতর্কতা সীমা সংরক্ষিত হয়েছে।' };
+
+  const normalized: SimAlertSettings = {
+    thresholdHigh: thHigh,
+    thresholdMedium: thMed,
+    thresholdLow: thLow,
+    hardStopOnEmptyStock: Boolean(settings.hardStopOnEmptyStock),
+  };
+
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch('/api/admin/sim-alerts', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(normalized),
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (res.ok && data.ok) {
+      return { message: data.message || 'সতর্কতা সীমা ও হার্ড-স্টপ সংরক্ষিত হয়েছে।' };
+    }
+    if (res.status !== 501 && res.status !== 404) {
+      throw new Error(data.message || 'সতর্কতা সীমা সংরক্ষণ করা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && err instanceof Error && !err.message.includes('501')) {
+      throw err;
+    }
+  }
+
+  // Fallback directly to Firestore settings/simAlerts (allowed by firestore.rules for isAdmin)
+  try {
+    await setDoc(doc(db, 'settings', 'simAlerts'), {
+      thresholdHigh: normalized.thresholdHigh,
+      thresholdMedium: normalized.thresholdMedium,
+      thresholdLow: normalized.thresholdLow,
+      hardStopOnEmptyStock: normalized.hardStopOnEmptyStock,
+      updatedAt: serverTimestamp(),
+    });
+    return { message: 'সতর্কতা সীমা ও হার্ড-স্টপ সংরক্ষিত হয়েছে।' };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'অনুমতি নেই — শুধুমাত্র সুপার অ্যাডমিন এই সেটিংস সংরক্ষণ করতে পারবেন।'
+        : 'সতর্কতা সীমা সংরক্ষণ করা যায়নি।'
+    );
+  }
 }
 
 export async function adminSetGatewayPausedApi(
@@ -4213,6 +4784,101 @@ export async function logAdminExportAuditApi(payload: {
     throw new Error(data.message || 'এক্সপোর্ট অনুমতি নেই।');
   }
 }
+
+// =============================================================================
+// Announcement Banners (Admin Manager + Merchant Panel Live Display)
+// =============================================================================
+
+export function subscribeAnnouncements(
+  onChange: (items: AnnouncementRecord[]) => void,
+  tenantId: string | null = null
+): Unsubscribe {
+  const q = tenantId
+    ? query(collection(db, 'announcements'), where('tenantId', '==', tenantId), limit(50))
+    : query(collection(db, 'announcements'), limit(50));
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs
+        .map((d) => {
+          const data = d.data() as Omit<AnnouncementRecord, 'id'>;
+          return {
+            ...data,
+            id: d.id,
+            createdAt: data.createdAt ?? null,
+          };
+        })
+        .filter((item) => (tenantId ? item.tenantId === tenantId : !item.tenantId));
+      onChange(sortByCreatedAtDesc(items));
+    },
+    () => {
+      onChange([]);
+    }
+  );
+}
+
+export async function adminCreateAnnouncement(params: {
+  title: string;
+  message: string;
+  tone: AnnouncementTone;
+  startsAtMs: number | null;
+  endsAtMs: number | null;
+  isActive: boolean;
+  ctaLabel?: string | null;
+  ctaUrl?: string | null;
+  tenantId?: string | null;
+  adminUid: string;
+}): Promise<string> {
+  const id = createRandomDocId('ann');
+  const docData: Record<string, unknown> = {
+    id,
+    title: params.title.trim().slice(0, 120),
+    message: params.message.trim().slice(0, 500),
+    tone: params.tone,
+    startsAtMs: params.startsAtMs ?? null,
+    endsAtMs: params.endsAtMs ?? null,
+    isActive: Boolean(params.isActive),
+    ctaLabel: params.ctaLabel?.trim() ? params.ctaLabel.trim().slice(0, 60) : null,
+    ctaUrl: params.ctaUrl?.trim() ? params.ctaUrl.trim().slice(0, 240) : null,
+    createdBy: params.adminUid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.tenantId) {
+    docData.tenantId = params.tenantId;
+  }
+
+  try {
+    await setDoc(doc(db, 'announcements', id), docData);
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `announcements/${id}`);
+  }
+}
+
+export async function adminToggleAnnouncement(
+  announcementId: string,
+  isActive: boolean
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'announcements', announcementId), {
+      isActive: Boolean(isActive),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `announcements/${announcementId}`);
+  }
+}
+
+export async function adminDeleteAnnouncement(announcementId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'announcements', announcementId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `announcements/${announcementId}`);
+  }
+}
+
 
 
 

@@ -43,6 +43,7 @@ import { Modal } from '../Modal';
 interface AdminBrandingProps {
   editionAudits: EditionAuditRecord[];
   publicSiteContent: PublicSiteContent;
+  onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 async function resizeLogoFileToDataUrl(file: File): Promise<string> {
@@ -97,7 +98,11 @@ async function resizeLogoFileToDataUrl(file: File): Promise<string> {
   });
 }
 
-export function AdminBranding({ editionAudits, publicSiteContent }: AdminBrandingProps) {
+export function AdminBranding({
+  editionAudits,
+  publicSiteContent,
+  onShowToast,
+}: AdminBrandingProps) {
   const { branding, edition } = useBrand();
 
   const [brandName, setBrandName] = useState(branding.brandName);
@@ -194,6 +199,7 @@ export function AdminBranding({ editionAudits, publicSiteContent }: AdminBrandin
 
   const handleSaveBrand = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingBrand) return;
     setBrandError(null);
     setBrandSuccess(null);
     setSavingBrand(true);
@@ -201,7 +207,6 @@ export function AdminBranding({ editionAudits, publicSiteContent }: AdminBrandin
       const res = await saveAdminBranding({
         brandName,
         accentColor,
-        // Only send logoUrl when user picked a new file — empty never wipes existing saved logo!
         ...(pendingLogoUrl ? { logoUrl: pendingLogoUrl } : {}),
         supportPhone,
         supportEmail,
@@ -213,8 +218,11 @@ export function AdminBranding({ editionAudits, publicSiteContent }: AdminBrandin
       });
       setPendingLogoUrl('');
       setBrandSuccess(res.message);
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setBrandError(err instanceof Error ? err.message : 'ব্র্যান্ডিং সংরক্ষণ করা যায়নি।');
+      const msg = err instanceof Error ? err.message : 'ব্র্যান্ডিং সংরক্ষণ করা যায়নি।';
+      setBrandError(msg);
+      onShowToast?.(msg, 'error');
     } finally {
       setSavingBrand(false);
     }
@@ -239,6 +247,7 @@ export function AdminBranding({ editionAudits, publicSiteContent }: AdminBrandin
 
   const handleSaveCms = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingCms) return;
     setCmsFeedback(null);
     const cleanedFaqs = faqs
       .map((f, idx) => ({
@@ -249,7 +258,9 @@ export function AdminBranding({ editionAudits, publicSiteContent }: AdminBrandin
       .filter((f) => f.question && f.answer);
 
     if (cleanedFaqs.length === 0) {
-      setCmsFeedback({ type: 'err', text: 'কমপক্ষে ১টি প্রশ্ন ও উত্তর লিখুন।' });
+      const msg = 'কমপক্ষে ১টি প্রশ্ন ও উত্তর লিখুন।';
+      setCmsFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
       return;
     }
 
@@ -262,11 +273,11 @@ export function AdminBranding({ editionAudits, publicSiteContent }: AdminBrandin
         refundText,
       });
       setCmsFeedback({ type: 'ok', text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setCmsFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'পাবলিক কন্টেন্ট সংরক্ষণ করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'পাবলিক কন্টেন্ট সংরক্ষণ করা যায়নি।';
+      setCmsFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSavingCms(false);
     }

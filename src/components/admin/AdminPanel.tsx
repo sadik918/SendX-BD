@@ -2,37 +2,46 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowUpRight,
   BarChart3,
   Bell,
   BookOpen,
   Building2,
+  CheckCircle2,
   ClipboardList,
   Clock,
   CreditCard,
   HardDriveDownload,
+  HeartPulse,
   LayoutDashboard,
   LifeBuoy,
   ListChecks,
   Lock,
   LogOut,
+  Megaphone,
   MoreHorizontal,
   Palette,
   Radio,
+  RefreshCw,
+  Send,
   Settings,
   Shield,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
+  Tag,
   TrendingUp,
   UserCog,
   Users,
   Wallet,
   X,
+  XCircle,
 } from 'lucide-react';
 import { DEFAULT_SIM_ALERT_SETTINGS } from '../../config/appConfig';
 import {
   evaluateOwnerAlertsApi,
+  fetchAdminMessagesOnce,
   logoutAccount,
   logoutAllDevicesApi,
   savePublicContactSettings,
@@ -45,6 +54,7 @@ import {
   subscribeAllPendingMessages,
   subscribeAllPurchasesForAdmin,
   subscribeAllUsers,
+  subscribeAnnouncements,
   subscribeEditionAudits,
   subscribeGatewayAlerts,
   subscribeGatewayCommands,
@@ -66,6 +76,7 @@ import {
 import type {
   AdminActorSession,
   AdminAuditRecord,
+  AnnouncementRecord,
   CampaignRecord,
   EditionAuditRecord,
   GatewayAlertRecord,
@@ -98,6 +109,11 @@ import {
   sanitizeStaffPermissions,
   STAFF_ROLE_LABELS_BN,
 } from '../../utils/prompt09Rules';
+import {
+  buildLiveGatewayOfflineAlert,
+  hasPlaceholderOrMissingFooterContact,
+  validateBdContactPhone,
+} from '../../utils/adminTabHelpers';
 import { computeSimStockSummary, formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { AccountSecurityPanel } from '../AccountSecurityPanel';
 import { useBrand } from '../BrandContext';
@@ -109,10 +125,14 @@ import { usePreferences } from '../PreferencesContext';
 import { PWAInstallBanner } from '../PWAInstallBanner';
 import { AdminAbuseControl } from './AdminAbuseControl';
 import { AdminAlerts } from './AdminAlerts';
+import { AdminAnnouncements } from './AdminAnnouncements';
 import { AdminAudits } from './AdminAudits';
 import { AdminBackupRestore } from './AdminBackupRestore';
 import { AdminBranding } from './AdminBranding';
+import { AdminCostMarginWidget } from './AdminCostMarginWidget';
+import { AdminCoupons } from './AdminCoupons';
 import { AdminCustomers } from './AdminCustomers';
+import { AdminGatewayHealth } from './AdminGatewayHealth';
 import { AdminGatewayPhone } from './AdminGatewayPhone';
 import { AdminHealthStatus } from './AdminHealthStatus';
 import { AdminLaunchChecklist } from './AdminLaunchChecklist';
@@ -196,6 +216,7 @@ export function AdminPanel({
       isSingleUser &&
       (candidate === 'customers' ||
         candidate === 'plans' ||
+        candidate === 'coupons' ||
         candidate === 'payments' ||
         candidate === 'abuse' ||
         candidate === 'support');
@@ -247,6 +268,7 @@ export function AdminPanel({
   const [adminAudits, setAdminAudits] = useState<AdminAuditRecord[]>([]);
   const [allCampaigns, setAllCampaigns] = useState<CampaignRecord[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicketRecord[]>([]);
+  const [announcements, setAnnouncements] = useState<AnnouncementRecord[]>([]);
   const [inspectCustomerId, setInspectCustomerId] = useState<string | null>(null);
   const [tenantLicenceStatus, setTenantLicenceStatus] =
     useState<TenantLicenceStatusResponse | null>(null);
@@ -262,10 +284,19 @@ export function AdminPanel({
   // Footer contact settings popup
   const [contactModalOpen, setContactModalOpen] = useState(false);
   const [contactPhone, setContactPhone] = useState(publicSettings.contactPhone);
+  const [contactWhatsapp, setContactWhatsapp] = useState(publicSettings.contactWhatsapp ?? '');
   const [contactEmail, setContactEmail] = useState(publicSettings.contactEmail);
   const [contactAddress, setContactAddress] = useState(publicSettings.contactAddress);
   const [contactSaving, setContactSaving] = useState(false);
-  const [contactNotice, setContactNotice] = useState<string | null>(null);
+  const [contactNotice, setContactNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [contactFieldErrors, setContactFieldErrors] = useState<
+    Partial<Record<'phone' | 'whatsapp' | 'email', string>>
+  >({});
+
+  const footerContactAudit = useMemo(
+    () => hasPlaceholderOrMissingFooterContact(publicSettings),
+    [publicSettings]
+  );
 
   // Admin Security & Session Modal
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
@@ -274,6 +305,52 @@ export function AdminPanel({
 
   // Appearance & Accessibility Modal
   const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
+
+  // SMS Queue refresh & status filter
+  const [queueStatusFilter, setQueueStatusFilter] = useState<
+    'all' | 'pending' | 'sent' | 'delivered' | 'failed'
+  >('all');
+  const [queueAutoRefresh, setQueueAutoRefresh] = useState(false);
+  const [queueRefreshing, setQueueRefreshing] = useState(false);
+  const [queueLastRefreshedAt, setQueueLastRefreshedAt] = useState<number | null>(null);
+
+  const handleRefreshQueue = useCallback(
+    async (silent = false) => {
+      if (!isOnline) {
+        if (!silent) showToast(getBlockedMessage(), 'error');
+        return;
+      }
+      setQueueRefreshing(true);
+      try {
+        const fresh = await fetchAdminMessagesOnce(effectiveTenantId);
+        setAllMessages(fresh);
+        setPendingMessages(fresh.filter((m) => m.status === 'pending'));
+        setQueueLastRefreshedAt(Date.now());
+        markSynced();
+        if (!silent) {
+          showToast('SMS কিউ রিফ্রেশ করা হয়েছে।', 'success');
+        }
+      } catch (err) {
+        if (!silent) {
+          showToast(
+            err instanceof Error ? err.message : 'SMS কিউ রিফ্রেশ করা যায়নি।',
+            'error'
+          );
+        }
+      } finally {
+        setQueueRefreshing(false);
+      }
+    },
+    [effectiveTenantId, isOnline, getBlockedMessage, markSynced]
+  );
+
+  useEffect(() => {
+    if (activeTab !== 'queue' || !queueAutoRefresh || !isOnline) return;
+    const interval = setInterval(() => {
+      void handleRefreshQueue(true);
+    }, 10000);
+    return () => clearInterval(interval);
+  }, [activeTab, queueAutoRefresh, isOnline, handleRefreshQueue]);
 
   useEffect(() => {
     setActiveTab(sanitizeAdminTab(initialTab));
@@ -339,6 +416,7 @@ export function AdminPanel({
       subscribeOwnerAlerts(setOwnerAlerts, effectiveTenantId),
       subscribeAllCampaignsForAdmin(setAllCampaigns, effectiveTenantId),
       subscribeAdminSupportTickets(setSupportTickets, effectiveTenantId),
+      subscribeAnnouncements(setAnnouncements, effectiveTenantId),
     ];
 
     if (actorSession.isOwner) {
@@ -378,9 +456,11 @@ export function AdminPanel({
   useEffect(() => {
     if (contactModalOpen) {
       setContactPhone(publicSettings.contactPhone);
+      setContactWhatsapp(publicSettings.contactWhatsapp ?? '');
       setContactEmail(publicSettings.contactEmail);
       setContactAddress(publicSettings.contactAddress);
       setContactNotice(null);
+      setContactFieldErrors({});
     }
   }, [contactModalOpen, publicSettings]);
 
@@ -424,11 +504,50 @@ export function AdminPanel({
 
   const boundLicenceDevice = activeDevices.find((d) => Boolean(d.licenceId)) ?? null;
   const activeOwnerAlerts = ownerAlerts.filter((a) => a.status === 'active');
-  const unreadOwnerAlertsCount = activeOwnerAlerts.filter((a) => !a.isRead).length;
+  const liveGatewayOfflineAlert = useMemo(
+    () => buildLiveGatewayOfflineAlert(gatewayDevices, ownerAlerts, nowMs),
+    [gatewayDevices, ownerAlerts, nowMs]
+  );
+  const effectiveActiveAlerts = useMemo(
+    () =>
+      liveGatewayOfflineAlert ? [liveGatewayOfflineAlert, ...activeOwnerAlerts] : activeOwnerAlerts,
+    [liveGatewayOfflineAlert, activeOwnerAlerts]
+  );
+  const unreadOwnerAlertsCount = effectiveActiveAlerts.filter((a) => !a.isRead).length;
   const pendingApprovalCount = allCampaigns.filter(
     (c) => c.status === 'pending_approval' || c.status === 'reduced_pending_confirm'
   ).length;
   const unreadTicketsCount = supportTickets.filter((t) => t.unreadByAdmin).length;
+
+  const queueCounts = useMemo(() => {
+    let pending = 0;
+    let sent = 0;
+    let delivered = 0;
+    let failed = 0;
+    for (const m of allMessages) {
+      if (m.status === 'pending') pending += 1;
+      else if (m.status === 'sent') sent += 1;
+      else if (m.status === 'delivered') delivered += 1;
+      else if (m.status === 'failed') failed += 1;
+    }
+    return {
+      all: allMessages.length,
+      pending: Math.max(pending, pendingMessages.length),
+      sent,
+      delivered,
+      failed,
+    };
+  }, [allMessages, pendingMessages.length]);
+
+  const filteredQueueMessages = useMemo(() => {
+    if (queueStatusFilter === 'pending') {
+      return pendingMessages.length > 0
+        ? pendingMessages
+        : allMessages.filter((m) => m.status === 'pending');
+    }
+    if (queueStatusFilter === 'all') return allMessages;
+    return allMessages.filter((m) => m.status === queueStatusFilter);
+  }, [allMessages, pendingMessages, queueStatusFilter]);
 
   const allCandidateSidebarItems: {
     id: AdminTabId;
@@ -437,55 +556,69 @@ export function AdminPanel({
     badgeCount?: number;
   }[] = isSingleUser
     ? [
-        { id: 'dashboard', label: 'ড্যাশবোর্ড', icon: LayoutDashboard },
-        { id: 'alerts', label: 'অ্যালার্ট', icon: Bell, badgeCount: unreadOwnerAlertsCount },
-        { id: 'gateway', label: 'গেটওয়ে ফোন', icon: Radio },
-        { id: 'profit', label: 'খরচের হিসাব', icon: TrendingUp },
-        { id: 'reports', label: 'রিপোর্ট', icon: BarChart3 },
-        { id: 'simstock', label: 'SIM স্টক', icon: Smartphone },
-        { id: 'queue', label: 'SMS কিউ', icon: ListChecks },
-        { id: 'providers', label: 'প্রোভাইডার', icon: Building2 },
-        { id: 'licences', label: 'লাইসেন্স', icon: ShieldCheck },
-        { id: 'branding', label: 'ব্র্যান্ডিং ও CMS', icon: Palette },
-        { id: 'staff', label: 'স্টাফ ও অনুমতি', icon: UserCog },
-        { id: 'security', label: 'নিরাপত্তা ও ডোমেইন', icon: Shield },
-        { id: 'backup', label: 'ব্যাকআপ ও রিস্টোর', icon: HardDriveDownload },
-        { id: 'health', label: 'সিস্টেম হেলথ', icon: Activity },
-        { id: 'audits', label: 'অডিট লগ', icon: ClipboardList },
-        { id: 'guide', label: 'সেটআপ গাইড', icon: BookOpen },
+        { id: 'dashboard', label: tr('ড্যাশবোর্ড', 'Dashboard'), icon: LayoutDashboard },
+        {
+          id: 'alerts',
+          label: tr('অ্যালার্ট', 'Alerts'),
+          icon: Bell,
+          badgeCount: unreadOwnerAlertsCount,
+        },
+        { id: 'gateway', label: tr('গেটওয়ে ফোন', 'Gateway Phone'), icon: Radio },
+        { id: 'gateway_health', label: tr('গেটওয়ে হেলথ', 'Gateway Health'), icon: HeartPulse },
+        { id: 'profit', label: tr('খরচের হিসাব', 'Cost Summary'), icon: TrendingUp },
+        { id: 'reports', label: tr('রিপোর্ট', 'Reports'), icon: BarChart3 },
+        { id: 'simstock', label: tr('SIM স্টক', 'SIM Stock'), icon: Smartphone },
+        { id: 'queue', label: tr('SMS কিউ', 'SMS Queue'), icon: ListChecks },
+        { id: 'providers', label: tr('প্রোভাইডার', 'Providers'), icon: Building2 },
+        { id: 'licences', label: tr('লাইসেন্স', 'Licences'), icon: ShieldCheck },
+        { id: 'branding', label: tr('ব্র্যান্ডিং ও CMS', 'Branding & CMS'), icon: Palette },
+        { id: 'staff', label: tr('স্টাফ ও অনুমতি', 'Staff & Permissions'), icon: UserCog },
+        { id: 'security', label: tr('নিরাপত্তা ও ডোমেইন', 'Security & Domain'), icon: Shield },
+        { id: 'backup', label: tr('ব্যাকআপ ও রিস্টোর', 'Backup & Restore'), icon: HardDriveDownload },
+        { id: 'health', label: tr('সিস্টেম হেলথ', 'System Health'), icon: Activity },
+        { id: 'audits', label: tr('অডিট লগ', 'Audit Log'), icon: ClipboardList },
+        { id: 'guide', label: tr('সেটআপ গাইড', 'Setup Guide'), icon: BookOpen },
       ]
     : [
-        { id: 'dashboard', label: 'ড্যাশবোর্ড', icon: LayoutDashboard },
-        { id: 'alerts', label: 'অ্যালার্ট', icon: Bell, badgeCount: unreadOwnerAlertsCount },
-        { id: 'gateway', label: 'গেটওয়ে ফোন', icon: Radio },
-        { id: 'payments', label: 'পেমেন্ট সেটিংস', icon: Wallet },
-        { id: 'profit', label: 'লাভের হিসাব', icon: TrendingUp },
-        { id: 'reports', label: 'রিপোর্ট', icon: BarChart3 },
-        { id: 'customers', label: 'গ্রাহক তালিকা', icon: Users },
+        { id: 'dashboard', label: tr('ড্যাশবোর্ড', 'Dashboard'), icon: LayoutDashboard },
+        {
+          id: 'alerts',
+          label: tr('অ্যালার্ট', 'Alerts'),
+          icon: Bell,
+          badgeCount: unreadOwnerAlertsCount,
+        },
+        { id: 'gateway', label: tr('গেটওয়ে ফোন', 'Gateway Phone'), icon: Radio },
+        { id: 'gateway_health', label: tr('গেটওয়ে হেলথ', 'Gateway Health'), icon: HeartPulse },
+        { id: 'payments', label: tr('পেমেন্ট সেটিংস', 'Payment Settings'), icon: Wallet },
+        { id: 'profit', label: tr('লাভের হিসাব', 'Profit & Cost'), icon: TrendingUp },
+        { id: 'reports', label: tr('রিপোর্ট', 'Reports'), icon: BarChart3 },
+        { id: 'customers', label: tr('গ্রাহক তালিকা', 'Customers'), icon: Users },
         {
           id: 'abuse',
-          label: 'সুরক্ষা ও অনুমোদন',
+          label: tr('সুরক্ষা ও অনুমোদন', 'Abuse & Approvals'),
           icon: ShieldAlert,
           badgeCount: pendingApprovalCount,
         },
         {
           id: 'support',
-          label: 'সাপোর্ট',
+          label: tr('সাপোর্ট', 'Support'),
           icon: LifeBuoy,
           badgeCount: unreadTicketsCount,
         },
-        { id: 'plans', label: 'প্ল্যান সম্পাদনা', icon: CreditCard },
-        { id: 'simstock', label: 'SIM স্টক', icon: Smartphone },
-        { id: 'queue', label: 'SMS কিউ', icon: ListChecks },
-        { id: 'providers', label: 'প্রোভাইডার', icon: Building2 },
-        { id: 'licences', label: 'লাইসেন্স', icon: ShieldCheck },
-        { id: 'branding', label: 'ব্র্যান্ডিং ও CMS', icon: Palette },
-        { id: 'staff', label: 'স্টাফ ও অনুমতি', icon: UserCog },
-        { id: 'security', label: 'নিরাপত্তা ও ডোমেইন', icon: Shield },
-        { id: 'backup', label: 'ব্যাকআপ ও রিস্টোর', icon: HardDriveDownload },
-        { id: 'health', label: 'সিস্টেম হেলথ', icon: Activity },
-        { id: 'audits', label: 'অডিট লগ', icon: ClipboardList },
-        { id: 'guide', label: 'সেটআপ গাইড', icon: BookOpen },
+        { id: 'announcements', label: tr('ঘোষণা ব্যানার', 'Announcements'), icon: Megaphone },
+        { id: 'plans', label: tr('প্ল্যান সম্পাদনা', 'Plans'), icon: CreditCard },
+        { id: 'coupons', label: tr('কুপন', 'Coupons'), icon: Tag },
+        { id: 'simstock', label: tr('SIM স্টক', 'SIM Stock'), icon: Smartphone },
+        { id: 'queue', label: tr('SMS কিউ', 'SMS Queue'), icon: ListChecks },
+        { id: 'providers', label: tr('প্রোভাইডার', 'Providers'), icon: Building2 },
+        { id: 'licences', label: tr('লাইসেন্স', 'Licences'), icon: ShieldCheck },
+        { id: 'branding', label: tr('ব্র্যান্ডিং ও CMS', 'Branding & CMS'), icon: Palette },
+        { id: 'staff', label: tr('স্টাফ ও অনুমতি', 'Staff & Permissions'), icon: UserCog },
+        { id: 'security', label: tr('নিরাপত্তা ও ডোমেইন', 'Security & Domain'), icon: Shield },
+        { id: 'backup', label: tr('ব্যাকআপ ও রিস্টোর', 'Backup & Restore'), icon: HardDriveDownload },
+        { id: 'health', label: tr('সিস্টেম হেলথ', 'System Health'), icon: Activity },
+        { id: 'audits', label: tr('অডিট লগ', 'Audit Log'), icon: ClipboardList },
+        { id: 'guide', label: tr('সেটআপ গাইড', 'Setup Guide'), icon: BookOpen },
       ];
 
   const sidebarItems = allCandidateSidebarItems.filter((item) =>
@@ -586,19 +719,57 @@ export function AdminPanel({
 
   const handleSaveContact = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (contactSaving) return;
+    setContactNotice(null);
+    setContactFieldErrors({});
+
     if (!isOnline) {
-      setContactNotice(getBlockedMessage());
+      const msg = getBlockedMessage();
+      setContactNotice({ ok: false, text: msg });
+      showToast(msg, 'error');
       return;
     }
+
+    const errors: Partial<Record<'phone' | 'whatsapp' | 'email', string>> = {};
+    const phoneCheck = validateBdContactPhone(contactPhone);
+    if (!phoneCheck.ok) {
+      errors.phone = tr(phoneCheck.errorBn, phoneCheck.errorEn);
+    }
+    const waCheck = validateBdContactPhone(contactWhatsapp);
+    if (!waCheck.ok) {
+      errors.whatsapp = tr(waCheck.errorBn, waCheck.errorEn);
+    }
+    const trimmedEmail = contactEmail.trim();
+    if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      errors.email = tr('সঠিক সাপোর্ট ইমেইল ঠিকানা দিন।', 'Enter a valid support email address.');
+    }
+
+    if (Object.keys(errors).length > 0) {
+      setContactFieldErrors(errors);
+      const firstErr = Object.values(errors)[0];
+      if (firstErr) showToast(firstErr, 'error');
+      return;
+    }
+
     setContactSaving(true);
     try {
       await savePublicContactSettings({
-        contactPhone,
-        contactEmail,
-        contactAddress,
+        contactPhone: phoneCheck.ok ? phoneCheck.normalized : contactPhone.trim(),
+        contactWhatsapp: waCheck.ok ? waCheck.normalized : contactWhatsapp.trim(),
+        contactEmail: trimmedEmail,
+        contactAddress: contactAddress.trim(),
       });
-      setContactNotice('যোগাযোগের তথ্য সংরক্ষিত হয়েছে।');
-      setTimeout(() => setContactModalOpen(false), 700);
+      const okMsg = tr('যোগাযোগের তথ্য সংরক্ষিত হয়েছে।', 'Footer contact details saved.');
+      setContactNotice({ ok: true, text: okMsg });
+      showToast(okMsg, 'success');
+      setTimeout(() => setContactModalOpen(false), 500);
+    } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : tr('যোগাযোগের তথ্য সংরক্ষণ করা যায়নি।', 'Failed to save contact details.');
+      setContactNotice({ ok: false, text: errMsg });
+      showToast(errMsg, 'error');
     } finally {
       setContactSaving(false);
     }
@@ -668,10 +839,18 @@ export function AdminPanel({
               <button
                 type="button"
                 onClick={() => setContactModalOpen(true)}
-                className="w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center gap-3 cursor-pointer"
+                className="w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center justify-between gap-2 cursor-pointer"
               >
-                <Settings className="w-4 h-4 shrink-0" />
-                <span>ফুটার যোগাযোগ</span>
+                <span className="flex items-center gap-3 min-w-0">
+                  <Settings className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{tr('ফুটার যোগাযোগ', 'Footer Contact')}</span>
+                </span>
+                {footerContactAudit.needsAttention && (
+                  <span
+                    aria-label={tr('যোগাযোগ তথ্য অসম্পূর্ণ', 'Incomplete footer contact info')}
+                    className="w-2.5 h-2.5 rounded-full bg-[#E9A426] shrink-0"
+                  />
+                )}
               </button>
             )}
             <button
@@ -681,7 +860,7 @@ export function AdminPanel({
               className="w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center gap-3 cursor-pointer"
             >
               <SlidersHorizontal className="w-4 h-4 shrink-0" />
-              <span>থিম ও ভাষা</span>
+              <span>{tr('থিম ও ভাষা', 'Theme & Language')}</span>
             </button>
             <button
               type="button"
@@ -692,7 +871,7 @@ export function AdminPanel({
               className="w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center gap-3 cursor-pointer"
             >
               <Lock className="w-4 h-4 shrink-0" />
-              <span>নিরাপত্তা ও সেশন</span>
+              <span>{tr('নিরাপত্তা ও সেশন', 'Security & Sessions')}</span>
             </button>
           </div>
         </nav>
@@ -709,7 +888,7 @@ export function AdminPanel({
             className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-[#E5DED3] text-sm font-semibold text-[#5A6A65] hover:text-[#9B1C1C] hover:border-[#F0C8C8] hover:bg-[#FDF2F2] flex items-center justify-center gap-2 transition-colors cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
-            অ্যাডমিন লগআউট
+            {tr('অ্যাডমিন লগআউট', 'Admin Sign Out')}
           </button>
         </div>
       </aside>
@@ -894,11 +1073,19 @@ export function AdminPanel({
               </div>
 
               {actorSession.isOwner && (
-                <AdminLaunchChecklist onNavigateTab={handleSelectTab} />
+                <AdminLaunchChecklist
+                  onNavigateTab={handleSelectTab}
+                  plans={plans}
+                  gatewayDevices={gatewayDevices}
+                  simStockEntries={simStockEntries}
+                  messages={allMessages}
+                  publicSettings={publicSettings}
+                  isSingleUser={isSingleUser}
+                />
               )}
 
               {/* Unread Owner Proactive Alerts Strip */}
-              {activeOwnerAlerts.length > 0 && (
+              {effectiveActiveAlerts.length > 0 && (
                 <div
                   role="alert"
                   data-testid="dashboard-owner-alerts-banner"
@@ -908,14 +1095,14 @@ export function AdminPanel({
                     <Bell className="w-5 h-5 text-[#9B1C1C] shrink-0" />
                     <div className="text-sm text-[#7F1D1D] leading-snug">
                       <strong className="font-bold">
-                        {formatNumber(activeOwnerAlerts.length)}টি সক্রিয় সিস্টেম অ্যালার্ট
+                        {formatNumber(effectiveActiveAlerts.length)}টি সক্রিয় সিস্টেম অ্যালার্ট
                       </strong>
                       {unreadOwnerAlertsCount > 0 && (
                         <span className="ml-1.5 text-xs">
                           ({formatNumber(unreadOwnerAlertsCount)}টি অপঠিত)
                         </span>
                       )}
-                      : {activeOwnerAlerts[0].titleBn}
+                      : {effectiveActiveAlerts[0].titleBn}
                     </div>
                   </div>
                   <button
@@ -991,12 +1178,22 @@ export function AdminPanel({
                 </div>
               )}
 
-              {/* Live KPI Strip */}
+              {/* Live KPI Strip (Clickable Navigation Cards) */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleSelectTab('gateway')}
+                  data-testid="dashboard-kpi-gateway"
+                  className="card-surface p-5 border border-[#ECE5DA] text-left space-y-1.5 hover:border-[#0E6B5C]/40 hover:shadow-sm transition-all cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
+                >
                   <div className="flex items-center justify-between gap-1">
-                    <div className="text-xs font-medium text-[#5A6A65]">গেটওয়ে ফোন</div>
-                    <LastKnownBadge />
+                    <div className="text-xs font-medium text-[#5A6A65] group-hover:text-[#0E6B5C] transition-colors">
+                      গেটওয়ে ফোন
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <LastKnownBadge />
+                      <ArrowUpRight className="w-3.5 h-3.5 text-[#7A8A85] group-hover:text-[#0E6B5C] transition-colors" />
+                    </div>
                   </div>
                   <div className="flex items-center gap-2">
                     <span
@@ -1016,12 +1213,22 @@ export function AdminPanel({
                   <div className="text-xs text-[#6B7A75] tabular-nums">
                     সক্রিয় যুক্ত ফোন: {formatNumber(activeDevices.length)}টি
                   </div>
-                </div>
+                </button>
 
-                <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleSelectTab('simstock')}
+                  data-testid="dashboard-kpi-simstock"
+                  className="card-surface p-5 border border-[#ECE5DA] text-left space-y-1.5 hover:border-[#0E6B5C]/40 hover:shadow-sm transition-all cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
+                >
                   <div className="flex items-center justify-between gap-1">
-                    <div className="text-xs font-medium text-[#5A6A65]">অবশিষ্ট SIM বান্ডেল</div>
-                    <LastKnownBadge />
+                    <div className="text-xs font-medium text-[#5A6A65] group-hover:text-[#0E6B5C] transition-colors">
+                      অবশিষ্ট SIM বান্ডেল
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <LastKnownBadge />
+                      <ArrowUpRight className="w-3.5 h-3.5 text-[#7A8A85] group-hover:text-[#0E6B5C] transition-colors" />
+                    </div>
                   </div>
                   <div
                     data-testid="admin-sim-remaining"
@@ -1038,12 +1245,22 @@ export function AdminPanel({
                   <div className="text-xs text-[#6B7A75] tabular-nums">
                     {hasReportedPhoneSims ? 'ফোন SIM রিপোর্ট অনুযায়ী' : 'SIM স্টক তালিকা অনুযায়ী'}
                   </div>
-                </div>
+                </button>
 
-                <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleSelectTab('queue')}
+                  data-testid="dashboard-kpi-queue"
+                  className="card-surface p-5 border border-[#ECE5DA] text-left space-y-1.5 hover:border-[#0E6B5C]/40 hover:shadow-sm transition-all cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
+                >
                   <div className="flex items-center justify-between gap-1">
-                    <div className="text-xs font-medium text-[#5A6A65]">কিউতে অপেক্ষমাণ</div>
-                    <LastKnownBadge />
+                    <div className="text-xs font-medium text-[#5A6A65] group-hover:text-[#0E6B5C] transition-colors">
+                      কিউতে অপেক্ষমাণ
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <LastKnownBadge />
+                      <ArrowUpRight className="w-3.5 h-3.5 text-[#7A8A85] group-hover:text-[#0E6B5C] transition-colors" />
+                    </div>
                   </div>
                   <div
                     data-testid="admin-total-queue"
@@ -1054,11 +1271,21 @@ export function AdminPanel({
                   <div className="text-xs text-[#6B7A75] tabular-nums">
                     মোট পার্ট: {formatNumber(totalPendingParts)} SMS
                   </div>
-                </div>
+                </button>
 
                 {isSingleUser ? (
-                  <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                    <div className="text-xs font-medium text-[#5A6A65]">আজ পাঠানো / ব্যর্থ</div>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('reports')}
+                    data-testid="dashboard-kpi-reports"
+                    className="card-surface p-5 border border-[#ECE5DA] text-left space-y-1.5 hover:border-[#0E6B5C]/40 hover:shadow-sm transition-all cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="text-xs font-medium text-[#5A6A65] group-hover:text-[#0E6B5C] transition-colors">
+                        আজ পাঠানো / ব্যর্থ
+                      </div>
+                      <ArrowUpRight className="w-3.5 h-3.5 text-[#7A8A85] group-hover:text-[#0E6B5C] transition-colors" />
+                    </div>
                     <div className="text-2xl font-bold text-[#122622] tabular-nums">
                       {formatNumber(todayStats.sent)} /{' '}
                       <span className="text-[#9B1C1C]">{formatNumber(todayStats.failed)}</span>
@@ -1066,10 +1293,20 @@ export function AdminPanel({
                     <div className="text-xs brand-text font-semibold tabular-nums">
                       ডেলিভারি: {formatNumber(todayStats.delivered)}
                     </div>
-                  </div>
+                  </button>
                 ) : (
-                  <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                    <div className="text-xs font-medium text-[#5A6A65]">মোট গ্রাহক ও বিক্রি</div>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('customers')}
+                    data-testid="dashboard-kpi-customers"
+                    className="card-surface p-5 border border-[#ECE5DA] text-left space-y-1.5 hover:border-[#0E6B5C]/40 hover:shadow-sm transition-all cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="text-xs font-medium text-[#5A6A65] group-hover:text-[#0E6B5C] transition-colors">
+                        মোট গ্রাহক ও বিক্রি
+                      </div>
+                      <ArrowUpRight className="w-3.5 h-3.5 text-[#7A8A85] group-hover:text-[#0E6B5C] transition-colors" />
+                    </div>
                     <div
                       data-testid="admin-total-customers"
                       className="text-3xl font-bold text-[#122622] tabular-nums"
@@ -1079,7 +1316,7 @@ export function AdminPanel({
                     <div data-testid="admin-total-sold" className="text-xs brand-text font-semibold tabular-nums">
                       বিক্রি: {formatNumber(totalSmsSold)} SMS
                     </div>
-                  </div>
+                  </button>
                 )}
               </div>
 
@@ -1159,6 +1396,16 @@ export function AdminPanel({
                   </button>
                 )}
               </div>
+
+              {canActorAccessTab(actorSession, 'profit') && (
+                <AdminCostMarginWidget
+                  simStockEntries={simStockEntries}
+                  purchases={allPurchases}
+                  plans={plans}
+                  isSingleUser={isSingleUser}
+                  onNavigateTab={handleSelectTab}
+                />
+              )}
             </div>
           )}
 
@@ -1167,7 +1414,9 @@ export function AdminPanel({
               actorSession={actorSession}
               alerts={ownerAlerts}
               rules={ownerAlertRules}
+              gatewayDevices={gatewayDevices}
               onNavigateTab={handleAlertTargetNavigate}
+              onShowToast={showToast}
             />
           )}
 
@@ -1179,6 +1428,19 @@ export function AdminPanel({
               alerts={gatewayAlerts}
               alertSettings={simAlerts}
               commands={gatewayCommands}
+              onShowToast={showToast}
+            />
+          )}
+
+          {activeTab === 'gateway_health' && canActorAccessTab(actorSession, 'gateway_health') && (
+            <AdminGatewayHealth
+              devices={gatewayDevices}
+              messages={allMessages}
+              simStockEntries={simStockEntries}
+              gatewayAlerts={gatewayAlerts}
+              ownerAlerts={ownerAlerts}
+              nowMs={nowMs}
+              onNavigateTab={handleSelectTab}
             />
           )}
 
@@ -1188,6 +1450,7 @@ export function AdminPanel({
               purchases={allPurchases}
               audits={paymentAudits}
               rejections={webhookRejections}
+              onShowToast={showToast}
             />
           )}
 
@@ -1231,21 +1494,40 @@ export function AdminPanel({
               actorSession={actorSession}
               customers={customers}
               plans={plans}
+              supportTickets={supportTickets}
               inspectUserId={inspectCustomerId}
               onClearInspectUser={() => setInspectCustomerId(null)}
+              onShowToast={showToast}
             />
           )}
 
           {activeTab === 'abuse' && !isSingleUser && canActorAccessTab(actorSession, 'abuse') && (
-            <AdminAbuseControl actorSession={actorSession} campaigns={allCampaigns} />
+            <AdminAbuseControl
+              actorSession={actorSession}
+              campaigns={allCampaigns}
+              onShowToast={showToast}
+            />
           )}
 
           {activeTab === 'support' && !isSingleUser && canActorAccessTab(actorSession, 'support') && (
-            <AdminSupport tickets={supportTickets} />
+            <AdminSupport tickets={supportTickets} onShowToast={showToast} />
+          )}
+
+          {activeTab === 'announcements' && !isSingleUser && actorSession.isOwner && (
+            <AdminAnnouncements
+              adminUid={adminUser.uid}
+              tenantId={effectiveTenantId}
+              announcements={announcements}
+              onShowToast={showToast}
+            />
           )}
 
           {activeTab === 'plans' && !isSingleUser && canActorAccessTab(actorSession, 'plans') && (
-            <AdminPlansEditor plans={plans} loading={plansLoading} />
+            <AdminPlansEditor plans={plans} loading={plansLoading} onShowToast={showToast} />
+          )}
+
+          {activeTab === 'coupons' && !isSingleUser && canActorAccessTab(actorSession, 'coupons') && (
+            <AdminCoupons actorSession={actorSession} onShowToast={showToast} />
           )}
 
           {activeTab === 'simstock' && canActorAccessTab(actorSession, 'simstock') && (
@@ -1255,11 +1537,12 @@ export function AdminPanel({
               entries={simStockEntries}
               alertSettings={simAlerts}
               totalCreditsSold={isSingleUser ? 0 : totalSmsSold}
+              onShowToast={showToast}
             />
           )}
 
           {activeTab === 'providers' && actorSession.isOwner && !effectiveTenantId && (
-            <AdminProviders />
+            <AdminProviders onShowToast={showToast} />
           )}
 
           {activeTab === 'licences' && actorSession.isOwner && (
@@ -1268,11 +1551,16 @@ export function AdminPanel({
               audits={licenceAudits}
               tenantStatus={effectiveTenantId ? tenantLicenceStatus : null}
               onRefreshTenantStatus={refreshTenantLicence}
+              onShowToast={showToast}
             />
           )}
 
           {activeTab === 'branding' && actorSession.isOwner && (
-            <AdminBranding editionAudits={editionAudits} publicSiteContent={publicSiteContent} />
+            <AdminBranding
+              editionAudits={editionAudits}
+              publicSiteContent={publicSiteContent}
+              onShowToast={showToast}
+            />
           )}
 
           {activeTab === 'staff' && actorSession.isOwner && (
@@ -1302,19 +1590,99 @@ export function AdminPanel({
           {activeTab === 'guide' && actorSession.isOwner && <AdminSetupGuide />}
 
           {activeTab === 'queue' && (
-            <div className="space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">SMS কিউ</h1>
-                <span className="text-xs font-medium text-[#5A6A65] tabular-nums">
-                  অপেক্ষমাণ: {formatNumber(pendingMessages.length)}টি
-                </span>
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">SMS কিউ</h1>
+                  <p className="text-xs text-[#5A6A65] mt-0.5 tabular-nums">
+                    অপেক্ষমাণ: {formatNumber(queueCounts.pending)}টি · মোট রেকর্ড: {formatNumber(queueCounts.all)}টি
+                    {queueLastRefreshedAt
+                      ? ` · সর্বশেষ রিফ্রেশ: ${new Date(queueLastRefreshedAt).toLocaleTimeString('bn-BD')}`
+                      : ''}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    data-testid="sms-queue-refresh-btn"
+                    disabled={queueRefreshing || !isOnline}
+                    onClick={() => void handleRefreshQueue(false)}
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-xs sm:text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${queueRefreshing ? 'animate-spin' : ''}`} />
+                    {queueRefreshing ? 'রিফ্রেশ হচ্ছে...' : 'রিফ্রেশ'}
+                  </button>
+
+                  <label className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#ECE5DA] bg-white inline-flex items-center gap-2 text-xs sm:text-sm font-semibold text-[#2A3A35] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="sms-queue-autorefresh-toggle"
+                      checked={queueAutoRefresh}
+                      onChange={(e) => setQueueAutoRefresh(e.target.checked)}
+                      className="w-4 h-4 accent-[#0E6B5C]"
+                    />
+                    <span>অটো-রিফ্রেশ (১০ সে.)</span>
+                  </label>
+                </div>
               </div>
 
-              {pendingMessages.length === 0 ? (
+              {/* Status Filter Bar */}
+              <div
+                className="flex flex-wrap items-center gap-2"
+                role="tablist"
+                aria-label="SMS কিউ স্ট্যাটাস ফিল্টার"
+              >
+                {(
+                  [
+                    { id: 'all', label: 'সব', count: queueCounts.all },
+                    { id: 'pending', label: 'অপেক্ষমাণ', count: queueCounts.pending },
+                    { id: 'sent', label: 'পাঠানো হয়েছে', count: queueCounts.sent },
+                    { id: 'delivered', label: 'ডেলিভার্ড', count: queueCounts.delivered },
+                    { id: 'failed', label: 'ব্যর্থ', count: queueCounts.failed },
+                  ] as const
+                ).map((item) => {
+                  const selected = queueStatusFilter === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      data-testid={`sms-queue-filter-${item.id}`}
+                      onClick={() => setQueueStatusFilter(item.id)}
+                      className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-semibold border transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                        selected
+                          ? 'bg-[#0E6B5C] text-white border-[#0E6B5C]'
+                          : 'bg-white text-[#4E5E59] border-[#E5DED3] hover:bg-[#FAF6F0]'
+                      }`}
+                    >
+                      <span>{item.label}</span>
+                      <span
+                        className={`text-[11px] tabular-nums px-1.5 py-0.5 rounded-md ${
+                          selected ? 'bg-white/20 text-white' : 'bg-[#FAF6F0] text-[#5A6A65]'
+                        }`}
+                      >
+                        {formatNumber(item.count)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {filteredQueueMessages.length === 0 ? (
                 <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-2">
-                  <p className="text-base font-semibold text-[#122622]">কিউতে কোনো অপেক্ষমাণ SMS নেই</p>
+                  <p className="text-base font-semibold text-[#122622]">
+                    {queueStatusFilter === 'pending'
+                      ? 'কিউতে কোনো অপেক্ষমাণ SMS নেই'
+                      : queueStatusFilter === 'all'
+                        ? 'এখনো কোনো SMS রেকর্ড পাওয়া যায়নি'
+                        : 'এই স্ট্যাটাসে কোনো SMS নেই'}
+                  </p>
                   <p className="text-sm text-[#5A6A65]">
-                    নতুন SMS পাঠালে তা এখানে অপেক্ষমাণ অবস্থায় তালিকাভুক্ত হবে।
+                    {queueStatusFilter === 'pending'
+                      ? 'নতুন SMS পাঠালে তা এখানে অপেক্ষমাণ অবস্থায় তালিকাভুক্ত হবে।'
+                      : 'অন্য ফিল্টার বেছে নিন অথবা নতুন SMS পাঠালে এখানে লাইভ দেখতে পাবেন।'}
                   </p>
                 </div>
               ) : (
@@ -1332,7 +1700,7 @@ export function AdminPanel({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#F0EAE1]">
-                        {pendingMessages.map((msg) => (
+                        {filteredQueueMessages.map((msg) => (
                           <tr key={msg.id} className="hover:bg-[#FAF6F0]/50">
                             <td data-no-translate="true" className="px-4 py-3 font-semibold text-[#122622] whitespace-nowrap">
                               {msg.userName}
@@ -1347,10 +1715,30 @@ export function AdminPanel({
                               {msg.parts}
                             </td>
                             <td className="px-4 py-3 whitespace-nowrap">
-                              <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#A66E0A]">
-                                <Clock className="w-3.5 h-3.5" />
-                                অপেক্ষমাণ
-                              </span>
+                              {msg.status === 'pending' && (
+                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#A66E0A]">
+                                  <Clock className="w-3.5 h-3.5" />
+                                  অপেক্ষমাণ
+                                </span>
+                              )}
+                              {msg.status === 'sent' && (
+                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
+                                  <Send className="w-3.5 h-3.5" />
+                                  পাঠানো হয়েছে
+                                </span>
+                              )}
+                              {msg.status === 'delivered' && (
+                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0A6A46]">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  ডেলিভার্ড
+                                </span>
+                              )}
+                              {msg.status === 'failed' && (
+                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#9B1C1C]">
+                                  <XCircle className="w-3.5 h-3.5" />
+                                  ব্যর্থ
+                                </span>
+                              )}
                             </td>
                             <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
                               {formatDateTime(msg.createdAt)}
@@ -1467,7 +1855,7 @@ export function AdminPanel({
               className="w-full min-h-[48px] px-4 py-3 rounded-xl flex items-center gap-3 text-sm font-semibold text-[#1A2421] hover:bg-[#FAF6F0] cursor-pointer"
             >
               <SlidersHorizontal className="w-5 h-5 shrink-0" />
-              <span>থিম ও ভাষা</span>
+              <span>{tr('থিম ও ভাষা', 'Theme & Language')}</span>
             </button>
             {actorSession.isOwner && (
               <button
@@ -1476,10 +1864,15 @@ export function AdminPanel({
                   setMoreSheetOpen(false);
                   setContactModalOpen(true);
                 }}
-                className="w-full min-h-[48px] px-4 py-3 rounded-xl flex items-center gap-3 text-sm font-semibold text-[#1A2421] hover:bg-[#FAF6F0] cursor-pointer"
+                className="w-full min-h-[48px] px-4 py-3 rounded-xl flex items-center justify-between gap-3 text-sm font-semibold text-[#1A2421] hover:bg-[#FAF6F0] cursor-pointer"
               >
-                <Settings className="w-5 h-5 shrink-0" />
-                <span>ফুটার যোগাযোগ</span>
+                <span className="flex items-center gap-3">
+                  <Settings className="w-5 h-5 shrink-0" />
+                  <span>{tr('ফুটার যোগাযোগ', 'Footer Contact')}</span>
+                </span>
+                {footerContactAudit.needsAttention && (
+                  <span className="w-2.5 h-2.5 rounded-full bg-[#E9A426] shrink-0" />
+                )}
               </button>
             )}
           </div>
@@ -1489,41 +1882,125 @@ export function AdminPanel({
       {/* Footer Contact Settings Popup */}
       <Modal
         open={contactModalOpen}
-        title="ফুটার যোগাযোগ তথ্য"
+        title={tr('ফুটার যোগাযোগ তথ্য', 'Footer Contact Details')}
         onClose={() => !contactSaving && setContactModalOpen(false)}
       >
-        <form onSubmit={handleSaveContact} className="space-y-4">
+        <form onSubmit={handleSaveContact} className="space-y-4" noValidate>
+          {footerContactAudit.needsAttention && (
+            <div
+              role="status"
+              data-testid="footer-contact-warning"
+              className="rounded-xl bg-[#FFF8EB] border border-[#E9A426] px-3.5 py-2.5 text-xs text-[#7A4F00] space-y-1"
+            >
+              <div className="font-bold flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#C27803]" />
+                {tr('পাবলিক সাইটে যোগাযোগ তথ্য অসম্পূর্ণ', 'Public footer contact info needs attention')}
+              </div>
+              <ul className="list-disc pl-4 space-y-0.5">
+                {footerContactAudit.issuesBn.map((issueBn, i) => (
+                  <li key={issueBn}>{tr(issueBn, footerContactAudit.issuesEn[i] ?? issueBn)}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div className="space-y-1.5">
             <label htmlFor="contact-phone" className="block text-sm font-medium text-[#2A3A35]">
-              ফোন নম্বর
+              {tr('ফোন নম্বর (বাংলাদেশি মোবাইল)', 'Phone Number (BD Mobile)')}
             </label>
             <input
               id="contact-phone"
-              type="text"
+              type="tel"
               value={contactPhone}
-              onChange={(e) => setContactPhone(e.target.value)}
-              maxLength={40}
-              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm focus:outline-none focus:border-[var(--brand-primary)]"
+              onChange={(e) => {
+                setContactPhone(e.target.value);
+                if (contactFieldErrors.phone) {
+                  setContactFieldErrors((prev) => ({ ...prev, phone: undefined }));
+                }
+              }}
+              placeholder="01712345678"
+              maxLength={20}
+              className={`w-full min-h-[44px] px-3.5 py-2 rounded-xl border text-sm font-mono focus:outline-none ${
+                contactFieldErrors.phone
+                  ? 'border-[#9B1C1C] bg-[#FDF2F2]/40'
+                  : 'border-[#D8D1C5] focus:border-[var(--brand-primary)]'
+              }`}
             />
+            {contactFieldErrors.phone ? (
+              <p role="alert" className="text-xs text-[#9B1C1C]">
+                {contactFieldErrors.phone}
+              </p>
+            ) : (
+              <p className="text-[11px] text-[#5A6A65]">
+                {tr(
+                  'ফরম্যাট: 01712345678 বা +8801712345678 (নমুনা নম্বর পাবলিক সাইটে দেখানো হবে না)।',
+                  'Format: 01712345678 or +8801712345678 (placeholders are never published).'
+                )}
+              </p>
+            )}
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="contact-whatsapp" className="block text-sm font-medium text-[#2A3A35]">
+              {tr('হোয়াটসঅ্যাপ নম্বর (ঐচ্ছিক)', 'WhatsApp Number (Optional)')}
+            </label>
+            <input
+              id="contact-whatsapp"
+              type="tel"
+              value={contactWhatsapp}
+              onChange={(e) => {
+                setContactWhatsapp(e.target.value);
+                if (contactFieldErrors.whatsapp) {
+                  setContactFieldErrors((prev) => ({ ...prev, whatsapp: undefined }));
+                }
+              }}
+              placeholder="01712345678"
+              maxLength={20}
+              className={`w-full min-h-[44px] px-3.5 py-2 rounded-xl border text-sm font-mono focus:outline-none ${
+                contactFieldErrors.whatsapp
+                  ? 'border-[#9B1C1C] bg-[#FDF2F2]/40'
+                  : 'border-[#D8D1C5] focus:border-[var(--brand-primary)]'
+              }`}
+            />
+            {contactFieldErrors.whatsapp && (
+              <p role="alert" className="text-xs text-[#9B1C1C]">
+                {contactFieldErrors.whatsapp}
+              </p>
+            )}
           </div>
 
           <div className="space-y-1.5">
             <label htmlFor="contact-email" className="block text-sm font-medium text-[#2A3A35]">
-              সাপোর্ট ইমেইল
+              {tr('সাপোর্ট ইমেইল', 'Support Email')}
             </label>
             <input
               id="contact-email"
               type="email"
               value={contactEmail}
-              onChange={(e) => setContactEmail(e.target.value)}
+              onChange={(e) => {
+                setContactEmail(e.target.value);
+                if (contactFieldErrors.email) {
+                  setContactFieldErrors((prev) => ({ ...prev, email: undefined }));
+                }
+              }}
+              placeholder="support@yourdomain.com"
               maxLength={120}
-              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm focus:outline-none focus:border-[var(--brand-primary)]"
+              className={`w-full min-h-[44px] px-3.5 py-2 rounded-xl border text-sm focus:outline-none ${
+                contactFieldErrors.email
+                  ? 'border-[#9B1C1C] bg-[#FDF2F2]/40'
+                  : 'border-[#D8D1C5] focus:border-[var(--brand-primary)]'
+              }`}
             />
+            {contactFieldErrors.email && (
+              <p role="alert" className="text-xs text-[#9B1C1C]">
+                {contactFieldErrors.email}
+              </p>
+            )}
           </div>
 
           <div className="space-y-1.5">
             <label htmlFor="contact-address" className="block text-sm font-medium text-[#2A3A35]">
-              ঠিকানা
+              {tr('ঠিকানা', 'Address')}
             </label>
             <input
               id="contact-address"
@@ -1538,9 +2015,13 @@ export function AdminPanel({
           {contactNotice && (
             <div
               role="status"
-              className="rounded-xl brand-soft-bg border border-[var(--brand-primary)]/20 px-3.5 py-2.5 text-sm brand-text"
+              className={`rounded-xl border px-3.5 py-2.5 text-sm ${
+                contactNotice.ok
+                  ? 'brand-soft-bg border-[var(--brand-primary)]/20 brand-text'
+                  : 'bg-[#FDF2F2] border-[#F0C8C8] text-[#9B1C1C]'
+              }`}
             >
-              {contactNotice}
+              {contactNotice.text}
             </div>
           )}
 
@@ -1551,14 +2032,14 @@ export function AdminPanel({
               onClick={() => setContactModalOpen(false)}
               className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
             >
-              বাতিল
+              {tr('বাতিল', 'Cancel')}
             </button>
             <button
               type="submit"
               disabled={contactSaving}
               className="min-h-[44px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
             >
-              {contactSaving ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
+              {contactSaving ? tr('সংরক্ষণ হচ্ছে...', 'Saving...') : tr('সংরক্ষণ করুন', 'Save')}
             </button>
           </div>
         </form>
@@ -1567,7 +2048,7 @@ export function AdminPanel({
       {/* Admin Security & Session Modal */}
       <Modal
         open={securityModalOpen}
-        title="অ্যাডমিন নিরাপত্তা, 2FA ও সেশন"
+        title={tr('অ্যাডমিন নিরাপত্তা, 2FA ও সেশন', 'Admin Security, 2FA & Sessions')}
         onClose={() => !securityBusy && setSecurityModalOpen(false)}
         maxWidthClass="max-w-2xl"
       >
@@ -1587,7 +2068,18 @@ export function AdminPanel({
         onClose={() => setAppearanceModalOpen(false)}
         maxWidthClass="max-w-lg"
       >
-        <AppearanceAccessibilityPanel />
+        <div className="space-y-4">
+          <AppearanceAccessibilityPanel />
+          <div className="pt-2 border-t border-[#F0EAE1] flex justify-end">
+            <button
+              type="button"
+              onClick={() => setAppearanceModalOpen(false)}
+              className="min-h-[42px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer"
+            >
+              {tr('সম্পন্ন', 'Done')}
+            </button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

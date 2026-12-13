@@ -34,8 +34,27 @@ export interface PlanRecord {
   smsCount: number;
   priceBdt: number;
   isPopular: boolean;
+  isActive?: boolean;
   sortOrder: number;
   tenantId?: string | null;
+  updatedAt: Timestamp | null;
+}
+
+export type CouponDiscountType = 'percent' | 'flat';
+
+export interface CouponRecord {
+  id: string;
+  code: string;
+  discountType: CouponDiscountType;
+  discountValue: number;
+  maxUses: number | null;
+  usedCount: number;
+  expiresAt: string | null;
+  isActive: boolean;
+  note?: string | null;
+  tenantId?: string | null;
+  createdBy?: string | null;
+  createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
 
@@ -185,6 +204,7 @@ export interface GatewayAlertRecord {
 
 export interface PublicSettings {
   contactPhone: string;
+  contactWhatsapp?: string;
   contactEmail: string;
   contactAddress: string;
   updatedAt?: Timestamp | null;
@@ -1174,6 +1194,24 @@ export interface TenantOwnerAggregateRow {
     canPurgePermanently: boolean;
     daysUntilPurge: number | null;
   };
+}
+
+export type AnnouncementTone = 'info' | 'warning' | 'success';
+
+export interface AnnouncementRecord {
+  id: string;
+  title: string;
+  message: string;
+  tone: AnnouncementTone;
+  startsAtMs: number | null;
+  endsAtMs: number | null;
+  isActive: boolean;
+  ctaLabel?: string | null;
+  ctaUrl?: string | null;
+  tenantId?: string | null;
+  createdBy?: string | null;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
 }
 
 

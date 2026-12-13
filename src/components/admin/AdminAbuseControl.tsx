@@ -35,16 +35,19 @@ import {
   canActorPerformPermission,
   createOwnerActorSession,
 } from '../../utils/prompt09Rules';
+import { validateBdContactPhone } from '../../utils/adminTabHelpers';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 
 interface AdminAbuseControlProps {
   actorSession?: AdminActorSession;
   campaigns: CampaignRecord[];
+  onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 export function AdminAbuseControl({
   actorSession = createOwnerActorSession(),
   campaigns,
+  onShowToast,
 }: AdminAbuseControlProps) {
   const canApprove = canActorPerformPermission(actorSession, 'campaignApproval');
   const canManageAbuse = canActorPerformPermission(actorSession, 'manageBlockedWordsOptOut');
@@ -61,10 +64,12 @@ export function AdminAbuseControl({
     ...DEFAULT_GLOBAL_ABUSE_SETTINGS,
   });
   const [newWord, setNewWord] = useState('');
+  const [wordError, setWordError] = useState<string | null>(null);
 
   // Global Opt-outs
   const [optOuts, setOptOuts] = useState<AdminGlobalOptOutItem[]>([]);
   const [optPhone, setOptPhone] = useState('');
+  const [optPhoneError, setOptPhoneError] = useState<string | null>(null);
   const [optReason, setOptReason] = useState('');
   const [confirmRemoveOptOut, setConfirmRemoveOptOut] = useState<AdminGlobalOptOutItem | null>(
     null
@@ -123,6 +128,7 @@ export function AdminAbuseControl({
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setSaving(true);
     setFeedback(null);
     try {
@@ -144,11 +150,11 @@ export function AdminAbuseControl({
       });
       setLocked(true);
       setFeedback({ type: 'ok', text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'সংরক্ষণ করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'সংরক্ষণ করা যায়নি।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSaving(false);
     }
@@ -156,8 +162,17 @@ export function AdminAbuseControl({
 
   const handleAddBlockedWord = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
+    setWordError(null);
     const trimmed = newWord.trim();
-    if (!trimmed) return;
+    if (trimmed.length < 2) {
+      setWordError('কমপক্ষে ২ অক্ষরের ব্লক শব্দ লিখুন।');
+      return;
+    }
+    if (settings.blockedWords.some((w) => w.toLowerCase() === trimmed.toLowerCase())) {
+      setWordError('এই শব্দটি ইতিমধ্যেই তালিকায় আছে।');
+      return;
+    }
     const nextWords = Array.from(new Set([...settings.blockedWords, trimmed]));
     setSaving(true);
     setFeedback(null);
@@ -165,30 +180,33 @@ export function AdminAbuseControl({
       const res = await saveAdminAbuseSettingsApi({ ...settings, blockedWords: nextWords });
       setSettings((prev) => ({ ...prev, blockedWords: res.settings.blockedWords }));
       setNewWord('');
-      setFeedback({ type: 'ok', text: `"${trimmed}" ব্লক তালিকায় যোগ হয়েছে।` });
+      const okMsg = `"${trimmed}" ব্লক তালিকায় যোগ হয়েছে।`;
+      setFeedback({ type: 'ok', text: okMsg });
+      onShowToast?.(okMsg, 'success');
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'যোগ করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'যোগ করা যায়নি।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSaving(false);
     }
   };
 
   const handleRemoveBlockedWord = async (word: string) => {
+    if (saving) return;
     const nextWords = settings.blockedWords.filter((w) => w !== word);
     setSaving(true);
     setFeedback(null);
     try {
       const res = await saveAdminAbuseSettingsApi({ ...settings, blockedWords: nextWords });
       setSettings((prev) => ({ ...prev, blockedWords: res.settings.blockedWords }));
-      setFeedback({ type: 'ok', text: `"${word}" ব্লক তালিকা থেকে সরানো হয়েছে।` });
+      const okMsg = `"${word}" ব্লক তালিকা থেকে সরানো হয়েছে।`;
+      setFeedback({ type: 'ok', text: okMsg });
+      onShowToast?.(okMsg, 'success');
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'সরানো যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'সরানো যায়নি।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSaving(false);
     }
@@ -196,59 +214,68 @@ export function AdminAbuseControl({
 
   const handleAddOptOut = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
+    setOptPhoneError(null);
+    const check = validateBdContactPhone(optPhone, { required: true });
+    if (!check.ok) {
+      setOptPhoneError(check.errorBn);
+      return;
+    }
     setSaving(true);
     setFeedback(null);
     try {
       const res = await addAdminGlobalOptOutApi({
-        phone: optPhone.trim(),
+        phone: check.normalized,
         reason: optReason.trim() || undefined,
       });
       setOptPhone('');
       setOptReason('');
-      setFeedback({ type: 'ok', text: `${res.maskedPhone} — ${res.message}` });
+      const okMsg = `${res.maskedPhone} — ${res.message}`;
+      setFeedback({ type: 'ok', text: okMsg });
+      onShowToast?.(okMsg, 'success');
       const list = await fetchAdminGlobalOptOutsApi();
       setOptOuts(list);
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'যোগ করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'যোগ করা যায়নি।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSaving(false);
     }
   };
 
   const handleConfirmRemoveOptOut = async () => {
-    if (!confirmRemoveOptOut) return;
+    if (saving || !confirmRemoveOptOut) return;
     setSaving(true);
     setFeedback(null);
     try {
       const res = await removeAdminGlobalOptOutApi(confirmRemoveOptOut.id);
       setConfirmRemoveOptOut(null);
       setFeedback({ type: 'ok', text: res.message });
+      onShowToast?.(res.message, 'success');
       const list = await fetchAdminGlobalOptOutsApi();
       setOptOuts(list);
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'অপসারণ করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'অপসারণ করা যায়নি।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSaving(false);
     }
   };
 
   const handleApproveCampaign = async (c: CampaignRecord) => {
+    if (saving) return;
     setSaving(true);
     setFeedback(null);
     try {
       const res = await approveCampaignAdminApi(c.id);
       setFeedback({ type: 'ok', text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'অনুমোদন করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'অনুমোদন করা যায়নি।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSaving(false);
     }
@@ -256,7 +283,7 @@ export function AdminAbuseControl({
 
   const handleConfirmRejectCampaign = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!rejectModalCamp) return;
+    if (saving || !rejectModalCamp) return;
     setSaving(true);
     setFeedback(null);
     try {
@@ -264,11 +291,11 @@ export function AdminAbuseControl({
       setRejectModalCamp(null);
       setRejectReason('');
       setFeedback({ type: 'ok', text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'প্রত্যাখ্যান করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'প্রত্যাখ্যান করা যায়নি।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSaving(false);
     }
@@ -276,7 +303,7 @@ export function AdminAbuseControl({
 
   const handleConfirmProposeReduce = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!reduceModalCamp) return;
+    if (saving || !reduceModalCamp) return;
     setSaving(true);
     setFeedback(null);
     try {
@@ -805,21 +832,31 @@ export function AdminAbuseControl({
             এই শব্দগুলোর তালিকা শুধুমাত্র সুপার অ্যাডমিনের জন্য। ক্যাম্পেইন বা সাধারণ বার্তায় এসব শব্দ থাকলে তা অনুমোদনের অপেক্ষায় থাকবে, কিন্তু গ্রাহক কখনোই তালিকার কোনো শব্দ দেখতে পাবেন না। OTP ও জরুরি অ্যালার্ট এতে আটকাবে না।
           </div>
 
-          <form onSubmit={handleAddBlockedWord} className="flex flex-wrap gap-2">
-            <input
-              type="text"
-              value={newWord}
-              onChange={(e) => setNewWord(e.target.value)}
-              placeholder="নতুন ব্লক শব্দ লিখুন (বাংলা বা ইংরেজি)..."
-              className="flex-1 min-w-[200px] min-h-[42px] px-3.5 rounded-xl border border-[#D8D1C5] bg-white text-sm"
-            />
-            <button
-              type="submit"
-              disabled={saving || !newWord.trim()}
-              className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-            >
-              <Plus className="w-4 h-4" /> শব্দ যোগ করুন
-            </button>
+          <form onSubmit={handleAddBlockedWord} className="space-y-1.5">
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={newWord}
+                onChange={(e) => {
+                  setNewWord(e.target.value);
+                  setWordError(null);
+                }}
+                placeholder="নতুন ব্লক শব্দ লিখুন (বাংলা বা ইংরেজি)..."
+                className="flex-1 min-w-[200px] min-h-[42px] px-3.5 rounded-xl border border-[#D8D1C5] bg-white text-sm"
+              />
+              <button
+                type="submit"
+                disabled={saving || !newWord.trim()}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <Plus className="w-4 h-4" /> {saving ? 'যোগ হচ্ছে...' : 'শব্দ যোগ করুন'}
+              </button>
+            </div>
+            {wordError && (
+              <p role="alert" className="text-xs font-medium text-[#B42318]">
+                {wordError}
+              </p>
+            )}
           </form>
 
           {settings.blockedWords.length === 0 ? (
@@ -857,29 +894,39 @@ export function AdminAbuseControl({
             <p className="text-xs text-[#4E5E59]">
               গ্লোবাল Opt-Out নম্বরগুলোতে সব গ্রাহকের প্রচারণামূলক ক্যাম্পেইন/বাল্ক SMS স্বয়ংক্রিয়ভাবে বাদ যাবে (OTP ও জরুরি অ্যালার্ট চালু থাকবে)। নম্বরগুলো হ্যাশ ও আংশিক মাস্ক অবস্থায় সংরক্ষিত থাকে।
             </p>
-            <form onSubmit={handleAddOptOut} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <input
-                type="tel"
-                value={optPhone}
-                onChange={(e) => setOptPhone(e.target.value)}
-                placeholder="01712345678"
-                required
-                className="min-h-[42px] px-3.5 rounded-xl border border-[#D8D1C5] font-mono text-sm"
-              />
-              <input
-                type="text"
-                value={optReason}
-                onChange={(e) => setOptReason(e.target.value)}
-                placeholder="কারণ (যেমন: প্রাপকের অভিযোগ)"
-                className="min-h-[42px] px-3.5 rounded-xl border border-[#D8D1C5] text-sm"
-              />
-              <button
-                type="submit"
-                disabled={saving}
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
-              >
-                <UserX className="w-4 h-4" /> Opt-Out যোগ করুন
-              </button>
+            <form onSubmit={handleAddOptOut} className="space-y-1.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <input
+                  type="tel"
+                  value={optPhone}
+                  onChange={(e) => {
+                    setOptPhone(e.target.value);
+                    setOptPhoneError(null);
+                  }}
+                  placeholder="01712345678"
+                  required
+                  className="min-h-[42px] px-3.5 rounded-xl border border-[#D8D1C5] font-mono text-sm"
+                />
+                <input
+                  type="text"
+                  value={optReason}
+                  onChange={(e) => setOptReason(e.target.value)}
+                  placeholder="কারণ (যেমন: প্রাপকের অভিযোগ)"
+                  className="min-h-[42px] px-3.5 rounded-xl border border-[#D8D1C5] text-sm"
+                />
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <UserX className="w-4 h-4" /> {saving ? 'যোগ হচ্ছে...' : 'Opt-Out যোগ করুন'}
+                </button>
+              </div>
+              {optPhoneError && (
+                <p role="alert" className="text-xs font-medium text-[#B42318]">
+                  {optPhoneError}
+                </p>
+              )}
             </form>
           </div>
 

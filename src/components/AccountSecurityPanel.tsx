@@ -30,6 +30,8 @@ import {
   submitMyDeletionRequestApi,
 } from '../services/prompt11Service';
 import type { DataDeletionRequestRecord, UserSessionRecord } from '../types/models';
+import { auth } from '../lib/firebase';
+import { ensureCurrentSessionIncluded } from '../utils/adminTabHelpers';
 import { validateLinkPasswordForm, type LinkedProviderState } from '../utils/authFormRules';
 import { formatNumber } from '../utils/smsUtils';
 import { useOffline } from './OfflineContext';
@@ -108,7 +110,18 @@ export function AccountSecurityPanel({
           enrolledAtIso: null,
         })),
       ]);
-      setSessions(sRes.sessions);
+      const fbUser = auth.currentUser;
+      const lastSignInMs = fbUser?.metadata?.lastSignInTime
+        ? Date.parse(fbUser.metadata.lastSignInTime)
+        : null;
+      const mergedSessions = ensureCurrentSessionIncluded({
+        sessions: sRes.sessions,
+        portal,
+        uid: fbUser?.uid ?? null,
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
+        lastSignInMs: Number.isFinite(lastSignInMs ?? NaN) ? lastSignInMs : null,
+      });
+      setSessions(mergedSessions);
       setIdleHours(
         portal === 'admin' ? sRes.idleTimeoutHours.admin : sRes.idleTimeoutHours.merchant
       );

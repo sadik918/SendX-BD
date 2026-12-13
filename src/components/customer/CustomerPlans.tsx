@@ -225,13 +225,13 @@ export function CustomerPlans({
             </div>
           ))}
         </div>
-      ) : plans.length === 0 ? (
+      ) : plans.filter((p) => p.isActive !== false).length === 0 ? (
         <div className="card-surface p-8 text-center text-sm text-[#5A6A65]">
           এখনও কোনো প্ল্যান যুক্ত করা হয়নি।
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5 items-stretch">
-          {plans.map((plan) => {
+          {plans.filter((p) => p.isActive !== false).map((plan) => {
             const perSms = (plan.priceBdt / Math.max(1, plan.smsCount)).toFixed(2);
             const busy = submittingPlanId === plan.id;
             return (

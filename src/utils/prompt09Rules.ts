@@ -227,6 +227,7 @@ export function createOwnerActorSession(tenantId: string | null = null): AdminAc
 // Strictly OWNER-ONLY sections and audit categories (NEVER grantable to staff)
 export const OWNER_ONLY_ADMIN_TABS: readonly AdminTabId[] = [
   'providers',
+  'announcements',
   'staff',
   'licences',
   'branding',
@@ -250,6 +251,7 @@ export const ADMIN_TAB_REQUIRED_PERMISSIONS: Record<
   dashboard: { anyOf: ['viewDashboard'] },
   alerts: { anyOf: ['viewDashboard', 'viewGatewayPhones', 'campaignApproval'] },
   gateway: { anyOf: ['viewGatewayPhones', 'remotePhoneCommands', 'pairDisconnectPhone'] },
+  gateway_health: { anyOf: ['viewGatewayPhones', 'viewReports'] },
   payments: { anyOf: ['viewPayments', 'manualMarkPaid'] },
   profit: { anyOf: ['viewProfitCost'] },
   reports: { anyOf: ['viewReports'] },
@@ -258,7 +260,9 @@ export const ADMIN_TAB_REQUIRED_PERMISSIONS: Record<
   },
   abuse: { anyOf: ['campaignApproval', 'manageBlockedWordsOptOut'] },
   support: { anyOf: ['replySupportTickets'] },
+  announcements: { ownerOnly: true },
   plans: { anyOf: ['managePlans'] },
+  coupons: { anyOf: ['manageCoupons'] },
   simstock: { anyOf: ['viewGatewayPhones', 'viewProfitCost'] },
   queue: { anyOf: ['viewReports', 'viewGatewayPhones'] },
   providers: { ownerOnly: true, platformOwnerOnly: true },
@@ -325,6 +329,7 @@ export function getFirstAllowedAdminTab(
         'abuse',
         'reports',
         'plans',
+        'coupons',
         'simstock',
         'queue',
         'audits',

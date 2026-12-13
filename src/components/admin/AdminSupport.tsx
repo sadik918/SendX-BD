@@ -34,9 +34,10 @@ import { usePreferences } from '../PreferencesContext';
 
 interface AdminSupportProps {
   tickets: SupportTicketRecord[];
+  onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
-export function AdminSupport({ tickets }: AdminSupportProps) {
+export function AdminSupport({ tickets, onShowToast }: AdminSupportProps) {
   const { isOnline, getBlockedMessage } = useOffline();
   const { tr } = usePreferences();
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -111,9 +112,11 @@ export function AdminSupport({ tickets }: AdminSupportProps) {
 
   const handleAdminReply = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedTicket || !replyText.trim()) return;
+    if (submitting || !selectedTicket || !replyText.trim()) return;
     if (!isOnline) {
-      setFeedback({ type: 'err', text: getBlockedMessage() });
+      const msg = getBlockedMessage();
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
       return;
     }
     setSubmitting(true);
@@ -127,20 +130,22 @@ export function AdminSupport({ tickets }: AdminSupportProps) {
       setReplyText('');
       replyDraft.clearDraft();
       setFeedback({ type: 'ok', text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'উত্তর পাঠানো যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'উত্তর পাঠানো যায়নি।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleStatusChange = async (st: SupportTicketStatus) => {
-    if (!selectedTicket) return;
+    if (submitting || !selectedTicket) return;
     if (!isOnline) {
-      setFeedback({ type: 'err', text: getBlockedMessage() });
+      const msg = getBlockedMessage();
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
       return;
     }
     setSubmitting(true);
@@ -148,11 +153,11 @@ export function AdminSupport({ tickets }: AdminSupportProps) {
     try {
       const res = await updateSupportTicketStatusAdminApi(selectedTicket.id, st);
       setFeedback({ type: 'ok', text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'অবস্থা আপডেট করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'অবস্থা আপডেট করা যায়নি।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSubmitting(false);
     }
@@ -160,9 +165,11 @@ export function AdminSupport({ tickets }: AdminSupportProps) {
 
   const handleAddInternalNote = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedTicket || !noteText.trim()) return;
+    if (submitting || !selectedTicket || !noteText.trim()) return;
     if (!isOnline) {
-      setFeedback({ type: 'err', text: getBlockedMessage() });
+      const msg = getBlockedMessage();
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
       return;
     }
     setSubmitting(true);
@@ -171,11 +178,11 @@ export function AdminSupport({ tickets }: AdminSupportProps) {
       const res = await addTicketInternalNoteAdminApi(selectedTicket.id, noteText.trim());
       setNoteText('');
       setFeedback({ type: 'ok', text: res.message });
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'নোট সংরক্ষণ করা যায়নি।',
-      });
+      const msg = err instanceof Error ? err.message : 'নোট সংরক্ষণ করা যায়নি।';
+      setFeedback({ type: 'err', text: msg });
+      onShowToast?.(msg, 'error');
     } finally {
       setSubmitting(false);
     }

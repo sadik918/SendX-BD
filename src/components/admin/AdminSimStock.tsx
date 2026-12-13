@@ -37,6 +37,7 @@ interface AdminSimStockProps {
   entries: SimStockEntry[];
   alertSettings: SimAlertSettings;
   totalCreditsSold: number;
+  onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 function formatUnitCostBn(entry: SimStockEntry): string {
@@ -56,6 +57,7 @@ export function AdminSimStock({
   entries,
   alertSettings,
   totalCreditsSold,
+  onShowToast,
 }: AdminSimStockProps) {
   const { isOnline, getBlockedMessage } = useOffline();
   const isOwner = actorSession ? actorSession.isOwner : true;
@@ -287,6 +289,12 @@ export function AdminSimStock({
     e.preventDefault();
     setSettingsErr(null);
     setSettingsMsg(null);
+    if (!isOnline) {
+      const msg = getBlockedMessage();
+      setSettingsErr(msg);
+      onShowToast?.(msg, 'error');
+      return;
+    }
     setSavingSettings(true);
     try {
       const res = await adminSaveSimAlertsApi({
@@ -297,38 +305,23 @@ export function AdminSimStock({
       });
       setEditingSettings(false);
       setSettingsMsg(res.message);
+      onShowToast?.(res.message, 'success');
     } catch (err) {
-      setSettingsErr(err instanceof Error ? err.message : 'সেটিংস সংরক্ষণ করা যায়নি।');
+      const msg = err instanceof Error ? err.message : 'সেটিংস সংরক্ষণ করা যায়নি।';
+      setSettingsErr(msg);
+      onShowToast?.(msg, 'error');
     } finally {
       setSavingSettings(false);
     }
   };
 
-  const handleToggleHardStop = async () => {
-    if (!isOwner) return;
-    const nextVal = !hardStop;
-    setHardStop(nextVal);
+  const handleCancelThresholds = () => {
+    setThHigh(String(alertSettings.thresholdHigh));
+    setThMed(String(alertSettings.thresholdMedium));
+    setThLow(String(alertSettings.thresholdLow));
+    setHardStop(alertSettings.hardStopOnEmptyStock);
     setSettingsErr(null);
-    setSettingsMsg(null);
-    setSavingSettings(true);
-    try {
-      await adminSaveSimAlertsApi({
-        thresholdHigh: Number(thHigh),
-        thresholdMedium: Number(thMed),
-        thresholdLow: Number(thLow),
-        hardStopOnEmptyStock: nextVal,
-      });
-      setSettingsMsg(
-        nextVal
-          ? 'স্টক শেষ হলে পাঠানো বন্ধ চালু করা হয়েছে।'
-          : 'স্টক শেষ হলে পাঠানো বন্ধ নিষ্ক্রিয় করা হয়েছে।'
-      );
-    } catch (err) {
-      setHardStop(!nextVal);
-      setSettingsErr(err instanceof Error ? err.message : 'সেটিংস আপডেট করা যায়নি।');
-    } finally {
-      setSavingSettings(false);
-    }
+    setEditingSettings(false);
   };
 
   return (
@@ -475,19 +468,28 @@ export function AdminSimStock({
         </div>
       )}
 
-      {/* Alert Thresholds & Hard-Stop Switch */}
+      {/* Alert Thresholds & Hard-Stop Switch (Single Consistent Lock/Unlock Flow) */}
       <div className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-lg font-bold text-[#122622]">লো-স্টক অ্যালার্ট ও হার্ড-স্টপ</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-lg font-bold text-[#122622]">লো-স্টক অ্যালার্ট ও হার্ড-স্টপ</h2>
+            {!editingSettings && (
+              <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
+                <Lock className="w-3.5 h-3.5" />
+                লক করা
+              </span>
+            )}
+          </div>
           {isOwner && !editingSettings && (
             <button
               type="button"
+              data-testid="sim-alerts-edit-btn"
               onClick={() => {
                 setSettingsMsg(null);
                 setSettingsErr(null);
                 setEditingSettings(true);
               }}
-              className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-[#0E6B5C]/25 text-[#0E6B5C] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#EEF6F4] cursor-pointer"
+              className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#0E6B5C] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#0B564A] cursor-pointer"
             >
               <Pencil className="w-3.5 h-3.5" />
               সম্পাদনা
@@ -495,7 +497,7 @@ export function AdminSimStock({
           )}
         </div>
 
-        {/* Hard-stop toggle switch */}
+        {/* Hard-stop toggle switch (locked together with thresholds until Edit) */}
         <div className="flex items-center justify-between gap-4 py-3 border-y border-[#F0EAE1]">
           <div className="space-y-0.5">
             <div className="text-sm font-semibold text-[#122622]">স্টক শেষ হলে পাঠানো বন্ধ</div>
@@ -509,10 +511,13 @@ export function AdminSimStock({
             role="switch"
             aria-checked={hardStop}
             aria-label="স্টক শেষ হলে পাঠানো বন্ধ"
-            disabled={savingSettings || !isOwner}
-            onClick={handleToggleHardStop}
+            data-testid="sim-hard-stop-switch"
+            disabled={!editingSettings || savingSettings || !isOwner}
+            onClick={() => setHardStop((prev) => !prev)}
             className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
-              isOwner ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'
+              editingSettings && isOwner && !savingSettings
+                ? 'cursor-pointer'
+                : 'cursor-not-allowed opacity-60'
             } ${hardStop ? 'bg-[#0E6B5C]' : 'bg-[#D2CBC0]'}`}
           >
             <span
@@ -606,7 +611,7 @@ export function AdminSimStock({
               <button
                 type="button"
                 disabled={savingSettings}
-                onClick={() => setEditingSettings(false)}
+                onClick={handleCancelThresholds}
                 className="min-h-[42px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
               >
                 বাতিল

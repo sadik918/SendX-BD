@@ -17,6 +17,8 @@ import {
   readApiJson,
 } from '../config/apiConfig';
 import {
+  AUTH_FLOW_TIMEOUT_MS,
+  AuthTimeoutError,
   evaluateAccountLinkState,
   evaluatePasswordStrength,
   isValidEmailAddress,
@@ -24,6 +26,7 @@ import {
   validateLinkPasswordForm,
   validateMerchantAuthForm,
   validateOptionalBdPhone,
+  withAuthTimeout,
 } from './authFormRules';
 import {
   evaluateServerAdminEligibility,
@@ -438,6 +441,22 @@ test('evaluateAccountLinkState and validateLinkPasswordForm enforce same-account
     true
   );
 });
+
+test('withAuthTimeout enforces 15s cap and surfaces localized Bangla/English timeout messages', async () => {
+  assert.equal(AUTH_FLOW_TIMEOUT_MS, 15_000);
+  const okVal = await withAuthTimeout(Promise.resolve('done'), 1_000, 'bn');
+  assert.equal(okVal, 'done');
+
+  await assert.rejects(
+    () => withAuthTimeout(new Promise(() => {}), 500, 'bn'),
+    (err: unknown) =>
+      err instanceof AuthTimeoutError &&
+      err.code === 'AUTH_TIMEOUT' &&
+      err.getLocalizedMessage('bn').includes('১৫ সেকেন্ড') &&
+      err.getLocalizedMessage('en').includes('15 seconds')
+  );
+});
+
 
 
 

@@ -535,7 +535,7 @@ service cloud.firestore {
           (
             isOwner(userId) &&
             existing().isActive == true &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'updatedAt'])
           ) ||
           (
             isOwner(userId) &&

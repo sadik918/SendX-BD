@@ -164,93 +164,179 @@ function getTsMs(val: unknown): number {
   return 0;
 }
 
+const pendingRegistrationProfileMap = new Map<
+  string,
+  { name?: string | null; phone?: string | null; storedAtMs: number }
+>();
+const inFlightBootstrapByUid = new Map<string, Promise<UserProfile>>();
+
+function consumePendingRegistrationProfile(
+  email: string
+): { name?: string | null; phone?: string | null } | null {
+  const key = email.trim().toLowerCase();
+  if (!key) return null;
+  const entry = pendingRegistrationProfileMap.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.storedAtMs > 120_000) {
+    pendingRegistrationProfileMap.delete(key);
+    return null;
+  }
+  return entry;
+}
+
 export async function ensureOrBootstrapUserProfile(
   fbUser: User,
   fallbackName?: string,
   optionalPhone?: string | null
 ): Promise<UserProfile> {
   const uid = fbUser.uid;
-  const userRef = doc(db, 'users', uid);
-  const existingSnap = await getDoc(userRef);
-  if (existingSnap.exists()) {
-    const cleanExistingEmail = (fbUser.email || '').trim().toLowerCase();
-    const { tenantId: currentTid } = getActiveTenantRequestContext();
-    const isVerifiedOwnerExisting =
-      !currentTid &&
-      (cleanExistingEmail === OWNER_EMAIL.trim().toLowerCase() ||
-        (cleanExistingEmail === PROJECT_OWNER_GOOGLE_EMAIL.trim().toLowerCase() &&
-          fbUser.emailVerified));
-    if (isVerifiedOwnerExisting) {
-      void seedInitialAdminDataIfEmpty().catch(() => {});
-    }
-    return existingSnap.data() as UserProfile;
+  const existingInFlight = inFlightBootstrapByUid.get(uid);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  const cleanEmail = (fbUser.email || '').trim().toLowerCase().slice(0, 160);
-  const cleanName = (fallbackName || fbUser.displayName || cleanEmail.split('@')[0] || 'ব্যবহারকারী')
-    .trim()
-    .slice(0, 100);
-  const cleanPhone = optionalPhone ? optionalPhone.trim().slice(0, 24) : '';
-  const { tenantId: activeTenantId } = getActiveTenantRequestContext();
+  const runBootstrap = async (): Promise<UserProfile> => {
+    const userRef = doc(db, 'users', uid);
+    const cleanEmail = (fbUser.email || '').trim().toLowerCase().slice(0, 160);
+    const pendingReg = consumePendingRegistrationProfile(cleanEmail);
+    const effectiveFallbackName = fallbackName || pendingReg?.name || '';
+    const effectiveOptionalPhone = optionalPhone ?? pendingReg?.phone ?? null;
 
-  const isConfiguredOwner =
-    !activeTenantId &&
-    (cleanEmail === OWNER_EMAIL.trim().toLowerCase() ||
-      (isEmailInSuperAdminList(cleanEmail, SUPER_ADMIN_EMAILS) &&
-        (cleanEmail !== PROJECT_OWNER_GOOGLE_EMAIL.trim().toLowerCase() || fbUser.emailVerified)));
+    const existingSnap = await getDoc(userRef);
+    if (existingSnap.exists()) {
+      pendingRegistrationProfileMap.delete(cleanEmail);
+      const { tenantId: currentTid } = getActiveTenantRequestContext();
+      const isVerifiedOwnerExisting =
+        !currentTid &&
+        (cleanEmail === OWNER_EMAIL.trim().toLowerCase() ||
+          (cleanEmail === PROJECT_OWNER_GOOGLE_EMAIL.trim().toLowerCase() &&
+            fbUser.emailVerified));
+      if (isVerifiedOwnerExisting) {
+        void seedInitialAdminDataIfEmpty().catch(() => {});
+      }
+      return existingSnap.data() as UserProfile;
+    }
 
-  let assignedRole: 'customer' | 'super_admin' = 'customer';
+    const cleanName = (
+      effectiveFallbackName ||
+      fbUser.displayName ||
+      cleanEmail.split('@')[0] ||
+      'ব্যবহারকারী'
+    )
+      .trim()
+      .slice(0, 100);
+    const cleanPhone = effectiveOptionalPhone ? effectiveOptionalPhone.trim().slice(0, 24) : '';
+    const { tenantId: activeTenantId } = getActiveTenantRequestContext();
 
-  if (isConfiguredOwner) {
+    const isConfiguredOwner =
+      !activeTenantId &&
+      (cleanEmail === OWNER_EMAIL.trim().toLowerCase() ||
+        (isEmailInSuperAdminList(cleanEmail, SUPER_ADMIN_EMAILS) &&
+          (cleanEmail !== PROJECT_OWNER_GOOGLE_EMAIL.trim().toLowerCase() || fbUser.emailVerified)));
+
+    let assignedRole: 'customer' | 'super_admin' = 'customer';
+
+    if (isConfiguredOwner) {
+      try {
+        const bootstrapSnap = await getDoc(doc(db, 'settings', 'bootstrap'));
+        if (!bootstrapSnap.exists()) {
+          assignedRole = 'super_admin';
+        }
+      } catch {
+        assignedRole = 'customer';
+      }
+    }
+
+    const userPayload = {
+      uid,
+      name: cleanName,
+      email: cleanEmail,
+      ...(cleanPhone ? { phone: cleanPhone } : {}),
+      role: assignedRole,
+      isActive: true,
+      planId: null,
+      planName: null,
+      smsBalance: 0,
+      totalCreditsGiven: 0,
+      totalSent: 0,
+      totalPending: 0,
+      ...(activeTenantId ? { tenantId: activeTenantId } : {}),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
     try {
-      const bootstrapSnap = await getDoc(doc(db, 'settings', 'bootstrap'));
-      if (!bootstrapSnap.exists()) {
-        assignedRole = 'super_admin';
+      if (assignedRole === 'super_admin') {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'settings', 'bootstrap'), {
+          ownerUid: uid,
+          plansSeeded: false,
+          createdAt: serverTimestamp(),
+        });
+        batch.set(userRef, userPayload);
+        await batch.commit();
+
+        await seedInitialAdminDataIfEmpty();
+      } else {
+        await setDoc(userRef, userPayload);
+      }
+    } catch (error) {
+      // If another concurrent call/tab created users/{uid} milliseconds earlier, read and use it
+      try {
+        const racedSnap = await getDoc(userRef);
+        if (racedSnap.exists()) {
+          pendingRegistrationProfileMap.delete(cleanEmail);
+          return racedSnap.data() as UserProfile;
+        }
+      } catch {
+        // Ignore secondary read failure and surface original error below
+      }
+      const fsCode =
+        typeof error === 'object' && error && 'code' in error
+          ? String((error as { code?: unknown }).code || '')
+          : '';
+      const wrapped = new Error(
+        error instanceof Error ? error.message : 'প্রোফাইল তৈরি করা যায়নি।'
+      ) as Error & { code?: string };
+      if (fsCode) wrapped.code = fsCode;
+      throw wrapped;
+    }
+
+    pendingRegistrationProfileMap.delete(cleanEmail);
+
+    try {
+      const savedSnap = await getDoc(userRef);
+      if (savedSnap.exists()) {
+        return savedSnap.data() as UserProfile;
       }
     } catch {
-      assignedRole = 'customer';
+      // Fall back to hydrated local representation below
     }
-  }
 
-  const userPayload = {
-    uid,
-    name: cleanName,
-    email: cleanEmail,
-    ...(cleanPhone ? { phone: cleanPhone } : {}),
-    role: assignedRole,
-    isActive: true,
-    planId: null,
-    planName: null,
-    smsBalance: 0,
-    totalCreditsGiven: 0,
-    totalSent: 0,
-    totalPending: 0,
-    ...(activeTenantId ? { tenantId: activeTenantId } : {}),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    return {
+      uid,
+      name: cleanName,
+      email: cleanEmail,
+      ...(cleanPhone ? { phone: cleanPhone } : {}),
+      role: assignedRole,
+      isActive: true,
+      planId: null,
+      planName: null,
+      smsBalance: 0,
+      totalCreditsGiven: 0,
+      totalSent: 0,
+      totalPending: 0,
+      ...(activeTenantId ? { tenantId: activeTenantId } : {}),
+      createdAt: null,
+      updatedAt: null,
+    } as UserProfile;
   };
 
-  try {
-    if (assignedRole === 'super_admin') {
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'settings', 'bootstrap'), {
-        ownerUid: uid,
-        plansSeeded: false,
-        createdAt: serverTimestamp(),
-      });
-      batch.set(userRef, userPayload);
-      await batch.commit();
-
-      await seedInitialAdminDataIfEmpty();
-    } else {
-      await setDoc(userRef, userPayload);
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `users/${uid}`);
-  }
-
-  const savedSnap = await getDoc(userRef);
-  return savedSnap.data() as UserProfile;
+  const promise = runBootstrap().finally(() => {
+    inFlightBootstrapByUid.delete(uid);
+  });
+  inFlightBootstrapByUid.set(uid, promise);
+  return promise;
 }
 
 export async function registerAccount(
@@ -310,7 +396,21 @@ export async function registerAccount(
     }
   }
 
-  const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+  // Stash name/phone BEFORE Firebase creates the user so onAuthStateChanged bootstrap uses exact fields
+  pendingRegistrationProfileMap.set(cleanEmail, {
+    name: cleanName,
+    phone: cleanPhone,
+    storedAtMs: Date.now(),
+  });
+
+  let cred;
+  try {
+    cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+  } catch (err) {
+    pendingRegistrationProfileMap.delete(cleanEmail);
+    throw err;
+  }
+
   try {
     await updateProfile(cred.user, { displayName: cleanName });
   } catch {
@@ -560,7 +660,8 @@ export function subscribePublicSettings(
 
 export function subscribeUserProfile(
   uid: string,
-  onChange: (profile: UserProfile | null) => void
+  onChange: (profile: UserProfile | null) => void,
+  onError?: (error: unknown) => void
 ): Unsubscribe {
   return onSnapshot(
     doc(db, 'users', uid),
@@ -568,7 +669,9 @@ export function subscribeUserProfile(
       onChange(snap.exists() ? (snap.data() as UserProfile) : null);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.GET, `users/${uid}`);
+      if (onError) {
+        onError(error);
+      }
     }
   );
 }
@@ -3101,9 +3204,23 @@ export async function fetchPortalSessionStatus(
     method: 'GET',
     headers,
   });
-  const data = (await res.json()) as PortalSessionStatus & { message?: string };
+  const data = (await res.json()) as PortalSessionStatus & {
+    message?: string;
+    messageEn?: string;
+    errorCode?: string;
+  };
   if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'সেশন যাচাই করা যায়নি।');
+    const err = new Error(data.message || 'সেশন যাচাই করা যায়নি।') as Error & {
+      status?: number;
+      errorCode?: string;
+      messageBn?: string;
+      messageEn?: string;
+    };
+    err.status = res.status;
+    err.errorCode = data.errorCode;
+    err.messageBn = data.message;
+    err.messageEn = data.messageEn;
+    throw err;
   }
   return data;
 }

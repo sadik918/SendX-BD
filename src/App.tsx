@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
+import { AlertCircle, CheckCircle2, X } from 'lucide-react';
 import {
   applyBrandCssVariables,
   BrandContext,
@@ -11,7 +12,7 @@ import { BrandWordmark } from './components/BrandWordmark';
 import { DeveloperDocsPage } from './components/DeveloperDocsPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LandingPage } from './components/LandingPage';
-import { MerchantAuthPage } from './components/MerchantAuthPage';
+import { mapPortalAuthError, MerchantAuthPage } from './components/MerchantAuthPage';
 import { NotFoundPage } from './components/NotFoundPage';
 import { OfflineProvider } from './components/OfflineContext';
 import { PreferencesProvider, usePreferences } from './components/PreferencesContext';
@@ -70,6 +71,7 @@ import {
   type AdminTabId,
   type MerchantTabId,
 } from './utils/portalRules';
+import { AUTH_FLOW_TIMEOUT_MS, withAuthTimeout } from './utils/authFormRules';
 import { DEFAULT_PUBLIC_SITE_CONTENT } from './utils/prompt05Rules';
 import { DEFAULT_MAINTENANCE_SETTINGS } from './utils/prompt11Rules';
 
@@ -151,10 +153,39 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
   );
   const [adminExternalError, setAdminExternalError] = useState<string | null>(null);
   const [merchantExternalError, setMerchantExternalError] = useState<string | null>(null);
+  const [rememberedMerchantEmail, setRememberedMerchantEmail] = useState<string>('');
+  const [authToast, setAuthToast] = useState<{
+    id: number;
+    kind: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const authToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingMerchantAuthIntentRef = useRef<'login' | 'register' | 'google' | null>(null);
   const [totpChallengePortal, setTotpChallengePortal] = useState<'admin' | 'merchant' | null>(null);
   const [loginSecurityNotice, setLoginSecurityNotice] = useState<string | null>(null);
   const loggedAdminSuccessUidRef = useRef<string | null>(null);
   const registeredSessionKeyRef = useRef<string | null>(null);
+
+  const showAuthToast = useCallback((kind: 'success' | 'error', message: string) => {
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    if (authToastTimerRef.current !== null) {
+      clearTimeout(authToastTimerRef.current);
+    }
+    setAuthToast({ id: Date.now(), kind, message: trimmed });
+    authToastTimerRef.current = setTimeout(() => {
+      setAuthToast(null);
+      authToastTimerRef.current = null;
+    }, 6_000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (authToastTimerRef.current !== null) {
+        clearTimeout(authToastTimerRef.current);
+      }
+    };
+  }, []);
 
   const [plans, setPlans] = useState<PlanRecord[]>([]);
   const [plansLoading, setPlansLoading] = useState(true);
@@ -443,18 +474,29 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
     navigateTo,
   ]);
 
-  // Authenticated profile subscription
+  // Authenticated profile subscription (never clobber an already-bootstrapped profile with transient null)
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
     setProfileLoading(true);
-    const unsubProfile = subscribeUserProfile(firebaseUser.uid, (profile) => {
-      setUserProfile(profile);
-      setProfileLoading(false);
-    });
+    const uid = firebaseUser.uid;
+    const unsubProfile = subscribeUserProfile(
+      uid,
+      (profile) => {
+        if (profile) {
+          setUserProfile(profile);
+        } else {
+          setUserProfile((prev) => (prev && prev.uid === uid ? prev : null));
+        }
+        setProfileLoading(false);
+      },
+      () => {
+        setProfileLoading(false);
+      }
+    );
     return unsubProfile;
   }, [authReady, firebaseUser]);
 
-  // Strict server-side portal gate verification (Zero-flash before mounting either shell)
+  // Strict server-side portal gate verification (Zero-flash before mounting either shell, 15s timeout)
   useEffect(() => {
     if (!authReady || !firebaseUser || tenantCtxLoading || tenantCtx?.notFoundSlug) return;
     if (resolved.adminInviteToken || resolved.portal === 'setup') return;
@@ -465,19 +507,29 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
     const runVerification = async () => {
       try {
+        const curLang = languageRef.current;
         const shouldBootstrap =
           resolved.portal === 'merchant' ||
           (!resolvedTenantId && isEmailInSuperAdminList(firebaseUser.email, SUPER_ADMIN_EMAILS));
 
-        if (shouldBootstrap) {
-          await ensureOrBootstrapUserProfile(firebaseUser);
-        }
+        const verifyPromise = (async () => {
+          let bootstrapped: UserProfile | null = null;
+          if (shouldBootstrap) {
+            bootstrapped = await ensureOrBootstrapUserProfile(firebaseUser);
+            if (!cancelled && bootstrapped) {
+              setUserProfile(bootstrapped);
+              setProfileLoading(false);
+            }
+          }
 
-        const status = await fetchPortalSessionStatus();
+          const status = await fetchPortalSessionStatus();
+          return { bootstrapped, status };
+        })();
+
+        const { status } = await withAuthTimeout(verifyPromise, AUTH_FLOW_TIMEOUT_MS, curLang);
         if (cancelled) return;
 
         if (status.sessionRevoked || status.sessionIdleExpired) {
-          const curLang = languageRef.current;
           const revokedMsg = status.sessionIdleExpired
             ? curLang === 'en'
               ? 'Your session expired due to inactivity. Please log in again.'
@@ -495,9 +547,13 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
                 : 'সেশন বাতিল করা হয়েছে।',
             });
           } else if (resolved.portal === 'merchant') {
+            if (firebaseUser.email) setRememberedMerchantEmail(firebaseUser.email);
             setMerchantExternalError(revokedMsg);
+            showAuthToast('error', revokedMsg);
+            pendingMerchantAuthIntentRef.current = null;
           }
-          await logoutAccount();
+          setVerifyState('rejected');
+          await logoutAccount().catch(() => {});
           return;
         }
 
@@ -514,7 +570,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
               email: firebaseUser.email || undefined,
               reasonBn: rejectedBn,
             });
-            await logoutAccount();
+            await logoutAccount().catch(() => {});
             return;
           }
 
@@ -523,9 +579,9 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
           if (registeredSessionKeyRef.current !== sessionKey) {
             registeredSessionKeyRef.current = sessionKey;
             try {
-              const rec = await recordLoginSuccessApi('admin');
+              const rec = await withAuthTimeout(recordLoginSuccessApi('admin'), 5_000, curLang);
               if (rec.previousFailedCount > 0 && rec.noticeBn) {
-                setLoginSecurityNotice(languageRef.current === 'en' ? rec.noticeEn || rec.noticeBn : rec.noticeBn);
+                setLoginSecurityNotice(curLang === 'en' ? rec.noticeEn || rec.noticeBn : rec.noticeBn);
               }
               if (rec.totpRequired) needsTotp = true;
             } catch {
@@ -560,15 +616,18 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         if (resolved.portal === 'merchant') {
           if (!status.merchantAllowed) {
             const merchantMsg =
-              languageRef.current === 'en'
+              curLang === 'en'
                 ? status.merchantRejectedReasonEn ||
                   status.merchantRejectedReasonBn ||
                   'This account cannot access the merchant portal.'
                 : status.merchantRejectedReasonBn ||
                   'এই অ্যাকাউন্ট দিয়ে মার্চেন্ট পোর্টালে প্রবেশ করা যাবে না।';
+            if (firebaseUser.email) setRememberedMerchantEmail(firebaseUser.email);
             setMerchantExternalError(merchantMsg);
+            showAuthToast('error', merchantMsg);
+            pendingMerchantAuthIntentRef.current = null;
             setVerifyState('rejected');
-            await logoutAccount();
+            await logoutAccount().catch(() => {});
             return;
           }
 
@@ -577,9 +636,9 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
           if (registeredSessionKeyRef.current !== sessionKey) {
             registeredSessionKeyRef.current = sessionKey;
             try {
-              const rec = await recordLoginSuccessApi('merchant');
+              const rec = await withAuthTimeout(recordLoginSuccessApi('merchant'), 5_000, curLang);
               if (rec.previousFailedCount > 0 && rec.noticeBn) {
-                setLoginSecurityNotice(languageRef.current === 'en' ? rec.noticeEn || rec.noticeBn : rec.noticeBn);
+                setLoginSecurityNotice(curLang === 'en' ? rec.noticeEn || rec.noticeBn : rec.noticeBn);
               }
               if (rec.totpRequired) needsTotp = true;
             } catch {
@@ -592,13 +651,29 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
           setTotpChallengePortal(needsTotp ? 'merchant' : null);
           setVerifyState('verified');
 
+          const intent = pendingMerchantAuthIntentRef.current;
+          pendingMerchantAuthIntentRef.current = null;
+          if (intent === 'register') {
+            showAuthToast(
+              'success',
+              curLang === 'en'
+                ? 'Account created successfully! Welcome to your dashboard.'
+                : 'অ্যাকাউন্ট সফলভাবে তৈরি হয়েছে! ড্যাশবোর্ডে স্বাগতম।'
+            );
+          } else if (intent === 'login' || intent === 'google') {
+            showAuthToast(
+              'success',
+              curLang === 'en' ? 'Signed in successfully!' : 'লগইন সফল হয়েছে!'
+            );
+          }
+
           const savedNext = sessionStorage.getItem(MERCHANT_NEXT_KEY);
           if (savedNext) {
             sessionStorage.removeItem(MERCHANT_NEXT_KEY);
             if (isSafePortalRedirectPath(savedNext, 'merchant')) {
               navigateTo(savedNext, true);
             }
-          } else if (resolved.authMode === 'login' && locationState.search.includes('mode=')) {
+          } else if (window.location.search.includes('mode=')) {
             navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
           }
           return;
@@ -608,27 +683,27 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         setVerifyState('verified');
       } catch (err) {
         if (cancelled) return;
+        const curLang = languageRef.current;
         const isApiDown = err instanceof ApiUnavailableError;
         if (resolved.portal === 'admin') {
           if (isApiDown) {
-            setAdminExternalError(getFriendlyApiErrorMessage(languageRef.current));
+            setAdminExternalError(getFriendlyApiErrorMessage(curLang));
             setAdminRejectedReason(null);
           } else {
+            const mappedAdmin = mapPortalAuthError(err, curLang);
             setAdminRejectedReason({
-              bn: 'এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই',
-              en: 'This account does not have admin permission.',
+              bn: mappedAdmin || 'এই অ্যাকাউন্টের অ্যাডমিন অনুমতি নেই',
+              en: mappedAdmin || 'This account does not have admin permission.',
             });
           }
           setVerifyState('rejected');
           await logoutAccount().catch(() => {});
         } else if (resolved.portal === 'merchant') {
-          setMerchantExternalError(
-            isApiDown
-              ? getFriendlyApiErrorMessage(languageRef.current)
-              : languageRef.current === 'en'
-                ? 'Could not verify your session. Please log in again.'
-                : 'সেশন যাচাই করা যায়নি। অনুগ্রহ করে আবার লগইন করুন।'
-          );
+          const merchantErrMsg = mapPortalAuthError(err, curLang);
+          if (firebaseUser.email) setRememberedMerchantEmail(firebaseUser.email);
+          setMerchantExternalError(merchantErrMsg);
+          showAuthToast('error', merchantErrMsg);
+          pendingMerchantAuthIntentRef.current = null;
           setVerifyState('rejected');
           await logoutAccount().catch(() => {});
         } else {
@@ -650,9 +725,8 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
     urlTenantSlug,
     resolved.portal,
     resolved.adminInviteToken,
-    resolved.authMode,
-    locationState.search,
     navigateTo,
+    showAuthToast,
   ]);
 
   // Periodic active-session heartbeat to enforce idle timeouts & remote revocations
@@ -833,13 +907,14 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
     // 2. Neutral loading state while checking auth / server portal session (ZERO flash)
     const waitingForProfile =
-      resolved.portal === 'merchant'
-        ? profileLoading && !userProfile
+      verifyState !== 'rejected' &&
+      (resolved.portal === 'merchant'
+        ? verifyState !== 'verified' && profileLoading && !userProfile
         : resolved.portal === 'admin'
           ? !(verifyState === 'verified' && portalSession?.adminAllowed) &&
             profileLoading &&
             !userProfile
-          : false;
+          : false);
 
     const needsAuthGate =
       !authReady ||
@@ -972,10 +1047,16 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         return (
           <MerchantAuthPage
             initialMode={resolved.authMode}
+            initialEmail={rememberedMerchantEmail}
             externalError={merchantExternalError}
             registrationBlockedReason={registrationBlockedReason}
             publicSiteContent={publicSiteContent}
             onClearExternalError={() => setMerchantExternalError(null)}
+            onRememberEmail={(em) => setRememberedMerchantEmail(em)}
+            onNotifyToast={showAuthToast}
+            onBeginAuthIntent={(intent) => {
+              pendingMerchantAuthIntentRef.current = intent;
+            }}
             onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
             onSyncModeUrl={(mode) => {
               const target =
@@ -990,12 +1071,31 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         );
       }
 
-      if (verifyState === 'verified' && portalSession?.merchantAllowed && userProfile) {
+      if (verifyState === 'verified' && portalSession?.merchantAllowed) {
+        const effectiveMerchantUser: UserProfile = userProfile ?? {
+          uid: firebaseUser.uid,
+          name:
+            firebaseUser.displayName ||
+            (firebaseUser.email ? firebaseUser.email.split('@')[0] : '') ||
+            'ব্যবহারকারী',
+          email: firebaseUser.email || '',
+          role: 'customer',
+          isActive: true,
+          planId: null,
+          planName: null,
+          smsBalance: 0,
+          totalCreditsGiven: 0,
+          totalSent: 0,
+          totalPending: 0,
+          createdAt: null,
+          updatedAt: null,
+        };
+
         if (totpChallengePortal === 'merchant') {
           return (
             <TotpChallengeScreen
               portal="merchant"
-              email={firebaseUser.email || userProfile.email}
+              email={firebaseUser.email || effectiveMerchantUser.email}
               onVerified={() => setTotpChallengePortal(null)}
               onCancelSignOut={() => {
                 void logoutAccount().finally(() => {
@@ -1009,7 +1109,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
         return (
           <CustomerPanel
-            user={userProfile}
+            user={effectiveMerchantUser}
             plans={plans}
             plansLoading={plansLoading}
             maintenance={maintenance}
@@ -1031,20 +1131,36 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         );
       }
 
+      const fallbackRejectedError =
+        merchantExternalError ||
+        tr(
+          'সেশন যাচাই করা যায়নি। অনুগ্রহ করে আবার লগইন করুন।',
+          'Could not verify your session. Please log in again.'
+        );
+
       return (
         <MerchantAuthPage
-          initialMode="login"
-          externalError={merchantExternalError}
+          initialMode={resolved.authMode}
+          initialEmail={rememberedMerchantEmail || firebaseUser.email || ''}
+          externalError={fallbackRejectedError}
           registrationBlockedReason={registrationBlockedReason}
           publicSiteContent={publicSiteContent}
           onClearExternalError={() => setMerchantExternalError(null)}
+          onRememberEmail={(em) => setRememberedMerchantEmail(em)}
+          onNotifyToast={showAuthToast}
+          onBeginAuthIntent={(intent) => {
+            pendingMerchantAuthIntentRef.current = intent;
+          }}
           onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
-          onSyncModeUrl={(mode) =>
-            navigateTo(
-              buildTenantPrefixedPath(mode === 'reset' ? '/login?mode=reset' : '/login', urlTenantSlug),
-              true
-            )
-          }
+          onSyncModeUrl={(mode) => {
+            const target =
+              mode === 'register'
+                ? '/login?mode=register'
+                : mode === 'reset'
+                  ? '/login?mode=reset'
+                  : '/login';
+            navigateTo(buildTenantPrefixedPath(target, urlTenantSlug), true);
+          }}
         />
       );
     }
@@ -1085,7 +1201,45 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         isTenant: Boolean(effectiveTenantId),
       }}
     >
-      <OfflineProvider scopeKey={scopeKey}>{renderContent()}</OfflineProvider>
+      <OfflineProvider scopeKey={scopeKey}>
+        {authToast && (
+          <div
+            role={authToast.kind === 'error' ? 'alert' : 'status'}
+            aria-live="polite"
+            data-testid="auth-toast"
+            data-toast-kind={authToast.kind}
+            className="fixed top-4 right-4 left-4 sm:left-auto sm:max-w-sm z-50"
+          >
+            <div
+              className={`rounded-xl px-4 py-3 shadow-lg border flex items-start gap-2.5 text-sm font-medium leading-snug ${
+                authToast.kind === 'success'
+                  ? 'bg-[#0E6B5C] text-white border-[#0B564A]'
+                  : 'bg-[#FDF2F2] text-[#9B1C1C] border-[#F5C6C6]'
+              }`}
+            >
+              {authToast.kind === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#E9A426]" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#B42318]" />
+              )}
+              <span className="flex-1">{authToast.message}</span>
+              <button
+                type="button"
+                onClick={() => setAuthToast(null)}
+                aria-label={tr('বার্তা বন্ধ করুন', 'Dismiss message')}
+                className={`p-0.5 rounded-md shrink-0 cursor-pointer ${
+                  authToast.kind === 'success'
+                    ? 'text-white/80 hover:text-white'
+                    : 'text-[#9B1C1C]/70 hover:text-[#9B1C1C]'
+                }`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+        {renderContent()}
+      </OfflineProvider>
     </BrandContext.Provider>
   );
 }

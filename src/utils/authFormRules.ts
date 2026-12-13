@@ -217,4 +217,47 @@ export function validateLinkPasswordForm(params: {
   return { valid: true, error: null };
 }
 
+export const AUTH_FLOW_TIMEOUT_MS = 15_000;
 
+export class AuthTimeoutError extends Error {
+  readonly code = 'AUTH_TIMEOUT';
+  readonly messageBn: string;
+  readonly messageEn: string;
+
+  constructor(language: 'bn' | 'en' = 'bn') {
+    const messageBn =
+      'সার্ভার থেকে সাড়া পেতে বেশি সময় লাগছে (১৫ সেকেন্ডের বেশি)। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।';
+    const messageEn =
+      'Server is taking too long to respond (over 15 seconds). Please check your connection and try again.';
+    super(language === 'en' ? messageEn : messageBn);
+    this.name = 'AuthTimeoutError';
+    this.messageBn = messageBn;
+    this.messageEn = messageEn;
+  }
+
+  getLocalizedMessage(language: 'bn' | 'en' = 'bn'): string {
+    return language === 'en' ? this.messageEn : this.messageBn;
+  }
+}
+
+export async function withAuthTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number = AUTH_FLOW_TIMEOUT_MS,
+  language: 'bn' | 'en' = 'bn'
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new AuthTimeoutError(language));
+        }, Math.max(500, timeoutMs));
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}

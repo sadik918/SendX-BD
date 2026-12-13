@@ -20,9 +20,12 @@ import {
 } from '../services/prompt11Service';
 import type { PublicSiteContent } from '../types/models';
 import {
+  AUTH_FLOW_TIMEOUT_MS,
+  AuthTimeoutError,
   evaluatePasswordStrength,
   validateMerchantAuthForm,
   validateOptionalBdPhone,
+  withAuthTimeout,
 } from '../utils/authFormRules';
 import { DEFAULT_PUBLIC_SITE_CONTENT } from '../utils/prompt05Rules';
 import { useBrand } from './BrandContext';
@@ -34,10 +37,14 @@ import { usePreferences } from './PreferencesContext';
 
 interface MerchantAuthPageProps {
   initialMode: 'login' | 'register' | 'reset';
+  initialEmail?: string;
   externalError?: string | null;
   registrationBlockedReason?: string | null;
   publicSiteContent?: PublicSiteContent;
   onClearExternalError?: () => void;
+  onRememberEmail?: (email: string) => void;
+  onNotifyToast?: (kind: 'success' | 'error', message: string) => void;
+  onBeginAuthIntent?: (intent: 'login' | 'register' | 'google') => void;
   onNavigateHome: () => void;
   onSyncModeUrl: (mode: 'login' | 'register' | 'reset') => void;
 }
@@ -53,6 +60,10 @@ export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): stri
   const lang = language ?? getActiveUiLanguage();
   const isEn = lang === 'en';
 
+  if (error instanceof AuthTimeoutError) {
+    return error.getLocalizedMessage(lang);
+  }
+
   if (error instanceof ApiUnavailableError) {
     return getFriendlyApiErrorMessage(lang);
   }
@@ -61,8 +72,25 @@ export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): stri
     return error.getLocalizedMessage(lang);
   }
 
-  const code = (error as { code?: string })?.code ?? '';
+  const errObj = error as {
+    code?: string;
+    messageBn?: string;
+    messageEn?: string;
+  } | null;
+  const code = String(errObj?.code ?? '');
   const msg = error instanceof Error ? error.message : '';
+  const lowerMsg = msg.toLowerCase();
+
+  if (code === 'AUTH_TIMEOUT') {
+    return new AuthTimeoutError(lang).getLocalizedMessage(lang);
+  }
+
+  if (isEn && typeof errObj?.messageEn === 'string' && errObj.messageEn.trim()) {
+    return errObj.messageEn.trim();
+  }
+  if (!isEn && typeof errObj?.messageBn === 'string' && errObj.messageBn.trim()) {
+    return errObj.messageBn.trim();
+  }
 
   if (code === 'auth/email-already-in-use') {
     return isEn
@@ -107,7 +135,7 @@ export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): stri
       ? 'Google sign-in was cancelled. Please try again.'
       : 'Google লগইন সম্পূর্ণ হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।';
   }
-  if (code === 'auth/network-request-failed') {
+  if (code === 'auth/network-request-failed' || code === 'unavailable') {
     return getFriendlyApiErrorMessage(lang);
   }
   if (code === 'auth/operation-not-allowed') {
@@ -115,10 +143,20 @@ export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): stri
       ? 'This sign-in method is not enabled in Firebase Authentication.'
       : 'Firebase Authentication-এ এই লগইন পদ্ধতি চালু করা হয়নি।';
   }
+  if (
+    code === 'permission-denied' ||
+    code === 'PERMISSION_DENIED' ||
+    lowerMsg.includes('missing or insufficient permissions') ||
+    lowerMsg.includes('permission_denied')
+  ) {
+    return isEn
+      ? 'Permission error while saving your account profile. Please try again shortly or contact support.'
+      : 'অ্যাকাউন্টের প্রোফাইল সংরক্ষণে অনুমতি সমস্যা হয়েছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন অথবা সাপোর্টে যোগাযোগ করুন।';
+  }
   if (isLikelyRawParseOrNetworkError(msg)) {
     return getFriendlyApiErrorMessage(lang);
   }
-  if (msg && !msg.includes('Firebase:')) {
+  if (msg && !msg.includes('Firebase:') && !msg.startsWith('{')) {
     return msg;
   }
   return isEn
@@ -128,10 +166,14 @@ export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): stri
 
 export function MerchantAuthPage({
   initialMode,
+  initialEmail = '',
   externalError = null,
   registrationBlockedReason = null,
   publicSiteContent,
   onClearExternalError,
+  onRememberEmail,
+  onNotifyToast,
+  onBeginAuthIntent,
   onNavigateHome,
   onSyncModeUrl,
 }: MerchantAuthPageProps) {
@@ -144,7 +186,7 @@ export function MerchantAuthPage({
     registrationDisabled && initialMode === 'register' ? 'login' : initialMode;
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>(normalizedInitial);
   const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(initialEmail);
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [acceptedTerms, setAcceptedTerms] = useState(false);
@@ -153,6 +195,7 @@ export function MerchantAuthPage({
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(externalError);
+  const [offerLoginOnExists, setOfferLoginOnExists] = useState(false);
   const [resetSentNotice, setResetSentNotice] = useState<string | null>(null);
   const [attemptedSubmit, setAttemptedSubmit] = useState(false);
   const [touched, setTouched] = useState<{
@@ -175,8 +218,15 @@ export function MerchantAuthPage({
   }, [initialMode, registrationDisabled]);
 
   useEffect(() => {
+    if (initialEmail) {
+      setEmail(initialEmail);
+    }
+  }, [initialEmail]);
+
+  useEffect(() => {
     if (externalError) {
       setError(externalError);
+      setPassword('');
     }
   }, [externalError]);
 
@@ -203,7 +253,9 @@ export function MerchantAuthPage({
     const safeNext = registrationDisabled && next === 'register' ? 'login' : next;
     setMode(safeNext);
     setError(null);
+    setOfferLoginOnExists(false);
     setResetSentNotice(null);
+    setPassword('');
     setAttemptedSubmit(false);
     setTouched({ name: false, email: false, phone: false, password: false, terms: false });
     formLoadedAtRef.current = Date.now();
@@ -215,8 +267,14 @@ export function MerchantAuthPage({
     e.preventDefault();
     setAttemptedSubmit(true);
     setError(null);
+    setOfferLoginOnExists(false);
     setResetSentNotice(null);
     onClearExternalError?.();
+
+    const trimmedEmail = email.trim();
+    if (trimmedEmail) {
+      onRememberEmail?.(trimmedEmail);
+    }
 
     if (!formValidation.valid) {
       return;
@@ -226,53 +284,79 @@ export function MerchantAuthPage({
 
     try {
       if (effectiveMode === 'reset') {
-        await botCheckApi({
-          website: honeypot,
-          formLoadedAtMs: formLoadedAtRef.current,
-          language,
-        });
-        await sendPortalPasswordResetEmail(email, 'merchant');
-        setResetSentNotice(
-          tr(
-            'এই ইমেইলে অ্যাকাউন্ট থাকলে পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে। রিসেটের পর /login পেজে ফিরে আসুন।',
-            'If an account exists for this email, a password reset link has been sent. Return to /login after resetting.'
-          )
+        await withAuthTimeout(
+          (async () => {
+            await botCheckApi({
+              website: honeypot,
+              formLoadedAtMs: formLoadedAtRef.current,
+              language,
+            });
+            await sendPortalPasswordResetEmail(trimmedEmail, 'merchant');
+          })(),
+          AUTH_FLOW_TIMEOUT_MS,
+          language
         );
+        const noticeMsg = tr(
+          'এই ইমেইলে অ্যাকাউন্ট থাকলে পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে। রিসেটের পর /login পেজে ফিরে আসুন।',
+          'If an account exists for this email, a password reset link has been sent. Return to /login after resetting.'
+        );
+        setResetSentNotice(noticeMsg);
+        onNotifyToast?.('success', noticeMsg);
       } else if (effectiveMode === 'register') {
-        await botCheckApi({
-          website: honeypot,
-          formLoadedAtMs: formLoadedAtRef.current,
-          language,
-        });
-        const phoneCheck = validateOptionalBdPhone(phone);
-        await registerAccount(name, email, password, phoneCheck.normalized);
+        onBeginAuthIntent?.('register');
+        await withAuthTimeout(
+          (async () => {
+            await botCheckApi({
+              website: honeypot,
+              formLoadedAtMs: formLoadedAtRef.current,
+              language,
+            });
+            const phoneCheck = validateOptionalBdPhone(phone);
+            await registerAccount(name, trimmedEmail, password, phoneCheck.normalized);
+          })(),
+          AUTH_FLOW_TIMEOUT_MS,
+          language
+        );
       } else {
-        await loginPrecheckApi({
-          email: email.trim(),
-          website: honeypot,
-          formLoadedAtMs: formLoadedAtRef.current,
-          language,
-        });
-        try {
-          await loginOnlyCredentials(email, password);
-        } catch (loginErr) {
-          const rec = await recordLoginFailureApi({
-            email: email.trim(),
-            portal: 'merchant',
-          });
-          if (rec.locked && (rec.message || rec.messageEn)) {
-            setError(
-              language === 'en'
-                ? rec.messageEn || rec.message || mapPortalAuthError(loginErr, language)
-                : rec.message || rec.messageEn || mapPortalAuthError(loginErr, language)
-            );
-            return;
-          }
-          throw loginErr;
-        }
+        onBeginAuthIntent?.('login');
+        await withAuthTimeout(
+          (async () => {
+            await loginPrecheckApi({
+              email: trimmedEmail,
+              website: honeypot,
+              formLoadedAtMs: formLoadedAtRef.current,
+              language,
+            });
+            try {
+              await loginOnlyCredentials(trimmedEmail, password);
+            } catch (loginErr) {
+              const rec = await recordLoginFailureApi({
+                email: trimmedEmail,
+                portal: 'merchant',
+              });
+              if (rec.locked && (rec.message || rec.messageEn)) {
+                const lockedMsg =
+                  language === 'en'
+                    ? rec.messageEn || rec.message || mapPortalAuthError(loginErr, language)
+                    : rec.message || rec.messageEn || mapPortalAuthError(loginErr, language);
+                throw new Error(lockedMsg);
+              }
+              throw loginErr;
+            }
+          })(),
+          AUTH_FLOW_TIMEOUT_MS,
+          language
+        );
       }
     } catch (err) {
-      setError(mapPortalAuthError(err, language));
+      const code = String((err as { code?: unknown })?.code ?? '');
+      const mapped = mapPortalAuthError(err, language);
+      setError(mapped);
+      setPassword('');
+      if (effectiveMode === 'register' && code === 'auth/email-already-in-use') {
+        setOfferLoginOnExists(true);
+      }
+      onNotifyToast?.('error', mapped);
     } finally {
       setSubmitting(false);
     }
@@ -280,13 +364,17 @@ export function MerchantAuthPage({
 
   const handleGoogleLogin = async () => {
     setError(null);
+    setOfferLoginOnExists(false);
     setResetSentNotice(null);
     onClearExternalError?.();
+    onBeginAuthIntent?.('google');
     setSubmitting(true);
     try {
-      await loginGoogleOnly();
+      await withAuthTimeout(loginGoogleOnly(), AUTH_FLOW_TIMEOUT_MS, language);
     } catch (err) {
-      setError(mapPortalAuthError(err, language));
+      const mapped = mapPortalAuthError(err, language);
+      setError(mapped);
+      onNotifyToast?.('error', mapped);
     } finally {
       setSubmitting(false);
     }
@@ -693,9 +781,19 @@ export function MerchantAuthPage({
               <div
                 role="alert"
                 data-testid="merchant-auth-error"
-                className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3.5 py-3 text-sm text-[#9B1C1C] leading-relaxed"
+                className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3.5 py-3 text-sm text-[#9B1C1C] leading-relaxed space-y-2"
               >
-                {error}
+                <p>{error}</p>
+                {offerLoginOnExists && effectiveMode === 'register' && (
+                  <button
+                    type="button"
+                    onClick={() => switchMode('login')}
+                    data-testid="merchant-switch-to-login-btn"
+                    className="inline-flex items-center justify-center min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#0E6B5C] text-white text-xs font-semibold hover:bg-[#0B564A] transition-colors cursor-pointer"
+                  >
+                    {tr('এই ইমেইল দিয়ে লগইন করুন', 'Log in with this email')}
+                  </button>
+                )}
               </div>
             )}
 

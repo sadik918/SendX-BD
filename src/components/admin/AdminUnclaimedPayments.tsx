@@ -300,7 +300,7 @@ export function AdminUnclaimedPayments({
         <div className="card-surface border border-[#ECE5DA] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
-              <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+              <thead>
                 <tr>
                   <th className="px-4 py-3 font-semibold">ক্রেতা ও যোগাযোগ</th>
                   <th className="px-4 py-3 font-semibold">প্ল্যান ও পরিমাণ</th>

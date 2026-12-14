@@ -248,11 +248,7 @@ export function AdminAuthPage({
 
   return (
     <div
-      className="min-h-screen flex flex-col justify-center px-4 py-8 sm:py-12"
-      style={{
-        background:
-          'linear-gradient(155deg, var(--brand-hover, #094D42) 0%, var(--brand-primary, #0E6B5C) 100%)',
-      }}
+      className="min-h-screen flex flex-col justify-center px-4 py-8 sm:py-12 bg-gradient-to-br from-[#094D42] to-[#0E6B5C] dark:from-[#061311] dark:via-[#0B1F1C] dark:to-[#0E2F29]"
       data-testid="admin-auth-page"
     >
       <div className="max-w-md w-full mx-auto mb-4 flex justify-end">
@@ -260,10 +256,10 @@ export function AdminAuthPage({
       </div>
       <main className="max-w-md w-full mx-auto space-y-4">
         <OfflineBanner />
-        <div className="card-surface p-6 sm:p-8 space-y-6 shadow-2xl">
-          <div className="text-center space-y-3">
+        <div className="card-surface overflow-hidden shadow-2xl">
+          <div className="card-header-marigold px-6 sm:px-8 pt-6 pb-5 text-center space-y-3">
             <div className="flex justify-center">
-              <span className="inline-flex items-center gap-1.5 rounded-xl bg-[#EAF4F2] text-[#0E6B5C] border border-[#CBE5DF] px-3 py-1 text-xs font-bold">
+              <span className="marigold-badge inline-flex items-center gap-1.5 rounded-xl px-3 py-1 text-xs font-bold">
                 <ShieldCheck className="w-3.5 h-3.5" />
                 {tr('অ্যাডমিন পোর্টাল', 'Admin Portal')}
               </span>
@@ -274,12 +270,12 @@ export function AdminAuthPage({
             </div>
 
             <div className="space-y-1">
-              <h1 className="heading-bn text-2xl sm:text-[28px] font-bold text-[#1A2421]">
+              <h1 className="heading-bn text-2xl sm:text-[26px] font-bold text-[#1A2E2A]">
                 {mode === 'reset'
                   ? tr('অ্যাডমিন পাসওয়ার্ড রিসেট', 'Admin Password Reset')
                   : tr('অ্যাডমিন পোর্টাল লগইন', 'Admin Portal Login')}
               </h1>
-              <p className="text-xs sm:text-sm text-[#5A6A65] leading-relaxed">
+              <p className="text-xs sm:text-sm text-[#5C6B66] leading-relaxed">
                 {mode === 'reset'
                   ? tr(
                       'অ্যাডমিন বা আমন্ত্রিত স্টাফ ইমেইল লিখুন — রিসেট লিংক পাঠানো হবে।',
@@ -292,6 +288,8 @@ export function AdminAuthPage({
               </p>
             </div>
           </div>
+
+          <div className="p-6 sm:p-8">
 
           <form onSubmit={handleSubmit} className="space-y-4" noValidate>
             <input
@@ -456,7 +454,7 @@ export function AdminAuthPage({
               <button
                 type="button"
                 onClick={() => switchMode('login')}
-                className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-sm font-semibold text-[#1A2421] hover:bg-[#F2ECE2] inline-flex items-center justify-center gap-2 cursor-pointer"
+                className="btn-secondary-teal w-full min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <KeyRound className="w-4 h-4" />
                 {tr('অ্যাডমিন লগইনে ফিরুন', 'Back to Admin Login')}
@@ -468,7 +466,7 @@ export function AdminAuthPage({
                     <div className="w-full border-t border-[#ECE5DA]" />
                   </div>
                   <div className="relative flex justify-center text-xs">
-                    <span className="bg-white px-2.5 text-[#6B7A75]">{tr('অথবা', 'or')}</span>
+                    <span className="bg-white px-2.5 text-[#5C6B66]">{tr('অথবা', 'or')}</span>
                   </div>
                 </div>
 
@@ -476,13 +474,14 @@ export function AdminAuthPage({
                   type="button"
                   disabled={submitting || isLockedActive}
                   onClick={handleGoogleAdminLogin}
-                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-[#1A2421] font-semibold text-sm hover:bg-[#F2ECE2] disabled:opacity-60 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  className="btn-secondary-teal w-full min-h-[44px] px-4 py-2.5 rounded-xl font-semibold text-sm disabled:opacity-60 disabled:cursor-not-allowed transition-colors cursor-pointer"
                 >
                   {tr('Google দিয়ে অ্যাডমিন লগইন', 'Admin Login with Google')}
                 </button>
               </>
             )}
           </form>
+          </div>
         </div>
       </main>
     </div>
@@ -511,11 +510,7 @@ export function AdminRejectedScreen({
 
   return (
     <div
-      className="min-h-screen flex flex-col justify-center px-4 py-10"
-      style={{
-        background:
-          'linear-gradient(155deg, var(--brand-hover, #094D42) 0%, var(--brand-primary, #0E6B5C) 100%)',
-      }}
+      className="min-h-screen flex flex-col justify-center px-4 py-10 bg-gradient-to-br from-[#094D42] to-[#0E6B5C] dark:from-[#061311] dark:via-[#0B1F1C] dark:to-[#0E2F29]"
       data-testid="admin-rejected-screen"
     >
       <div className="max-w-md w-full mx-auto mb-4 flex justify-end">
@@ -555,7 +550,7 @@ export function AdminRejectedScreen({
               type="button"
               onClick={onBackToAdminLogin}
               data-testid="rejected-back-admin-login"
-              className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-sm font-semibold text-[#1A2421] hover:bg-[#F2ECE2] transition-colors cursor-pointer"
+              className="btn-secondary-teal w-full min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold transition-colors cursor-pointer"
             >
               {tr('অন্য অ্যাকাউন্ট দিয়ে অ্যাডমিন লগইন', 'Try Another Admin Account')}
             </button>

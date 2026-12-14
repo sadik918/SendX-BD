@@ -501,14 +501,14 @@ export function MerchantAuthPage({
 
   return (
     <div
-      className="min-h-screen bg-[#FAF6F0] flex flex-col justify-between px-4 py-6 sm:py-10"
+      className="min-h-screen page-canvas-warm bg-[#FAF6F0] flex flex-col justify-between px-4 py-6 sm:py-10"
       data-testid="merchant-auth-page"
     >
       <div className="max-w-md w-full mx-auto flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={onNavigateHome}
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-[#4A5A55] hover:text-[#1A2421] min-h-[44px] px-2 -ml-2 rounded-lg transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#5C6B66] hover:text-[#1A2E2A] min-h-[44px] px-2.5 -ml-2 rounded-xl hover:bg-white/70 transition-colors cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4" />
           {tr('হোম পেজে ফিরুন', 'Back to Home')}
@@ -518,20 +518,20 @@ export function MerchantAuthPage({
 
       <main className="max-w-md w-full mx-auto my-auto py-4 space-y-4">
         <OfflineBanner />
-        <div className="card-surface p-6 sm:p-8 space-y-6">
-          <div className="text-center space-y-3">
+        <div className="card-surface overflow-hidden">
+          <div className="card-header-teal px-6 sm:px-8 pt-6 pb-5 text-center space-y-3">
             <div className="flex justify-center">
               <BrandWordmark size="lg" />
             </div>
             <div className="space-y-1.5">
-              <h1 className="heading-bn text-2xl sm:text-[28px] font-bold text-[#1A2421]">
+              <h1 className="heading-bn text-2xl sm:text-[26px] font-bold text-[#1A2E2A]">
                 {effectiveMode === 'register'
                   ? tr('নতুন মার্চেন্ট অ্যাকাউন্ট', 'Create Merchant Account')
                   : effectiveMode === 'reset'
                     ? tr('পাসওয়ার্ড রিসেট', 'Reset Password')
                     : tr('মার্চেন্ট লগইন', 'Merchant Login')}
               </h1>
-              <p className="text-xs sm:text-sm text-[#5A6A65] leading-relaxed">
+              <p className="text-xs sm:text-sm text-[#5C6B66] leading-relaxed">
                 {effectiveMode === 'reset'
                   ? tr(
                       'আপনার অ্যাকাউন্টের ইমেইল লিখুন — রিসেট লিংক পাঠানো হবে।',
@@ -550,50 +550,51 @@ export function MerchantAuthPage({
             </div>
           </div>
 
-          {(isSingleUser || registrationBlockedReason) && effectiveMode !== 'reset' && (
-            <div
-              role="status"
-              data-testid="single-user-registration-off-notice"
-              className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] px-3.5 py-3 flex items-start gap-2.5 text-xs text-[#7A4F00]"
-            >
-              <Info className="w-4 h-4 shrink-0 mt-0.5" />
-              <p className="leading-relaxed">
-                {isSingleUser
-                  ? tr(
-                      'Single-User মোড সক্রিয় রয়েছে — নতুন পাবলিক রেজিস্ট্রেশন বন্ধ আছে এবং শুধুমাত্র মালিক লগইন করতে পারবেন।',
-                      'Single-User mode is active — public registration is disabled and only the owner can sign in.'
-                    )
-                  : registrationBlockedReason}
-              </p>
-            </div>
-          )}
+          <div className="p-6 sm:p-8 space-y-5">
+            {(isSingleUser || registrationBlockedReason) && effectiveMode !== 'reset' && (
+              <div
+                role="status"
+                data-testid="single-user-registration-off-notice"
+                className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] px-3.5 py-3 flex items-start gap-2.5 text-xs text-[#7A4F00]"
+              >
+                <Info className="w-4 h-4 shrink-0 mt-0.5" />
+                <p className="leading-relaxed">
+                  {isSingleUser
+                    ? tr(
+                        'Single-User মোড সক্রিয় রয়েছে — নতুন পাবলিক রেজিস্ট্রেশন বন্ধ আছে এবং শুধুমাত্র মালিক লগইন করতে পারবেন।',
+                        'Single-User mode is active — public registration is disabled and only the owner can sign in.'
+                      )
+                    : registrationBlockedReason}
+                </p>
+              </div>
+            )}
 
-          {!registrationDisabled && effectiveMode !== 'reset' && (
-            <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#FAF6F0] border border-[#E8E2D9]">
-              <button
-                type="button"
-                onClick={() => switchMode('login')}
-                className={`min-h-[42px] rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
-                  effectiveMode === 'login'
-                    ? 'bg-white brand-text shadow-xs'
-                    : 'text-[#5A6A65] hover:text-[#1A2421]'
-                }`}
-              >
-                {tr('লগইন', 'Login')}
-              </button>
-              <button
-                type="button"
-                onClick={() => switchMode('register')}
-                className={`min-h-[42px] rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
-                  effectiveMode === 'register'
-                    ? 'bg-white brand-text shadow-xs'
-                    : 'text-[#5A6A65] hover:text-[#1A2421]'
-                }`}
-              >
-                {tr('রেজিস্ট্রেশন', 'Register')}
-              </button>
-            </div>
-          )}
+            {!registrationDisabled && effectiveMode !== 'reset' && (
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#F5EFE5] dark:!bg-[#0B1F1C] border border-[#E6DDD0]">
+                <button
+                  type="button"
+                  onClick={() => switchMode('login')}
+                  className={`min-h-[42px] rounded-lg text-sm font-semibold transition-all cursor-pointer ${
+                    effectiveMode === 'login'
+                      ? 'bg-white dark:!bg-[#1A3B35] brand-text shadow-xs border border-[#E6DDD0]/80 dark:border-[#2FBF9B]/45'
+                      : 'text-[#5C6B66] hover:text-[#1A2E2A]'
+                  }`}
+                >
+                  {tr('লগইন', 'Login')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchMode('register')}
+                  className={`min-h-[42px] rounded-lg text-sm font-semibold transition-all cursor-pointer ${
+                    effectiveMode === 'register'
+                      ? 'bg-white dark:!bg-[#1A3B35] brand-text shadow-xs border border-[#E6DDD0]/80 dark:border-[#2FBF9B]/45'
+                      : 'text-[#5C6B66] hover:text-[#1A2E2A]'
+                  }`}
+                >
+                  {tr('রেজিস্ট্রেশন', 'Register')}
+                </button>
+              </div>
+            )}
 
           <form onSubmit={handleSubmit} className="space-y-4" noValidate>
             <input
@@ -923,7 +924,7 @@ export function MerchantAuthPage({
               <button
                 type="button"
                 onClick={() => switchMode('login')}
-                className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-sm font-semibold text-[#1A2421] hover:bg-[#F2ECE2] inline-flex items-center justify-center gap-2 cursor-pointer"
+                className="btn-secondary-teal w-full min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <KeyRound className="w-4 h-4" />
                 {tr('লগইন পেজে ফিরে যান', 'Back to Login')}
@@ -931,7 +932,7 @@ export function MerchantAuthPage({
             ) : (
               <>
                 {effectiveMode === 'register' && !isSingleUser && (
-                  <p className="text-xs text-[#5A6A65] text-center leading-relaxed">
+                  <p className="text-xs text-[#5C6B66] text-center leading-relaxed">
                     {tr(
                       'নতুন মার্চেন্ট অ্যাকাউন্ট ০ SMS ব্যালেন্স নিয়ে শুরু হবে।',
                       'New merchant accounts start with 0 SMS balance.'
@@ -944,7 +945,7 @@ export function MerchantAuthPage({
                     <div className="w-full border-t border-[#ECE5DA]" />
                   </div>
                   <div className="relative flex justify-center text-xs">
-                    <span className="bg-white px-2.5 text-[#6B7A75]">
+                    <span className="bg-white px-2.5 text-[#5C6B66]">
                       {tr('অথবা', 'or')}
                     </span>
                   </div>
@@ -954,7 +955,7 @@ export function MerchantAuthPage({
                   type="button"
                   disabled={submitting}
                   onClick={handleGoogleLogin}
-                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] text-[#1A2421] font-semibold text-sm hover:bg-[#F2ECE2] disabled:opacity-60 transition-colors cursor-pointer"
+                  className="btn-secondary-teal w-full min-h-[44px] px-4 py-2.5 rounded-xl font-semibold text-sm disabled:opacity-60 transition-colors cursor-pointer"
                 >
                   {tr('Google দিয়ে চালিয়ে যান', 'Continue with Google')}
                 </button>
@@ -1037,6 +1038,7 @@ export function MerchantAuthPage({
               </div>
             </form>
           )}
+          </div>
         </div>
       </main>
 

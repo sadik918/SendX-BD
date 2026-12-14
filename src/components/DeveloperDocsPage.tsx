@@ -412,7 +412,7 @@ export function DeveloperDocsPage({
 
         <div className="overflow-x-auto border border-[#ECE5DA] rounded-xl">
           <table className="w-full text-left text-xs sm:text-sm">
-            <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+            <thead>
               <tr>
                 <th className="px-4 py-3 font-semibold">{tr('টেস্ট নম্বর', 'Test Number')}</th>
                 <th className="px-4 py-3 font-semibold">{tr('আচরণ', 'Behavior')}</th>
@@ -540,7 +540,7 @@ export function DeveloperDocsPage({
                   </div>
                   <div className="overflow-x-auto border border-[#ECE5DA] rounded-xl">
                     <table className="w-full text-left text-xs">
-                      <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                      <thead>
                         <tr>
                           <th className="px-3 py-2 font-semibold">{tr('ফিল্ড', 'Field')}</th>
                           <th className="px-3 py-2 font-semibold">{tr('ধরন', 'Type')}</th>
@@ -586,7 +586,7 @@ export function DeveloperDocsPage({
                     {copiedId === copyKey ? tr('কপি হয়েছে', 'Copied') : tr('কপি', 'Copy')}
                   </button>
                 </div>
-                <pre className="p-4 rounded-xl bg-[#122622] text-[#EEF6F4] text-xs overflow-x-auto leading-relaxed">
+                <pre className="p-4 rounded-xl bg-[#122622] dark:!bg-[#071714] border border-transparent dark:border-[#24544B] text-[#EEF6F4] text-xs overflow-x-auto leading-relaxed">
                   <code>{snippet}</code>
                 </pre>
               </div>
@@ -701,7 +701,7 @@ export function DeveloperDocsPage({
               {copiedId === `wh-${webhookLang}` ? tr('কপি হয়েছে', 'Copied') : tr('কপি', 'Copy')}
             </button>
           </div>
-          <pre className="p-4 rounded-xl bg-[#122622] text-[#EEF6F4] text-xs overflow-x-auto leading-relaxed">
+          <pre className="p-4 rounded-xl bg-[#122622] dark:!bg-[#071714] border border-transparent dark:border-[#24544B] text-[#EEF6F4] text-xs overflow-x-auto leading-relaxed">
             <code>{buildWebhookVerifySnippet(webhookLang)}</code>
           </pre>
         </div>
@@ -752,7 +752,7 @@ export function DeveloperDocsPage({
                     {copiedId === copyKey ? tr('কপি হয়েছে', 'Copied') : tr('কপি', 'Copy')}
                   </button>
                 </div>
-                <pre className="p-4 rounded-xl bg-[#122622] text-[#EEF6F4] text-xs overflow-x-auto leading-relaxed">
+                <pre className="p-4 rounded-xl bg-[#122622] dark:!bg-[#071714] border border-transparent dark:border-[#24544B] text-[#EEF6F4] text-xs overflow-x-auto leading-relaxed">
                   <code>{guide.code}</code>
                 </pre>
               </div>

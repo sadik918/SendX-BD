@@ -79,7 +79,7 @@ export function CustomerLedger({
             <button
               type="button"
               onClick={onGoToPlans}
-              className="min-h-[42px] px-4 py-2 rounded-xl border border-[#DFD8CC] bg-white text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] cursor-pointer"
+              className="btn-secondary-teal min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer"
             >
               {tr('ব্যালেন্স রিচার্জ', 'Recharge Balance')}
             </button>
@@ -100,13 +100,13 @@ export function CustomerLedger({
       {/* Financial Statement Summary Band */}
       <section
         data-testid="ledger-statement-summary"
-        className="card-surface border border-[#ECE5DA] overflow-hidden"
+        className="card-surface overflow-hidden"
       >
-        <div className="px-5 py-3 bg-[#FAF6F0] border-b border-[#ECE5DA] flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-bold text-[#4E5E59]">
+        <div className="card-header-ivory px-5 py-3 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-bold text-[#1A2E2A]">
             {tr('অ্যাকাউন্ট স্টেটমেন্ট সারাংশ', 'Account Statement Summary')}
           </span>
-          <span className="text-xs text-[#5A6A65] tabular-nums">
+          <span className="text-xs text-[#5C6B66] tabular-nums">
             {tr(
               `মোট ${formatNumber(ledger.length)}টি লেনদেন`,
               `${formatNumber(ledger.length)} ledger entries`
@@ -264,10 +264,10 @@ export function CustomerLedger({
           </div>
 
           {/* Desktop Financial Statement Table */}
-          <div className="hidden md:block card-surface border border-[#ECE5DA] overflow-hidden">
+          <div className="hidden md:block card-surface overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
-                <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                <thead>
                   <tr>
                     <th className="px-4 py-3 font-semibold">{tr('ধরন', 'Type')}</th>
                     <th className="px-4 py-3 font-semibold">{tr('বিবরণ', 'Description')}</th>
@@ -276,37 +276,37 @@ export function CustomerLedger({
                     <th className="px-4 py-3 font-semibold">{tr('তারিখ ও সময়', 'Date & Time')}</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#F0EAE1]">
+                <tbody>
                   {visibleRows.map((entry) => (
-                    <tr key={entry.id} className="hover:bg-[#FAF6F0]/40">
-                      <td className="px-4 py-3 whitespace-nowrap">
+                    <tr key={entry.id}>
+                      <td className="px-4 py-3.5 whitespace-nowrap">
                         {entry.type === 'credit' ? (
-                          <span className="inline-flex items-center gap-1 text-xs font-bold text-[#0E6B5C]">
+                          <span className="status-pill-success inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold">
                             <ArrowDownLeft className="w-3.5 h-3.5" />
                             {tr('ক্রেডিট', 'Credit')}
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 text-xs font-bold text-[#9B1C1C]">
+                          <span className="status-pill-danger inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold">
                             <ArrowUpRight className="w-3.5 h-3.5" />
                             {tr('ডেবিট', 'Debit')}
                           </span>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-xs sm:text-sm text-[#2A3A35]">
+                      <td className="px-4 py-3.5 text-xs sm:text-sm text-[#2A3A35]">
                         {entry.reason}
                       </td>
                       <td
-                        className={`px-4 py-3 text-right font-bold tabular-nums whitespace-nowrap ${
+                        className={`px-4 py-3.5 text-right font-bold tabular-nums whitespace-nowrap ${
                           entry.type === 'credit' ? 'text-[#0E6B5C]' : 'text-[#9B1C1C]'
                         }`}
                       >
                         {entry.type === 'credit' ? '+' : '-'}
                         {formatNumber(entry.amount)}
                       </td>
-                      <td className="px-4 py-3 text-right font-semibold text-[#122622] tabular-nums whitespace-nowrap">
+                      <td className="px-4 py-3.5 text-right font-semibold text-[#1A2E2A] tabular-nums whitespace-nowrap">
                         {formatNumber(entry.balanceAfter)}
                       </td>
-                      <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
+                      <td className="px-4 py-3.5 text-xs text-[#5C6B66] tabular-nums whitespace-nowrap">
                         {formatDateTime(entry.createdAt)}
                       </td>
                     </tr>

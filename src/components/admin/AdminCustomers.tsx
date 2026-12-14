@@ -584,7 +584,7 @@ export function AdminCustomers({
                   setStatusFilter('all');
                 }}
                 aria-label="ফিল্টার রিসেট করুন"
-                className="min-h-[42px] px-3 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#4E5E59] hover:bg-[#FAF6F0] inline-flex items-center gap-1 cursor-pointer"
+                className="btn-secondary-teal min-h-[42px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1"
               >
                 <X className="w-3.5 h-3.5" />
                 মুছুন
@@ -612,7 +612,7 @@ export function AdminCustomers({
         <div className="card-surface border border-[#ECE5DA] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
-              <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+              <thead>
                 <tr>
                   <th className="px-4 py-3 font-semibold">নাম ও ইমেইল</th>
                   <th className="px-4 py-3 font-semibold">প্ল্যান</th>
@@ -713,9 +713,9 @@ export function AdminCustomers({
                       </td>
                       <td className="px-4 py-3 whitespace-nowrap">
                         <span
-                          className={`text-xs font-semibold ${
-                            cust.isActive ? 'text-[#0E6B5C]' : 'text-[#9B1C1C]'
-                          }`}
+                          className={
+                            cust.isActive ? 'status-pill-success' : 'status-pill-danger'
+                          }
                         >
                           {cust.isActive ? 'সক্রিয়' : 'নিষ্ক্রিয়'}
                         </span>
@@ -726,7 +726,7 @@ export function AdminCustomers({
                             type="button"
                             onClick={() => void openCustomerDetails(cust)}
                             aria-label={`${cust.name} ৩৬০° বিস্তারিত দেখুন`}
-                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#2A3A35] inline-flex items-center gap-1 hover:bg-[#FAF6F0] whitespace-nowrap cursor-pointer"
+                            className="btn-secondary-teal min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
                           >
                             <Eye className="w-3.5 h-3.5" />
                             ৩৬০° দেখুন
@@ -736,7 +736,7 @@ export function AdminCustomers({
                               type="button"
                               onClick={() => openLimitModal(cust)}
                               aria-label={`${cust.name} সীমা ও অবস্থা`}
-                              className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#122622] inline-flex items-center gap-1 hover:bg-[#FAF6F0] whitespace-nowrap cursor-pointer"
+                              className="btn-secondary-teal min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
                             >
                               <Sliders className="w-3.5 h-3.5" />
                               সীমা
@@ -821,7 +821,7 @@ export function AdminCustomers({
                   type="button"
                   disabled={paginated.currentPage <= 1}
                   onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                  className="btn-secondary-teal min-h-[36px] px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" />
                   আগের পাতা
@@ -830,7 +830,7 @@ export function AdminCustomers({
                   type="button"
                   disabled={paginated.currentPage >= paginated.totalPages}
                   onClick={() => setPage((p) => Math.min(paginated.totalPages, p + 1))}
-                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                  className="btn-secondary-teal min-h-[36px] px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                 >
                   পরের পাতা
                   <ChevronRight className="w-3.5 h-3.5" />
@@ -966,7 +966,7 @@ export function AdminCustomers({
                 type="button"
                 disabled={adjustSaving}
                 onClick={() => setAdjustTarget(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+                className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold"
               >
                 বাতিল
               </button>

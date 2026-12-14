@@ -327,7 +327,7 @@ export function AdminAudits({
           <div className="hidden md:block card-surface border border-[#ECE5DA] overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
-                <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                <thead>
                   <tr>
                     <th className="px-4 py-3 font-semibold">সময় (ঢাকা)</th>
                     <th className="px-4 py-3 font-semibold">বিভাগ</th>

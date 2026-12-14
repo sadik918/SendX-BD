@@ -92,7 +92,7 @@ export function CustomerHistoryReports({
   const renderStatusLabel = (status: string) => {
     if (status === 'delivered') {
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0E6B5C]">
+        <span className="status-pill-success inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold">
           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
           {tr('ডেলিভারড', 'Delivered')}
         </span>
@@ -100,7 +100,7 @@ export function CustomerHistoryReports({
     }
     if (status === 'sent') {
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#1E5AA8]">
+        <span className="status-pill-success inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold">
           <Send className="w-3.5 h-3.5 shrink-0" />
           {tr('পাঠানো হয়েছে', 'Sent')}
         </span>
@@ -108,14 +108,14 @@ export function CustomerHistoryReports({
     }
     if (status === 'failed') {
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#9B1C1C]">
+        <span className="status-pill-danger inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold">
           <XCircle className="w-3.5 h-3.5 shrink-0" />
           {tr('ব্যর্থ', 'Failed')}
         </span>
       );
     }
     return (
-      <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#A66E0A]">
+      <span className="status-pill-warning inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold">
         <Clock className="w-3.5 h-3.5 shrink-0" />
         {tr('অপেক্ষমাণ', 'Pending')}
       </span>
@@ -367,10 +367,10 @@ export function CustomerHistoryReports({
           </div>
 
           {/* Desktop Analytical Table */}
-          <div className="hidden md:block card-surface border border-[#ECE5DA] overflow-hidden">
+          <div className="hidden md:block card-surface overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
-                <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                <thead>
                   <tr>
                     <th className="px-4 py-3 font-semibold">{tr('প্রাপক', 'Recipient')}</th>
                     <th className="px-4 py-3 font-semibold">{tr('বার্তা', 'Message')}</th>
@@ -380,14 +380,14 @@ export function CustomerHistoryReports({
                     <th className="px-4 py-3 font-semibold">{tr('সময়', 'Date & Time')}</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#F0EAE1]">
+                <tbody>
                   {filteredMessages.map((m) => (
-                    <tr key={m.id} className="align-top hover:bg-[#FAF6F0]/40">
-                      <td className="px-4 py-3 font-mono text-xs font-bold text-[#122622] tabular-nums whitespace-nowrap">
+                    <tr key={m.id} className="align-top">
+                      <td className="px-4 py-3.5 font-mono text-xs font-bold text-[#1A2E2A] tabular-nums whitespace-nowrap">
                         {m.recipient}
                       </td>
-                      <td className="px-4 py-3 max-w-md">
-                        <div data-no-translate="true" className="text-xs text-[#2A3A35] break-words">
+                      <td className="px-4 py-3.5 max-w-md">
+                        <div data-no-translate="true" className="text-xs sm:text-sm text-[#2A3A35] break-words">
                           {m.text}
                         </div>
                         {m.status === 'failed' && m.failureReason && (
@@ -397,14 +397,14 @@ export function CustomerHistoryReports({
                           </div>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-xs text-[#5A6A65] whitespace-nowrap">
+                      <td className="px-4 py-3.5 text-xs text-[#5C6B66] whitespace-nowrap">
                         {m.websiteName || (m.source === 'api' ? 'API' : tr('প্যানেল', 'Panel'))}
                       </td>
-                      <td className="px-4 py-3 text-right text-xs font-semibold tabular-nums whitespace-nowrap">
+                      <td className="px-4 py-3.5 text-right text-xs font-semibold tabular-nums whitespace-nowrap">
                         {formatNumber(m.parts || 1)}
                       </td>
-                      <td className="px-4 py-3 whitespace-nowrap">{renderStatusLabel(m.status)}</td>
-                      <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
+                      <td className="px-4 py-3.5 whitespace-nowrap">{renderStatusLabel(m.status)}</td>
+                      <td className="px-4 py-3.5 text-xs text-[#5C6B66] tabular-nums whitespace-nowrap">
                         {formatDateTime(m.createdAt)}
                       </td>
                     </tr>

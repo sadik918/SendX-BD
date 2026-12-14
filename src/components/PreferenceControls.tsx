@@ -37,7 +37,7 @@ export function QuickThemeLangControls({
   const btnClasses =
     variant === 'inverted'
       ? 'bg-white/15 hover:bg-white/25 text-white border border-white/25'
-      : 'bg-[#FAF6F0] hover:bg-[#EFE9DF] text-[#1A2421] border border-[#D8D1C5]';
+      : 'btn-secondary-teal';
 
   return (
     <div className="inline-flex items-center gap-1.5 shrink-0" data-testid="quick-theme-lang-controls">
@@ -125,7 +125,7 @@ export function AppearanceAccessibilityPanel() {
                 className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                   active
                     ? 'brand-bg text-white border-transparent'
-                    : 'bg-[#FAF6F0] text-[#1A2421] border-[#D8D1C5] hover:border-[var(--brand-primary)]'
+                    : 'bg-[#FAF6F0] dark:!bg-[#14302B] text-[#1A2421] dark:text-[#F4F7F5] border-[#D8D1C5] dark:border-[#24544B] hover:border-[var(--brand-primary)]'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -155,7 +155,7 @@ export function AppearanceAccessibilityPanel() {
             className={`min-h-[44px] px-3 py-2 rounded-xl border text-sm font-semibold transition-colors cursor-pointer ${
               prefs.language === 'bn'
                 ? 'brand-bg text-white border-transparent'
-                : 'bg-[#FAF6F0] text-[#1A2421] border-[#D8D1C5] hover:border-[var(--brand-primary)]'
+                : 'bg-[#FAF6F0] dark:!bg-[#14302B] text-[#1A2421] dark:text-[#F4F7F5] border-[#D8D1C5] dark:border-[#24544B] hover:border-[var(--brand-primary)]'
             }`}
           >
             <span data-no-translate="true">বাংলা</span>
@@ -172,7 +172,7 @@ export function AppearanceAccessibilityPanel() {
             className={`min-h-[44px] px-3 py-2 rounded-xl border text-sm font-semibold transition-colors cursor-pointer ${
               prefs.language === 'en'
                 ? 'brand-bg text-white border-transparent'
-                : 'bg-[#FAF6F0] text-[#1A2421] border-[#D8D1C5] hover:border-[var(--brand-primary)]'
+                : 'bg-[#FAF6F0] dark:!bg-[#14302B] text-[#1A2421] dark:text-[#F4F7F5] border-[#D8D1C5] dark:border-[#24544B] hover:border-[var(--brand-primary)]'
             }`}
           >
             <span data-no-translate="true">English</span>
@@ -200,7 +200,7 @@ export function AppearanceAccessibilityPanel() {
                 className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
                   active
                     ? 'brand-bg text-white border-transparent'
-                    : 'bg-[#FAF6F0] text-[#1A2421] border-[#D8D1C5] hover:border-[var(--brand-primary)]'
+                    : 'bg-[#FAF6F0] dark:!bg-[#14302B] text-[#1A2421] dark:text-[#F4F7F5] border-[#D8D1C5] dark:border-[#24544B] hover:border-[var(--brand-primary)]'
                 }`}
               >
                 {tr(opt.labelBn, opt.labelEn)}
@@ -212,7 +212,7 @@ export function AppearanceAccessibilityPanel() {
 
       {/* High Contrast & Reduce Animations Switches */}
       <div className="space-y-2.5 pt-1">
-        <label className="flex items-center justify-between gap-3 rounded-xl border border-[#E8E2D9] bg-[#FAF6F0] px-4 py-3 min-h-[52px] cursor-pointer">
+        <label className="flex items-center justify-between gap-3 rounded-xl border border-[#E8E2D9] dark:border-[#24544B] bg-[#FAF6F0] dark:!bg-[#14302B] px-4 py-3 min-h-[52px] cursor-pointer">
           <span className="flex items-center gap-2.5 text-sm font-semibold text-[#122622]">
             <Contrast className="w-4 h-4 brand-text shrink-0" aria-hidden="true" />
             <span>{tr('উচ্চ কনট্রাস্ট', 'High Contrast')}</span>
@@ -226,7 +226,7 @@ export function AppearanceAccessibilityPanel() {
           />
         </label>
 
-        <label className="flex items-center justify-between gap-3 rounded-xl border border-[#E8E2D9] bg-[#FAF6F0] px-4 py-3 min-h-[52px] cursor-pointer">
+        <label className="flex items-center justify-between gap-3 rounded-xl border border-[#E8E2D9] dark:border-[#24544B] bg-[#FAF6F0] dark:!bg-[#14302B] px-4 py-3 min-h-[52px] cursor-pointer">
           <span className="flex items-center gap-2.5 text-sm font-semibold text-[#122622]">
             <Sparkles className="w-4 h-4 brand-text shrink-0" aria-hidden="true" />
             <span>{tr('অ্যানিমেশন কমান', 'Reduce Animations')}</span>

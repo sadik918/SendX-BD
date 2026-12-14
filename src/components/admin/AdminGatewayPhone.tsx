@@ -104,13 +104,13 @@ function formatCountdown(remainingMs: number): string {
 function statusColorClass(status: RemoteCommandStatus): string {
   switch (status) {
     case 'completed':
-      return 'text-[#0E6B5C]';
+      return 'status-pill-success';
     case 'sent':
-      return 'text-[#1E3A5F]';
+      return 'status-pill-neutral';
     case 'timed_out':
-      return 'text-[#9B1C1C]';
+      return 'status-pill-danger';
     default:
-      return 'text-[#A66E0A]';
+      return 'status-pill-warning';
   }
 }
 
@@ -874,9 +874,9 @@ export function AdminGatewayPhone({
                               data-testid={`gateway-test-conn-${device.deviceId}`}
                               disabled={busyRemoteKey !== null || isBusy}
                               onClick={() => void handleSendRemoteCommand(device, 'sync_now')}
-                              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] text-sm font-semibold text-[#2A3A35] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                              className="btn-secondary-teal min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
                             >
-                              <RefreshCw className="w-4 h-4 brand-text" />
+                              <RefreshCw className="w-4 h-4" />
                               সংযোগ পরীক্ষা
                             </button>
                           )}
@@ -980,9 +980,9 @@ export function AdminGatewayPhone({
                               data-testid={`remote-sync-${device.deviceId}`}
                               disabled={busyRemoteKey !== null}
                               onClick={() => void handleSendRemoteCommand(device, 'sync_now')}
-                              className="min-h-[42px] px-4 py-2 rounded-xl border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] text-xs sm:text-sm font-semibold text-[#2A3A35] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                              className="btn-secondary-teal min-h-[42px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
                             >
-                              <RefreshCw className="w-4 h-4 brand-text" />
+                              <RefreshCw className="w-4 h-4" />
                               এখনই সিঙ্ক করুন
                             </button>
                             <button
@@ -1052,7 +1052,7 @@ export function AdminGatewayPhone({
                                       </div>
                                     </div>
                                     <div className="flex items-center gap-2 shrink-0">
-                                      <span className={`font-bold ${statusColorClass(effectiveStatus)}`}>
+                                      <span className={statusColorClass(effectiveStatus)}>
                                         {getRemoteCommandStatusLabelBn(effectiveStatus)}
                                       </span>
                                       {effectiveStatus === 'timed_out' && canRemoteControl && (
@@ -1060,7 +1060,7 @@ export function AdminGatewayPhone({
                                           type="button"
                                           disabled={busyRemoteKey !== null}
                                           onClick={() => void handleResendCommand(device, cmd)}
-                                          className="min-h-[32px] px-2.5 py-1 rounded-lg bg-white border border-[#D8D1C5] text-[11px] font-semibold text-[#122622] hover:bg-[#F3ECE1] inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                                          className="btn-secondary-teal min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-60"
                                         >
                                           <RotateCcw className="w-3 h-3" />
                                           পুনরায় পাঠান
@@ -1334,7 +1334,7 @@ export function AdminGatewayPhone({
               {/* Scannable QR Code (Rendered in Browser from qrPayload) */}
               {!isCodeExpired && qrImageUrl && (
                 <div className="flex flex-col items-center space-y-2">
-                  <div className="p-3 bg-white rounded-2xl border border-[#ECE5DA] shadow-sm">
+                  <div className="qr-quiet-pad p-3 bg-white rounded-2xl border border-[#ECE5DA] shadow-sm">
                     <img
                       src={qrImageUrl}
                       alt="গেটওয়ে ফোন পেয়ারিং QR কোড"

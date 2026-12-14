@@ -504,55 +504,67 @@ export function CustomerPlans({
             return (
               <div
                 key={plan.id}
-                className={`card-surface p-6 flex flex-col justify-between ${
-                  plan.isPopular ? 'ring-2 ring-[#E9A426]' : 'border border-[#ECE5DA]'
+                className={`card-surface overflow-hidden flex flex-col justify-between ${
+                  plan.isPopular ? 'ring-2 ring-[#E9A426]' : ''
                 }`}
               >
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <h2 className="text-xl font-bold text-[#122622]" data-no-translate="true">
+                <div className="flex-1 flex flex-col">
+                  <div
+                    className={`px-6 py-4 flex items-center justify-between gap-2 ${
+                      plan.isPopular ? 'card-header-marigold' : 'card-header-ivory'
+                    }`}
+                  >
+                    <h2 className="text-xl font-bold text-[#1A2E2A]" data-no-translate="true">
                       {plan.name}
                     </h2>
                     {plan.isPopular && (
-                      <span className="text-xs font-bold text-[#A66E0A]">
+                      <span className="marigold-badge px-2.5 py-0.5 rounded-lg text-xs font-bold">
                         {tr('জনপ্রিয়', 'Popular')}
                       </span>
                     )}
                   </div>
 
-                  <div className="space-y-1">
-                    <div className="text-3xl font-bold text-[#0E6B5C] tabular-nums">
-                      ৳{formatNumber(plan.priceBdt)}
+                  <div className="p-6 space-y-4 flex-1">
+                    <div className="space-y-1">
+                      <div className="text-3xl font-bold text-[#0E6B5C] tabular-nums">
+                        ৳{formatNumber(plan.priceBdt)}
+                      </div>
+                      <div className="text-sm text-[#5C6B66] tabular-nums">
+                        {formatNumber(plan.smsCount)} SMS · {tr('প্রতি SMS', 'Per SMS')} ৳{perSms}
+                      </div>
                     </div>
-                    <div className="text-sm text-[#4E5E59] tabular-nums">
-                      {formatNumber(plan.smsCount)} SMS · {tr('প্রতি SMS', 'Per SMS')} ৳{perSms}
-                    </div>
-                  </div>
 
-                  <ul className="space-y-2 pt-3 border-t border-[#F0EAE1] text-sm text-[#3B4B46]">
-                    <li className="flex items-center gap-2">
-                      <Check className="w-4 h-4 text-[#0E6B5C] shrink-0" />
-                      <span className="tabular-nums">
-                        {formatNumber(plan.smsCount)} {tr('SMS ব্যালেন্স', 'SMS credits')}
-                      </span>
-                    </li>
-                    <li className="flex items-center gap-2">
-                      <Check className="w-4 h-4 text-[#0E6B5C] shrink-0" />
-                      <span>{tr('বাংলা ও ইংরেজি SMS', 'Bangla & English SMS')}</span>
-                    </li>
-                    <li className="flex items-center gap-2">
-                      <Check className="w-4 h-4 text-[#0E6B5C] shrink-0" />
-                      <span>
-                        {tr(
-                          'অনলাইন পেমেন্ট যাচাইয়ের পর সাথে সাথে ক্রেডিট',
-                          'Instant wallet credit after payment verification'
-                        )}
-                      </span>
-                    </li>
-                  </ul>
+                    <ul className="space-y-2.5 pt-3 border-t border-[#EFE7DB] text-sm text-[#2A3F3A]">
+                      <li className="flex items-center gap-2.5">
+                        <span className="w-5 h-5 rounded-md icon-tile-teal flex items-center justify-center shrink-0">
+                          <Check className="w-3.5 h-3.5" />
+                        </span>
+                        <span className="tabular-nums">
+                          {formatNumber(plan.smsCount)} {tr('SMS ব্যালেন্স', 'SMS credits')}
+                        </span>
+                      </li>
+                      <li className="flex items-center gap-2.5">
+                        <span className="w-5 h-5 rounded-md icon-tile-teal flex items-center justify-center shrink-0">
+                          <Check className="w-3.5 h-3.5" />
+                        </span>
+                        <span>{tr('বাংলা ও ইংরেজি SMS', 'Bangla & English SMS')}</span>
+                      </li>
+                      <li className="flex items-center gap-2.5">
+                        <span className="w-5 h-5 rounded-md icon-tile-teal flex items-center justify-center shrink-0">
+                          <Check className="w-3.5 h-3.5" />
+                        </span>
+                        <span>
+                          {tr(
+                            'অনলাইন পেমেন্ট যাচাইয়ের পর সাথে সাথে ক্রেডিট',
+                            'Instant wallet credit after payment verification'
+                          )}
+                        </span>
+                      </li>
+                    </ul>
+                  </div>
                 </div>
 
-                <div className="mt-6 space-y-2.5">
+                <div className="px-6 pb-6 space-y-2.5">
                   <button
                     type="button"
                     data-testid={`plan-pay-btn-${plan.id}`}
@@ -561,7 +573,7 @@ export function CustomerPlans({
                     className={`w-full min-h-[46px] px-4 py-2.5 rounded-xl font-semibold text-sm transition-colors disabled:opacity-60 inline-flex items-center justify-center gap-2 cursor-pointer ${
                       plan.isPopular
                         ? 'bg-[#0E6B5C] text-white hover:bg-[#0B564A]'
-                        : 'bg-[#FAF6F0] text-[#0E6B5C] border border-[#0E6B5C]/25 hover:bg-[#EEF6F4]'
+                        : 'btn-secondary-teal'
                     }`}
                   >
                     {busy && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -582,20 +594,23 @@ export function CustomerPlans({
       )}
 
       {/* Custom SMS Top-Up Card */}
-      <div className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Wallet className="w-5 h-5 text-[#0E6B5C]" />
-            <h2 className="text-xl font-bold text-[#122622]">
+      <div className="card-surface overflow-hidden">
+        <div className="card-header-teal px-5 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="w-8 h-8 rounded-lg icon-tile-teal flex items-center justify-center shrink-0">
+              <Wallet className="w-4 h-4" />
+            </span>
+            <h2 className="text-xl font-bold text-[#1A2E2A]">
               {tr('কাস্টম SMS টপ-আপ', 'Custom SMS Top-Up')}
             </h2>
           </div>
-          <span className="text-xs font-semibold text-[#5A6A65] tabular-nums">
+          <span className="text-xs font-semibold text-[#5C6B66] tabular-nums">
             {tr('প্রতি SMS', 'Per SMS')} ৳{formatBdtAmount(paymentSettings.topUpRateBdt)} ·{' '}
             {tr('সর্বনিম্ন', 'Min')} {formatNumber(paymentSettings.minTopUpSms)} SMS
           </span>
         </div>
 
+        <div className="p-5 sm:p-6 space-y-5">
         <form onSubmit={handleBuyTopUp} className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
           <div className="space-y-1.5">
             <label htmlFor="custom-topup-sms" className="block text-sm font-medium text-[#2A3A35]">
@@ -640,28 +655,29 @@ export function CustomerPlans({
         </form>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F0EAE1]">
-          <span className="text-xs text-[#5A6A65]">
+          <span className="text-xs text-[#5C6B66]">
             {tr('সমর্থিত পেমেন্ট মাধ্যম:', 'Supported payment methods:')}
           </span>
           <PaymentMethodBadges methods={paymentSettings.paymentMethods} compact />
+        </div>
         </div>
       </div>
 
       {/* Unified Purchases History */}
       <div className="space-y-4">
-        <h2 className="text-xl font-bold text-[#122622]">
+        <h2 className="text-xl font-bold text-[#1A2E2A]">
           {tr('পেমেন্ট ইতিহাস', 'Payment History')}
         </h2>
 
         {purchases.length === 0 ? (
-          <div className="card-surface p-6 text-center text-sm text-[#5A6A65] border border-[#ECE5DA]">
+          <div className="card-surface p-6 text-center text-sm text-[#5C6B66]">
             {tr('এখনও কোনো পেমেন্ট অর্ডার তৈরি হয়নি।', 'No payment orders created yet.')}
           </div>
         ) : (
-          <div className="card-surface border border-[#ECE5DA] overflow-hidden">
+          <div className="card-surface overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
-                <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                <thead>
                   <tr>
                     <th className="px-4 py-3 font-semibold">{tr('রেফারেন্স', 'Reference')}</th>
                     <th className="px-4 py-3 font-semibold">{tr('বিবরণ', 'Description')}</th>
@@ -671,7 +687,7 @@ export function CustomerPlans({
                     <th className="px-4 py-3 font-semibold">{tr('তারিখ', 'Date')}</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#F0EAE1]">
+                <tbody>
                   {purchases.map((p) => {
                     const expMs =
                       p.expiresAt && typeof p.expiresAt.toMillis === 'function'
@@ -681,23 +697,23 @@ export function CustomerPlans({
                       p.status === 'payment_pending' && expMs > 0 && isPurchaseExpired(expMs, nowMs)
                         ? 'expired'
                         : p.status;
-                    const statusColor =
+                    const statusPillClass =
                       effectiveStatus === 'paid'
-                        ? 'text-[#0E6B5C]'
+                        ? 'status-pill-success'
                         : effectiveStatus === 'amount_mismatch'
-                          ? 'text-[#9B1C1C]'
+                          ? 'status-pill-danger'
                           : effectiveStatus === 'expired'
-                            ? 'text-[#6B7A75]'
-                            : 'text-[#A66E0A]';
+                            ? 'status-pill-neutral'
+                            : 'status-pill-warning';
 
                     return (
-                      <tr key={p.id} className="hover:bg-[#FAF6F0]/50">
-                        <td className="px-4 py-3 font-mono text-xs font-bold text-[#122622] whitespace-nowrap">
+                      <tr key={p.id}>
+                        <td className="px-4 py-3.5 font-mono text-xs font-bold text-[#1A2E2A] whitespace-nowrap">
                           {p.reference}
                         </td>
-                        <td className="px-4 py-3">
+                        <td className="px-4 py-3.5">
                           <div
-                            className="font-semibold text-[#122622]"
+                            className="font-semibold text-[#1A2E2A]"
                             data-no-translate={p.type === 'plan' && p.planName ? 'true' : undefined}
                           >
                             {p.type === 'plan'
@@ -705,19 +721,19 @@ export function CustomerPlans({
                               : tr('কাস্টম টপ-আপ', 'Custom Top-Up')}
                           </div>
                           {p.websiteName && (
-                            <div className="text-xs text-[#5A6A65]" data-no-translate="true">
+                            <div className="text-xs text-[#5C6B66]" data-no-translate="true">
                               {p.websiteName}
                             </div>
                           )}
                         </td>
-                        <td className="px-4 py-3 text-right tabular-nums">
+                        <td className="px-4 py-3.5 text-right tabular-nums">
                           {formatNumber(p.smsCount)}
                         </td>
-                        <td className="px-4 py-3 text-right tabular-nums font-semibold">
+                        <td className="px-4 py-3.5 text-right tabular-nums font-semibold">
                           ৳{formatBdtAmount(p.amountBdt)}
                         </td>
-                        <td className="px-4 py-3 whitespace-nowrap">
-                          <div className={`inline-flex items-center gap-1 text-xs font-semibold ${statusColor}`}>
+                        <td className="px-4 py-3.5 whitespace-nowrap">
+                          <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold ${statusPillClass}`}>
                             {effectiveStatus === 'payment_pending' && <Clock className="w-3.5 h-3.5" />}
                             {effectiveStatus === 'paid' && <CheckCircle2 className="w-3.5 h-3.5" />}
                             {effectiveStatus === 'amount_mismatch' && (
@@ -739,7 +755,7 @@ export function CustomerPlans({
                             </div>
                           )}
                         </td>
-                        <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
+                        <td className="px-4 py-3.5 text-xs text-[#5C6B66] tabular-nums whitespace-nowrap">
                           {formatDateTime(p.createdAt)}
                         </td>
                       </tr>
@@ -761,7 +777,7 @@ export function CustomerPlans({
           <div className="card-surface border border-[#ECE5DA] overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
-                <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                <thead>
                   <tr>
                     <th className="px-4 py-3 font-semibold">{tr('প্ল্যান', 'Plan')}</th>
                     <th className="px-4 py-3 font-semibold text-right">SMS</th>
@@ -853,7 +869,7 @@ export function CustomerPlans({
               <button
                 type="button"
                 onClick={() => setCheckoutModal(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+                className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer"
               >
                 {tr('বন্ধ করুন', 'Close')}
               </button>

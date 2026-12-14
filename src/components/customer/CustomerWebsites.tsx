@@ -305,7 +305,7 @@ export function CustomerWebsites({
                           <button
                             type="button"
                             onClick={() => setSnippetSite(site)}
-                            className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
+                            className="btn-secondary-teal min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
                           >
                             <Code2 className="w-3.5 h-3.5" />
                             {tr('HTML বাটন কোড', 'HTML Button Code')}
@@ -315,7 +315,7 @@ export function CustomerWebsites({
                             href={rechargeUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#0E6B5C] hover:bg-[#EEF6F4] inline-flex items-center gap-1"
+                            className="btn-secondary-teal min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1"
                           >
                             {tr('খুলুন', 'Open')}
                             <ExternalLink className="w-3.5 h-3.5" />
@@ -340,7 +340,7 @@ export function CustomerWebsites({
                         type="button"
                         disabled={rotatingId === site.id || !user.isActive}
                         onClick={() => void handleGenerateOrRotateToken(site)}
-                        className="min-h-[40px] px-4 py-2 rounded-xl border border-[#0E6B5C]/30 text-[#0E6B5C] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#EEF6F4] cursor-pointer"
+                        className="btn-secondary-teal min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5"
                       >
                         <Link2 className="w-4 h-4" />
                         {rotatingId === site.id
@@ -406,7 +406,7 @@ export function CustomerWebsites({
               type="button"
               disabled={submitting}
               onClick={() => setModalOpen(false)}
-              className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#3B4B46] hover:bg-[#FAF6F0] cursor-pointer"
+              className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold"
             >
               {tr('বাতিল', 'Cancel')}
             </button>

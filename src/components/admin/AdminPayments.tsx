@@ -427,24 +427,24 @@ export function AdminPayments({
           )}
 
           {/* PayVerify Credentials Form (Locked until Edit) */}
-          <div className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-5">
-            <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="card-surface border border-[#ECE5DA] overflow-hidden">
+            <div className="card-header-teal px-5 sm:px-6 py-4 flex flex-wrap items-start justify-between gap-3">
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2.5">
                   <h2 className="text-lg font-bold text-[#122622]">PayVerify কনফিগারেশন</h2>
                   <span
                     data-testid="payverify-connection-badge"
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold ${
+                    className={
                       payverifyConnected
-                        ? 'bg-[#EEF8F2] border-[#B6E2C8] text-[#146C3C]'
+                        ? 'status-pill-success'
                         : config.lastTestOk === false
-                          ? 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
-                          : 'bg-[#F5F1E9] border-[#DFD7CA] text-[#5A6A65]'
-                    }`}
+                          ? 'status-pill-danger'
+                          : 'status-pill-neutral'
+                    }
                   >
                     {payverifyConnected ? (
                       <span
-                        className="w-2 h-2 rounded-full bg-[#16A34A] shrink-0"
+                        className="w-2 h-2 rounded-full bg-[#0E6B5C] shrink-0"
                         aria-hidden="true"
                       />
                     ) : (
@@ -463,7 +463,7 @@ export function AdminPayments({
                   data-testid="payverify-last-tested"
                   className="text-xs text-[#5A6A65] tabular-nums flex items-center gap-1.5"
                 >
-                  <Clock className="w-3.5 h-3.5 shrink-0 text-[#7A8A85]" />
+                  <Clock className="w-3.5 h-3.5 shrink-0 text-[#5C6B66]" />
                   <span>
                     সর্বশেষ পরীক্ষা:{' '}
                     {config.lastTestedAt ? formatIsoDate(config.lastTestedAt) : 'এখনও পরীক্ষা করা হয়নি'}
@@ -479,7 +479,7 @@ export function AdminPayments({
                       data-testid="payverify-test-conn-btn"
                       disabled={testingConn || loading}
                       onClick={() => void handleTestConnection()}
-                      className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#0E6B5C]/30 text-[#0E6B5C] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-[#EEF6F4] disabled:opacity-60 cursor-pointer"
+                      className="btn-secondary-teal min-h-[42px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
                     >
                       <Wifi className="w-4 h-4" />
                       {testingConn ? 'পরীক্ষা চলছে...' : 'সংযোগ পরীক্ষা করুন'}
@@ -498,6 +498,7 @@ export function AdminPayments({
                 )}
               </div>
             </div>
+            <div className="p-5 sm:p-6 space-y-5">
 
             {pvNotice && (
               <div
@@ -773,7 +774,7 @@ export function AdminPayments({
                     type="button"
                     disabled={savingPv}
                     onClick={handleCancelEditPv}
-                    className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+                    className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold"
                   >
                     বাতিল
                   </button>
@@ -805,18 +806,19 @@ export function AdminPayments({
                 <button
                   type="button"
                   onClick={handleCopyWebhookUrl}
-                  className="min-h-[42px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="btn-secondary-teal min-h-[42px] px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5"
                 >
-                  {copiedWebhook ? <Check className="w-4 h-4 text-[#0E6B5C]" /> : <Copy className="w-4 h-4" />}
+                  {copiedWebhook ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
                   {copiedWebhook ? 'কপি হয়েছে' : 'কপি করুন'}
                 </button>
               </div>
             </div>
+            </div>
           </div>
 
           {/* Top-up Rate & Minimum SMS Card (Locked until Edit) */}
-          <div className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="card-surface border border-[#ECE5DA] overflow-hidden">
+            <div className="card-header-marigold px-5 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <h2 className="text-lg font-bold text-[#122622]">কাস্টম টপ-আপ রেট</h2>
                 {!editingRate && (
@@ -832,13 +834,14 @@ export function AdminPayments({
                   type="button"
                   disabled={loading}
                   onClick={handleStartEditRate}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#0E6B5C]/30 text-[#0E6B5C] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-[#EEF6F4] cursor-pointer"
+                  className="btn-secondary-teal min-h-[42px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5"
                 >
                   <Edit3 className="w-4 h-4" />
                   সম্পাদনা করুন
                 </button>
               )}
             </div>
+            <div className="p-5 sm:p-6 space-y-5">
 
             {rateNotice && (
               <div
@@ -899,7 +902,7 @@ export function AdminPayments({
                     type="button"
                     disabled={savingRate}
                     onClick={handleCancelEditRate}
-                    className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+                    className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold"
                   >
                     বাতিল
                   </button>
@@ -913,6 +916,7 @@ export function AdminPayments({
                 </div>
               )}
             </form>
+            </div>
           </div>
         </div>
       )}
@@ -982,7 +986,7 @@ export function AdminPayments({
             <div className="card-surface border border-[#ECE5DA] overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
-                  <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                  <thead>
                     <tr>
                       <th className="px-4 py-3 font-semibold">রেফারেন্স</th>
                       <th className="px-4 py-3 font-semibold">গ্রাহক</th>
@@ -994,16 +998,16 @@ export function AdminPayments({
                   </thead>
                   <tbody className="divide-y divide-[#F0EAE1]">
                     {filteredPurchases.map((p) => {
-                      const statusColor =
+                      const statusPillClass =
                         p.status === 'paid'
-                          ? 'text-[#0E6B5C]'
+                          ? 'status-pill-success'
                           : p.status === 'amount_mismatch'
-                            ? 'text-[#9B1C1C]'
+                            ? 'status-pill-danger'
                             : p.status === 'expired'
-                              ? 'text-[#6B7A75]'
-                              : 'text-[#A66E0A]';
+                              ? 'status-pill-neutral'
+                              : 'status-pill-warning';
                       return (
-                        <tr key={p.id} className="hover:bg-[#FAF6F0]/50 align-top">
+                        <tr key={p.id} className="align-top">
                           <td className="px-4 py-3 whitespace-nowrap">
                             <div className="font-mono text-xs font-bold text-[#122622]">
                               {p.reference}
@@ -1055,7 +1059,7 @@ export function AdminPayments({
                             )}
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap">
-                            <span className={`inline-flex items-center gap-1 text-xs font-bold ${statusColor}`}>
+                            <span className={statusPillClass}>
                               {p.status === 'payment_pending' && <Clock className="w-3.5 h-3.5" />}
                               {p.status === 'paid' && <CheckCircle2 className="w-3.5 h-3.5" />}
                               {p.status === 'amount_mismatch' && <AlertTriangle className="w-3.5 h-3.5" />}
@@ -1073,7 +1077,7 @@ export function AdminPayments({
                                     setManualError(null);
                                     setManualSuccess(null);
                                   }}
-                                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#0E6B5C]/30 text-xs font-semibold text-[#0E6B5C] hover:bg-[#EEF6F4] cursor-pointer"
+                                  className="btn-secondary-teal min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold"
                                 >
                                   পরিশোধিত চিহ্নিত করুন
                                 </button>
@@ -1112,7 +1116,7 @@ export function AdminPayments({
               <div className="card-surface border border-[#ECE5DA] overflow-hidden">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
-                    <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                    <thead>
                       <tr>
                         <th className="px-4 py-3 font-semibold">তারিখ</th>
                         <th className="px-4 py-3 font-semibold">রেফারেন্স / গ্রাহক</th>
@@ -1123,7 +1127,7 @@ export function AdminPayments({
                     </thead>
                     <tbody className="divide-y divide-[#F0EAE1]">
                       {audits.map((a) => (
-                        <tr key={a.id} className="hover:bg-[#FAF6F0]/50">
+                        <tr key={a.id}>
                           <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
                             {formatDateTime(a.createdAt)}
                           </td>
@@ -1167,7 +1171,7 @@ export function AdminPayments({
               <div className="card-surface border border-[#ECE5DA] overflow-hidden">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
-                    <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                    <thead>
                       <tr>
                         <th className="px-4 py-3 font-semibold">সময়</th>
                         <th className="px-4 py-3 font-semibold">রেফারেন্স</th>
@@ -1241,7 +1245,7 @@ export function AdminPayments({
                 type="button"
                 disabled={manualBusy}
                 onClick={() => setManualTarget(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+                className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold"
               >
                 বাতিল
               </button>

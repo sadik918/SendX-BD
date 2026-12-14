@@ -699,6 +699,8 @@ export function AdminPanel({
   const mobileMoreTabs = sidebarItems.filter(
     (item) => !mobilePrimaryTabs.some((p) => p.id === item.id)
   );
+  const activePageTitle =
+    sidebarItems.find((item) => item.id === activeTab)?.label ?? tr('ড্যাশবোর্ড', 'Dashboard');
 
   const handleSelectTab = (tab: AdminTabId) => {
     const safe = sanitizeAdminTab(tab);
@@ -832,28 +834,24 @@ export function AdminPanel({
 
   return (
     <div
-      className="min-h-screen bg-[#FAF6F0] text-[#1A2421] flex flex-col lg:flex-row"
+      className="min-h-screen page-canvas-warm bg-[#FAF6F0] text-[#1A2E2A] flex flex-col lg:flex-row"
       data-testid="admin-panel-shell"
     >
       <a href="#main-content" className="skip-to-content">
         {tr('মূল অংশে যান', 'Skip to content')}
       </a>
       {/* Desktop Sidebar */}
-      <aside className="no-print hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-[#E8E2D9] z-30">
-        <div className="h-16 px-5 flex items-center justify-between border-b border-[#F0EAE1]">
+      <aside className="no-print sidebar-teal hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-[#E8E2D9] z-30">
+        <div className="sidebar-divider h-16 px-5 flex items-center justify-between border-b border-[#F0EAE1]">
           <button
             type="button"
             onClick={() => handleSelectTab('dashboard')}
             aria-label="অ্যাডমিন ড্যাশবোর্ড"
-            className="cursor-pointer min-w-0"
+            className="cursor-pointer min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E9A426] rounded-lg"
           >
             <BrandWordmark size="md" />
           </button>
-          <span
-            className={`text-[11px] font-bold shrink-0 ${
-              actorSession.isOwner ? 'text-[#A66E0A]' : 'text-[#0E6B5C]'
-            }`}
-          >
+          <span className="sidebar-role-badge px-2 py-0.5 rounded-md text-[11px] font-bold shrink-0">
             {actorSession.isOwner ? 'মালিক' : 'স্টাফ'}
           </span>
         </div>
@@ -866,21 +864,23 @@ export function AdminPanel({
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
+                data-active={active ? 'true' : 'false'}
                 onClick={() => handleSelectTab(item.id)}
-                className={`w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                className={`sidebar-nav-item w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold flex items-center justify-between gap-2 transition-all cursor-pointer ${
                   active
                     ? 'brand-soft-bg brand-text'
                     : 'text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622]'
                 }`}
               >
                 <span className="flex items-center gap-3 min-w-0">
-                  <Icon className="w-4 h-4 shrink-0" />
+                  <Icon className="sidebar-icon w-4 h-4 shrink-0" />
                   <span className="truncate">{item.label}</span>
                 </span>
                 {typeof item.badgeCount === 'number' && item.badgeCount > 0 && (
                   <span
                     data-testid="sidebar-alerts-unread-badge"
-                    className="px-2 py-0.5 rounded-full bg-[#9B1C1C] text-white text-[11px] font-bold tabular-nums shrink-0"
+                    className="px-2 py-0.5 rounded-full bg-[#E9A426] text-[#1A2E2A] text-[11px] font-bold tabular-nums shrink-0"
                   >
                     {formatNumber(item.badgeCount)}
                   </span>
@@ -889,15 +889,15 @@ export function AdminPanel({
             );
           })}
 
-          <div className="pt-3 mt-3 border-t border-[#F0EAE1] space-y-1">
+          <div className="sidebar-divider pt-3 mt-3 border-t border-[#F0EAE1] space-y-1">
             {actorSession.isOwner && (
               <button
                 type="button"
                 onClick={() => setContactModalOpen(true)}
-                className="w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center justify-between gap-2 cursor-pointer"
+                className="sidebar-nav-item w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center justify-between gap-2 cursor-pointer"
               >
                 <span className="flex items-center gap-3 min-w-0">
-                  <Settings className="w-4 h-4 shrink-0" />
+                  <Settings className="sidebar-icon w-4 h-4 shrink-0" />
                   <span className="truncate">{tr('ফুটার যোগাযোগ', 'Footer Contact')}</span>
                 </span>
                 {footerContactAudit.needsAttention && (
@@ -912,9 +912,9 @@ export function AdminPanel({
               type="button"
               onClick={() => setAppearanceModalOpen(true)}
               data-testid="admin-appearance-btn"
-              className="w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center gap-3 cursor-pointer"
+              className="sidebar-nav-item w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center gap-3 cursor-pointer"
             >
-              <SlidersHorizontal className="w-4 h-4 shrink-0" />
+              <SlidersHorizontal className="sidebar-icon w-4 h-4 shrink-0" />
               <span>{tr('থিম ও ভাষা', 'Theme & Language')}</span>
             </button>
             <button
@@ -923,24 +923,24 @@ export function AdminPanel({
                 setSecurityNotice(null);
                 setSecurityModalOpen(true);
               }}
-              className="w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center gap-3 cursor-pointer"
+              className="sidebar-nav-item w-full min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622] flex items-center gap-3 cursor-pointer"
             >
-              <Lock className="w-4 h-4 shrink-0" />
+              <Lock className="sidebar-icon w-4 h-4 shrink-0" />
               <span>{tr('নিরাপত্তা ও সেশন', 'Security & Sessions')}</span>
             </button>
           </div>
         </nav>
 
-        <div className="p-4 border-t border-[#F0EAE1] space-y-3">
+        <div className="sidebar-divider p-4 border-t border-[#F0EAE1] space-y-3">
           <div className="min-w-0">
-            <div data-no-translate="true" className="text-sm font-bold text-[#122622] truncate">{adminUser.name}</div>
-            <div data-no-translate="true" className="text-xs text-[#5A6A65] truncate">{adminUser.email}</div>
+            <div data-no-translate="true" className="sidebar-user-name text-sm font-bold text-[#122622] truncate">{adminUser.name}</div>
+            <div data-no-translate="true" className="sidebar-user-email text-xs text-[#5A6A65] truncate">{adminUser.email}</div>
           </div>
           <button
             type="button"
             onClick={() => void handleSignOut()}
             data-testid="admin-signout-btn"
-            className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-[#E5DED3] text-sm font-semibold text-[#5A6A65] hover:text-[#9B1C1C] hover:border-[#F0C8C8] hover:bg-[#FDF2F2] flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            className="sidebar-footer-btn sidebar-footer-btn-danger w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-[#E5DED3] text-sm font-semibold text-[#5A6A65] hover:text-[#9B1C1C] hover:border-[#F0C8C8] hover:bg-[#FDF2F2] flex items-center justify-center gap-2 transition-colors cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
             {tr('অ্যাডমিন লগআউট', 'Admin Sign Out')}
@@ -949,7 +949,7 @@ export function AdminPanel({
       </aside>
 
       {/* Mobile Compact Header + Always-Visible Admin Identity */}
-      <header className="no-print lg:hidden sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E8E2D9]">
+      <header className="no-print topbar-warm lg:hidden sticky top-0 z-30 bg-[#FAF6F0]/95 backdrop-blur-md border-b border-[#E6DDD0]">
         <div className="min-h-[54px] px-3 py-1.5 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <button
@@ -971,7 +971,7 @@ export function AdminPanel({
                 setSecurityModalOpen(true);
               }}
               aria-label="নিরাপত্তা ও সেশন"
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#4E5E59] hover:bg-[#FAF6F0] cursor-pointer"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#4E5E59] hover:bg-white cursor-pointer"
             >
               <Lock className="w-4 h-4" />
             </button>
@@ -979,7 +979,7 @@ export function AdminPanel({
               type="button"
               onClick={() => void handleSignOut()}
               aria-label="লগআউট"
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5C6B66] hover:bg-white cursor-pointer"
             >
               <LogOut className="w-4 h-4" />
             </button>
@@ -987,27 +987,30 @@ export function AdminPanel({
         </div>
         <div
           data-testid="admin-mobile-identity"
-          className="px-3 py-1.5 border-t border-[#F0EAE1] bg-[#FAF6F0]/90 flex items-center justify-between gap-2 text-[11px]"
+          className="px-3 py-1.5 border-t border-[#E6DDD0]/80 bg-[#FAF6F0]/95 flex items-center justify-between gap-2 text-[11px]"
         >
+          <div className="min-w-0 flex items-center gap-1.5 truncate">
+            <span
+              data-testid="admin-mobile-page-title"
+              className="font-bold text-[#1A2E2A] shrink-0"
+            >
+              {activePageTitle}
+            </span>
+            <span className="text-[#8E9B96] shrink-0">·</span>
+            <span data-no-translate="true" className="font-semibold text-[#1A2E2A] truncate">
+              {adminUser.name}
+            </span>
+          </div>
           <span
             className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-bold shrink-0 ${
               actorSession.isOwner
                 ? 'bg-[#EAF4F2] text-[#0E6B5C] border-[#CBE5DF]'
-                : 'bg-[#FFF8EB] text-[#8F5B00] border-[#F2D59B]'
+                : 'bg-[#FEF3D9] text-[#7A4B00] border-[#F1CF85]'
             }`}
           >
             <ShieldCheck className="w-3 h-3" />
             {actorSession.isOwner ? tr('মালিক', 'Owner') : roleBadgeLabel}
           </span>
-          <div className="min-w-0 flex items-center gap-1.5 truncate">
-            <span data-no-translate="true" className="font-bold text-[#122622] truncate">
-              {adminUser.name}
-            </span>
-            <span className="text-[#9AA8A3] shrink-0">·</span>
-            <span data-no-translate="true" className="text-[#5A6A65] truncate">
-              {adminUser.email}
-            </span>
-          </div>
         </div>
       </header>
 
@@ -1016,10 +1019,10 @@ export function AdminPanel({
         {toast && (
           <div
             role="status"
-            className={`no-print fixed bottom-20 lg:bottom-6 right-4 lg:right-6 z-50 max-w-sm rounded-xl px-4 py-3 shadow-lg border text-sm font-semibold ${
+            className={`no-print dark-toast-raised fixed bottom-20 lg:bottom-6 right-4 lg:right-6 z-50 max-w-sm rounded-xl px-4 py-3 shadow-lg border border-l-4 text-sm font-semibold ${
               toast.type === 'error'
-                ? 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
-                : 'bg-[#ECF7F4] border-[#B8E2D7] text-[#0A5247]'
+                ? 'bg-[#FDF2F2] border-[#F5C6C6] border-l-[#B42318] dark:border-l-[#FCA5A5] text-[#9B1C1C]'
+                : 'bg-[#ECF7F4] border-[#B8E2D7] border-l-[#0E6B5C] dark:border-l-[#2FBF9B] text-[#0A5247]'
             }`}
           >
             {toast.msg}
@@ -1028,29 +1031,36 @@ export function AdminPanel({
 
         {/* Desktop Admin Identity Strip */}
         <div
-          className="no-print hidden lg:flex h-14 bg-white/90 backdrop-blur-sm border-b border-[#E8E2D9] px-8 items-center justify-between gap-4"
+          className="no-print topbar-warm hidden lg:flex h-15 bg-[#FAF6F0]/95 backdrop-blur-sm border-b border-[#E6DDD0] px-8 items-center justify-between gap-4"
           data-testid="admin-header-identity"
         >
-          <div className="flex items-center gap-2.5 text-xs font-semibold text-[#122622] min-w-0">
+          <div className="flex items-center gap-3 text-xs font-semibold text-[#1A2E2A] min-w-0">
+            <span
+              data-testid="admin-desktop-page-title"
+              className="text-base font-bold text-[#1A2E2A] shrink-0"
+            >
+              {activePageTitle}
+            </span>
+            <span className="h-4 w-px bg-[#DFD7C8] shrink-0" aria-hidden="true" />
             <span
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-bold shrink-0 ${
                 actorSession.isOwner
                   ? 'bg-[#EAF4F2] text-[#0E6B5C] border-[#CBE5DF]'
-                  : 'bg-[#FFF8EB] text-[#8F5B00] border-[#F2D59B]'
+                  : 'bg-[#FEF3D9] text-[#7A4B00] border-[#F1CF85]'
               }`}
             >
               <ShieldCheck className="w-3.5 h-3.5" />
               {roleBadgeLabel}
             </span>
-            <span data-no-translate="true" className="text-[#122622] font-bold truncate">
+            <span data-no-translate="true" className="text-[#1A2E2A] font-bold truncate">
               {adminUser.name}
             </span>
-            <span className="text-[#C7BEB1] shrink-0">·</span>
-            <span data-no-translate="true" className="text-[#5A6A65] truncate">
+            <span className="text-[#B8B0A2] shrink-0">·</span>
+            <span data-no-translate="true" className="text-[#5C6B66] truncate">
               {adminUser.email}
             </span>
           </div>
-          <div className="flex items-center gap-2.5 text-xs text-[#5A6A65] shrink-0">
+          <div className="flex items-center gap-2.5 text-xs text-[#5C6B66] shrink-0">
             <span>{isSingleUser ? 'Single-User মোড' : 'Provider মোড'}</span>
             <QuickThemeLangControls />
             <button
@@ -1059,7 +1069,7 @@ export function AdminPanel({
                 setSecurityNotice(null);
                 setSecurityModalOpen(true);
               }}
-              className="min-h-[40px] px-3 py-1 rounded-xl bg-[#FAF6F0] border border-[#D8D1C5] font-semibold text-[#1A2421] hover:bg-[#F2ECE2] cursor-pointer"
+              className="btn-secondary-teal min-h-[40px] px-3 py-1 rounded-xl font-semibold cursor-pointer"
             >
               সেশন ও নিরাপত্তা
             </button>
@@ -1261,40 +1271,43 @@ export function AdminPanel({
                 </div>
               )}
 
-              {/* Live KPI Strip (Clickable Navigation Cards) */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              {/* Live Operational KPI Layout — Distinct Tinted Header Rhythm */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <button
                   type="button"
                   onClick={() => handleSelectTab('gateway')}
                   data-testid="dashboard-kpi-gateway"
-                  className="card-surface p-5 border border-[#ECE5DA] text-left space-y-1.5 hover:border-[#0E6B5C]/40 hover:shadow-sm transition-all cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
+                  className="card-surface overflow-hidden text-left cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <div className="text-xs font-medium text-[#5A6A65] group-hover:text-[#0E6B5C] transition-colors">
-                      গেটওয়ে ফোন
+                  <div className="card-header-teal px-4 py-2.5 flex items-center justify-between gap-1">
+                    <div className="flex items-center gap-2 text-xs font-bold text-[#0E6B5C]">
+                      <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                      <span>গেটওয়ে ফোন</span>
                     </div>
                     <div className="flex items-center gap-1">
                       <LastKnownBadge />
-                      <ArrowUpRight className="w-3.5 h-3.5 text-[#7A8A85] group-hover:text-[#0E6B5C] transition-colors" />
+                      <ArrowUpRight className="w-3.5 h-3.5 text-[#5C6B66] group-hover:text-[#0E6B5C] transition-colors" />
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                        onlineDevices.length > 0 ? 'brand-bg' : 'bg-[#9AA8A3]'
-                      }`}
-                    />
-                    <div
-                      data-testid="admin-gateway-status"
-                      className="text-2xl font-bold text-[#122622] tabular-nums"
-                    >
-                      {onlineDevices.length > 0
-                        ? `${formatNumber(onlineDevices.length)} অনলাইন`
-                        : 'অফলাইন'}
+                  <div className="p-4 space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                          onlineDevices.length > 0 ? 'bg-[#16A34A]' : 'bg-[#9AA8A3]'
+                        }`}
+                      />
+                      <div
+                        data-testid="admin-gateway-status"
+                        className="text-2xl font-bold text-[#1A2E2A] tabular-nums"
+                      >
+                        {onlineDevices.length > 0
+                          ? `${formatNumber(onlineDevices.length)} অনলাইন`
+                          : 'অফলাইন'}
+                      </div>
                     </div>
-                  </div>
-                  <div className="text-xs text-[#6B7A75] tabular-nums">
-                    সক্রিয় যুক্ত ফোন: {formatNumber(activeDevices.length)}টি
+                    <div className="text-xs text-[#5C6B66] tabular-nums">
+                      সক্রিয় যুক্ত ফোন: {formatNumber(activeDevices.length)}টি
+                    </div>
                   </div>
                 </button>
 
@@ -1302,35 +1315,38 @@ export function AdminPanel({
                   type="button"
                   onClick={() => handleSelectTab('simstock')}
                   data-testid="dashboard-kpi-simstock"
-                  className="card-surface p-5 border border-[#ECE5DA] text-left space-y-1.5 hover:border-[#0E6B5C]/40 hover:shadow-sm transition-all cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
+                  className="card-surface overflow-hidden text-left cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <div className="text-xs font-medium text-[#5A6A65] group-hover:text-[#0E6B5C] transition-colors">
-                      অবশিষ্ট SIM বান্ডেল
+                  <div className="card-header-teal px-4 py-2.5 flex items-center justify-between gap-1">
+                    <div className="flex items-center gap-2 text-xs font-bold text-[#0E6B5C]">
+                      <Wallet className="w-3.5 h-3.5 shrink-0" />
+                      <span>অবশিষ্ট SIM বান্ডেল</span>
                     </div>
                     <div className="flex items-center gap-1">
                       <LastKnownBadge />
-                      <ArrowUpRight className="w-3.5 h-3.5 text-[#7A8A85] group-hover:text-[#0E6B5C] transition-colors" />
+                      <ArrowUpRight className="w-3.5 h-3.5 text-[#5C6B66] group-hover:text-[#0E6B5C] transition-colors" />
                     </div>
                   </div>
-                  <div
-                    data-testid="admin-sim-remaining"
-                    className={`text-3xl font-bold tabular-nums ${
-                      phoneBundleSummary.hasSyncedData &&
-                      (effectiveSimRemaining <= simAlerts.thresholdLow ||
-                        (!isSingleUser && soldExceedsPhoneBundle))
-                        ? 'text-[#9B1C1C]'
-                        : 'brand-text'
-                    }`}
-                  >
-                    {phoneBundleSummary.hasSyncedData ? formatNumber(effectiveSimRemaining) : '—'}
-                  </div>
-                  <div className="text-xs text-[#6B7A75] tabular-nums">
-                    {phoneBundleSummary.hasSyncedData
-                      ? phoneBundleSummary.anyPhoneOnline
-                        ? 'ফোন থেকে sync করা'
-                        : `শেষ sync: ${formatRelativeLastSeenBn(phoneBundleSummary.lastSyncedMs, nowMs)}, ফোন অফলাইন`
-                      : 'ফোন থেকে sync হয়নি'}
+                  <div className="p-4 space-y-1.5">
+                    <div
+                      data-testid="admin-sim-remaining"
+                      className={`text-3xl font-bold tabular-nums ${
+                        phoneBundleSummary.hasSyncedData &&
+                        (effectiveSimRemaining <= simAlerts.thresholdLow ||
+                          (!isSingleUser && soldExceedsPhoneBundle))
+                          ? 'text-[#9B1C1C]'
+                          : 'brand-text'
+                      }`}
+                    >
+                      {phoneBundleSummary.hasSyncedData ? formatNumber(effectiveSimRemaining) : '—'}
+                    </div>
+                    <div className="text-xs text-[#5C6B66] tabular-nums">
+                      {phoneBundleSummary.hasSyncedData
+                        ? phoneBundleSummary.anyPhoneOnline
+                          ? 'ফোন থেকে sync করা'
+                          : `শেষ sync: ${formatRelativeLastSeenBn(phoneBundleSummary.lastSyncedMs, nowMs)}, ফোন অফলাইন`
+                        : 'ফোন থেকে sync হয়নি'}
+                    </div>
                   </div>
                 </button>
 
@@ -1338,25 +1354,28 @@ export function AdminPanel({
                   type="button"
                   onClick={() => handleSelectTab('queue')}
                   data-testid="dashboard-kpi-queue"
-                  className="card-surface p-5 border border-[#ECE5DA] text-left space-y-1.5 hover:border-[#0E6B5C]/40 hover:shadow-sm transition-all cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
+                  className="card-surface overflow-hidden text-left cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <div className="text-xs font-medium text-[#5A6A65] group-hover:text-[#0E6B5C] transition-colors">
-                      কিউতে অপেক্ষমাণ
+                  <div className="card-header-marigold px-4 py-2.5 flex items-center justify-between gap-1">
+                    <div className="flex items-center gap-2 text-xs font-bold text-[#8A5600]">
+                      <Clock className="w-3.5 h-3.5 shrink-0" />
+                      <span>কিউতে অপেক্ষমাণ</span>
                     </div>
                     <div className="flex items-center gap-1">
                       <LastKnownBadge />
-                      <ArrowUpRight className="w-3.5 h-3.5 text-[#7A8A85] group-hover:text-[#0E6B5C] transition-colors" />
+                      <ArrowUpRight className="w-3.5 h-3.5 text-[#8A5600] transition-colors" />
                     </div>
                   </div>
-                  <div
-                    data-testid="admin-total-queue"
-                    className="text-3xl font-bold text-[#A66E0A] tabular-nums"
-                  >
-                    {formatNumber(pendingMessages.length)}
-                  </div>
-                  <div className="text-xs text-[#6B7A75] tabular-nums">
-                    মোট পার্ট: {formatNumber(totalPendingParts)} SMS
+                  <div className="p-4 space-y-1.5">
+                    <div
+                      data-testid="admin-total-queue"
+                      className="text-3xl font-bold text-[#9A5E06] tabular-nums"
+                    >
+                      {formatNumber(pendingMessages.length)}
+                    </div>
+                    <div className="text-xs text-[#5C6B66] tabular-nums">
+                      মোট পার্ট: {formatNumber(totalPendingParts)} SMS
+                    </div>
                   </div>
                 </button>
 
@@ -1365,20 +1384,23 @@ export function AdminPanel({
                     type="button"
                     onClick={() => handleSelectTab('reports')}
                     data-testid="dashboard-kpi-reports"
-                    className="card-surface p-5 border border-[#ECE5DA] text-left space-y-1.5 hover:border-[#0E6B5C]/40 hover:shadow-sm transition-all cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
+                    className="card-surface overflow-hidden text-left cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
                   >
-                    <div className="flex items-center justify-between gap-1">
-                      <div className="text-xs font-medium text-[#5A6A65] group-hover:text-[#0E6B5C] transition-colors">
-                        আজ পাঠানো / ব্যর্থ
+                    <div className="card-header-ivory px-4 py-2.5 flex items-center justify-between gap-1">
+                      <div className="flex items-center gap-2 text-xs font-bold text-[#1A2E2A]">
+                        <BarChart3 className="w-3.5 h-3.5 brand-text shrink-0" />
+                        <span>আজ পাঠানো / ব্যর্থ</span>
                       </div>
-                      <ArrowUpRight className="w-3.5 h-3.5 text-[#7A8A85] group-hover:text-[#0E6B5C] transition-colors" />
+                      <ArrowUpRight className="w-3.5 h-3.5 text-[#5C6B66] group-hover:text-[#0E6B5C] transition-colors" />
                     </div>
-                    <div className="text-2xl font-bold text-[#122622] tabular-nums">
-                      {formatNumber(todayStats.sent)} /{' '}
-                      <span className="text-[#9B1C1C]">{formatNumber(todayStats.failed)}</span>
-                    </div>
-                    <div className="text-xs brand-text font-semibold tabular-nums">
-                      ডেলিভারি: {formatNumber(todayStats.delivered)}
+                    <div className="p-4 space-y-1.5">
+                      <div className="text-2xl font-bold text-[#1A2E2A] tabular-nums">
+                        {formatNumber(todayStats.sent)} /{' '}
+                        <span className="text-[#9B1C1C]">{formatNumber(todayStats.failed)}</span>
+                      </div>
+                      <div className="text-xs brand-text font-semibold tabular-nums">
+                        ডেলিভারি: {formatNumber(todayStats.delivered)}
+                      </div>
                     </div>
                   </button>
                 ) : (
@@ -1386,37 +1408,40 @@ export function AdminPanel({
                     type="button"
                     onClick={() => handleSelectTab('customers')}
                     data-testid="dashboard-kpi-customers"
-                    className="card-surface p-5 border border-[#ECE5DA] text-left space-y-1.5 hover:border-[#0E6B5C]/40 hover:shadow-sm transition-all cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
+                    className="card-surface overflow-hidden text-left cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
                   >
-                    <div className="flex items-center justify-between gap-1">
-                      <div className="text-xs font-medium text-[#5A6A65] group-hover:text-[#0E6B5C] transition-colors">
-                        মোট গ্রাহক ও বিক্রি
+                    <div className="card-header-ivory px-4 py-2.5 flex items-center justify-between gap-1">
+                      <div className="flex items-center gap-2 text-xs font-bold text-[#1A2E2A]">
+                        <Users className="w-3.5 h-3.5 brand-text shrink-0" />
+                        <span>মোট গ্রাহক ও বিক্রি</span>
                       </div>
-                      <ArrowUpRight className="w-3.5 h-3.5 text-[#7A8A85] group-hover:text-[#0E6B5C] transition-colors" />
+                      <ArrowUpRight className="w-3.5 h-3.5 text-[#5C6B66] group-hover:text-[#0E6B5C] transition-colors" />
                     </div>
-                    <div
-                      data-testid="admin-total-customers"
-                      className="text-3xl font-bold text-[#122622] tabular-nums"
-                    >
-                      {formatNumber(customers.length)}
-                    </div>
-                    <div data-testid="admin-total-sold" className="text-xs brand-text font-semibold tabular-nums">
-                      বিক্রি: {formatNumber(totalSmsSold)} SMS
+                    <div className="p-4 space-y-1.5">
+                      <div
+                        data-testid="admin-total-customers"
+                        className="text-3xl font-bold text-[#1A2E2A] tabular-nums"
+                      >
+                        {formatNumber(customers.length)}
+                      </div>
+                      <div data-testid="admin-total-sold" className="text-xs brand-text font-semibold tabular-nums">
+                        বিক্রি: {formatNumber(totalSmsSold)} SMS
+                      </div>
                     </div>
                   </button>
                 )}
               </div>
 
               {isSingleUser && boundLicenceDevice && (
-                <div className="card-surface p-4 border border-[#ECE5DA] flex flex-wrap items-center justify-between gap-2 text-sm">
-                  <div className="flex items-center gap-2 font-semibold text-[#122622]">
+                <div className="card-surface p-4 flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <div className="flex items-center gap-2 font-semibold text-[#1A2E2A]">
                     <ShieldCheck className="w-4 h-4 brand-text" />
                     <span>
                       লাইসেন্স অবস্থা:{' '}
                       {getLicenceStatusLabelBn(boundLicenceDevice.licenceStatus || 'active')}
                     </span>
                   </div>
-                  <div className="text-xs text-[#5A6A65] tabular-nums">
+                  <div className="text-xs text-[#5C6B66] tabular-nums">
                     মেয়াদ:{' '}
                     {boundLicenceDevice.licenceExpiryIso
                       ? new Date(boundLicenceDevice.licenceExpiryIso).toLocaleDateString('bn-BD')
@@ -1431,10 +1456,15 @@ export function AdminPanel({
                   <button
                     type="button"
                     onClick={() => handleSelectTab('gateway')}
-                    className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
+                    className="card-surface p-5 text-left cursor-pointer flex items-start gap-3.5"
                   >
-                    <div className="text-sm font-bold text-[#122622]">গেটওয়ে ফোন</div>
-                    <div className="text-xs text-[#5A6A65]">ফোন পেয়ারিং, রিমোট কন্ট্রোল ও SIM লাইভ স্ট্যাটাস</div>
+                    <span className="w-10 h-10 rounded-xl icon-tile-teal flex items-center justify-center shrink-0">
+                      <Smartphone className="w-5 h-5" />
+                    </span>
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-sm font-bold text-[#1A2E2A]">গেটওয়ে ফোন</div>
+                      <div className="text-xs text-[#5C6B66]">ফোন পেয়ারিং, রিমোট কন্ট্রোল ও SIM লাইভ স্ট্যাটাস</div>
+                    </div>
                   </button>
                 )}
 
@@ -1442,10 +1472,15 @@ export function AdminPanel({
                   <button
                     type="button"
                     onClick={() => handleSelectTab('reports')}
-                    className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
+                    className="card-surface p-5 text-left cursor-pointer flex items-start gap-3.5"
                   >
-                    <div className="text-sm font-bold text-[#122622]">সম্পূর্ণ রিপোর্ট</div>
-                    <div className="text-xs text-[#5A6A65]">SMS ডেলিভারি, ফিল্টার ও ব্যর্থতার কারণ</div>
+                    <span className="w-10 h-10 rounded-xl icon-tile-teal flex items-center justify-center shrink-0">
+                      <BarChart3 className="w-5 h-5" />
+                    </span>
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-sm font-bold text-[#1A2E2A]">সম্পূর্ণ রিপোর্ট</div>
+                      <div className="text-xs text-[#5C6B66]">SMS ডেলিভারি, ফিল্টার ও ব্যর্থতার কারণ</div>
+                    </div>
                   </button>
                 )}
 
@@ -1453,15 +1488,20 @@ export function AdminPanel({
                   <button
                     type="button"
                     onClick={() => handleSelectTab('profit')}
-                    className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
+                    className="card-surface p-5 text-left cursor-pointer flex items-start gap-3.5"
                   >
-                    <div className="text-sm font-bold text-[#122622]">
-                      {isSingleUser ? 'খরচের হিসাব' : 'লাভ ও খরচের হিসাব'}
-                    </div>
-                    <div className="text-xs text-[#5A6A65]">
-                      {isSingleUser
-                        ? 'SIM বান্ডেল খরচ ও প্রতি SMS ব্যয় বিশ্লেষণ'
-                        : 'নিশ্চিত আয়, বান্ডেল খরচ ও আনুমানিক লাভ'}
+                    <span className="w-10 h-10 rounded-xl icon-tile-marigold flex items-center justify-center shrink-0">
+                      <TrendingUp className="w-5 h-5" />
+                    </span>
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-sm font-bold text-[#1A2E2A]">
+                        {isSingleUser ? 'খরচের হিসাব' : 'লাভ ও খরচের হিসাব'}
+                      </div>
+                      <div className="text-xs text-[#5C6B66]">
+                        {isSingleUser
+                          ? 'SIM বান্ডেল খরচ ও প্রতি SMS ব্যয় বিশ্লেষণ'
+                          : 'নিশ্চিত আয়, বান্ডেল খরচ ও আনুমানিক লাভ'}
+                      </div>
                     </div>
                   </button>
                 )}
@@ -1471,13 +1511,18 @@ export function AdminPanel({
                     type="button"
                     onClick={() => handleSelectTab('payments')}
                     data-testid="admin-payverify-integration-card"
-                    className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-2"
+                    className="card-surface p-5 text-left cursor-pointer space-y-2.5"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="text-sm font-bold text-[#122622]">PayVerify ইন্টিগ্রেশন</div>
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-9 h-9 rounded-xl icon-tile-teal flex items-center justify-center shrink-0">
+                          <CreditCard className="w-4 h-4" />
+                        </span>
+                        <div className="text-sm font-bold text-[#1A2E2A] truncate">PayVerify ইন্টিগ্রেশন</div>
+                      </div>
                       <span
                         data-testid="admin-payverify-card-badge"
-                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border text-[11px] font-bold shrink-0 ${
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[11px] font-bold shrink-0 ${
                           paymentPublic.payverifyConnected
                             ? 'bg-[#EEF8F2] border-[#B6E2C8] text-[#146C3C]'
                             : 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
@@ -1491,7 +1536,7 @@ export function AdminPanel({
                         {paymentPublic.payverifyConnected ? 'সংযুক্ত আছে' : 'সংযোগ বিচ্ছিন্ন'}
                       </span>
                     </div>
-                    <div className="text-xs text-[#5A6A65] tabular-nums">
+                    <div className="text-xs text-[#5C6B66] tabular-nums">
                       সর্বশেষ পরীক্ষা:{' '}
                       {paymentPublic.lastTestedAt
                         ? formatDateTime(new Date(paymentPublic.lastTestedAt))
@@ -1504,15 +1549,20 @@ export function AdminPanel({
                   <button
                     type="button"
                     onClick={() => handleSelectTab(isSingleUser ? 'branding' : 'licences')}
-                    className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
+                    className="card-surface p-5 text-left cursor-pointer flex items-start gap-3.5"
                   >
-                    <div className="text-sm font-bold text-[#122622]">
-                      {isSingleUser ? 'ব্র্যান্ডিং ও এডিশন' : 'লাইসেন্স ব্যবস্থাপনা'}
-                    </div>
-                    <div className="text-xs text-[#5A6A65]">
-                      {isSingleUser
-                        ? 'ব্র্যান্ডের নাম, লোগো, রঙ এবং এডিশন মোড নিয়ন্ত্রণ করুন'
-                        : 'ক্রেতার লাইসেন্স তৈরি, মেয়াদ, বাইন্ডিং ও অডিট লগ'}
+                    <span className="w-10 h-10 rounded-xl icon-tile-marigold flex items-center justify-center shrink-0">
+                      <Shield className="w-5 h-5" />
+                    </span>
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-sm font-bold text-[#1A2E2A]">
+                        {isSingleUser ? 'ব্র্যান্ডিং ও এডিশন' : 'লাইসেন্স ব্যবস্থাপনা'}
+                      </div>
+                      <div className="text-xs text-[#5C6B66]">
+                        {isSingleUser
+                          ? 'ব্র্যান্ডের নাম, লোগো, রঙ এবং এডিশন মোড নিয়ন্ত্রণ করুন'
+                          : 'ক্রেতার লাইসেন্স তৈরি, মেয়াদ, বাইন্ডিং ও অডিট লগ'}
+                      </div>
                     </div>
                   </button>
                 )}
@@ -1748,7 +1798,7 @@ export function AdminPanel({
                     data-testid="sms-queue-refresh-btn"
                     disabled={queueRefreshing || !isOnline}
                     onClick={() => void handleRefreshQueue(false)}
-                    className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-xs sm:text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                    className="btn-secondary-teal min-h-[40px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                   >
                     <RefreshCw className={`w-4 h-4 ${queueRefreshing ? 'animate-spin' : ''}`} />
                     {queueRefreshing ? 'রিফ্রেশ হচ্ছে...' : 'রিফ্রেশ'}
@@ -1826,10 +1876,10 @@ export function AdminPanel({
                   </p>
                 </div>
               ) : (
-                <div className="card-surface border border-[#ECE5DA] overflow-hidden">
+                <div className="card-surface overflow-hidden">
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-sm">
-                      <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                      <thead>
                         <tr>
                           <th className="px-4 py-3 font-semibold">প্রেরক</th>
                           <th className="px-4 py-3 font-semibold">নম্বর</th>
@@ -1839,48 +1889,48 @@ export function AdminPanel({
                           <th className="px-4 py-3 font-semibold">সময়</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-[#F0EAE1]">
+                      <tbody>
                         {filteredQueueMessages.map((msg) => (
-                          <tr key={msg.id} className="hover:bg-[#FAF6F0]/50">
-                            <td data-no-translate="true" className="px-4 py-3 font-semibold text-[#122622] whitespace-nowrap">
+                          <tr key={msg.id}>
+                            <td data-no-translate="true" className="px-4 py-3.5 font-semibold text-[#1A2E2A] whitespace-nowrap">
                               {msg.userName}
                             </td>
-                            <td className="px-4 py-3 font-mono text-xs sm:text-sm tabular-nums whitespace-nowrap">
+                            <td className="px-4 py-3.5 font-mono text-xs sm:text-sm tabular-nums whitespace-nowrap">
                               {msg.recipient}
                             </td>
-                            <td data-no-translate="true" className="px-4 py-3 text-[#2A3A35] max-w-xs break-words">
+                            <td data-no-translate="true" className="px-4 py-3.5 text-[#2A3A35] max-w-xs break-words">
                               {msg.text}
                             </td>
-                            <td className="px-4 py-3 text-right font-bold tabular-nums">
+                            <td className="px-4 py-3.5 text-right font-bold tabular-nums">
                               {msg.parts}
                             </td>
-                            <td className="px-4 py-3 whitespace-nowrap">
+                            <td className="px-4 py-3.5 whitespace-nowrap">
                               {msg.status === 'pending' && (
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#A66E0A]">
+                                <span className="status-pill-warning inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold">
                                   <Clock className="w-3.5 h-3.5" />
                                   অপেক্ষমাণ
                                 </span>
                               )}
                               {msg.status === 'sent' && (
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
+                                <span className="status-pill-success inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold">
                                   <Send className="w-3.5 h-3.5" />
                                   পাঠানো হয়েছে
                                 </span>
                               )}
                               {msg.status === 'delivered' && (
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0A6A46]">
+                                <span className="status-pill-success inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold">
                                   <CheckCircle2 className="w-3.5 h-3.5" />
                                   ডেলিভার্ড
                                 </span>
                               )}
                               {msg.status === 'failed' && (
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#9B1C1C]">
+                                <span className="status-pill-danger inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold">
                                   <XCircle className="w-3.5 h-3.5" />
                                   ব্যর্থ
                                 </span>
                               )}
                             </td>
-                            <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
+                            <td className="px-4 py-3.5 text-xs text-[#5C6B66] tabular-nums whitespace-nowrap">
                               {formatDateTime(msg.createdAt)}
                             </td>
                           </tr>
@@ -1898,7 +1948,7 @@ export function AdminPanel({
       {/* Mobile Bottom Navigation (5 items) */}
       <nav
         aria-label="সুপার অ্যাডমিন মোবাইল নেভিগেশন"
-        className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 min-h-[60px] py-1 bg-white/95 backdrop-blur-md border-t border-[#E8E2D9] grid grid-cols-5 items-center"
+        className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 min-h-[62px] py-1.5 bg-white/95 dark:!bg-[#071714]/95 backdrop-blur-md border-t border-[#E6DDD0] dark:border-[#24544B] shadow-[0_-4px_16px_rgba(26,46,42,0.06)] dark:shadow-[0_-6px_24px_rgba(0,0,0,0.48)] grid grid-cols-5 items-center"
       >
         {mobilePrimaryTabs.map((item) => {
           const Icon = item.icon;
@@ -1907,20 +1957,26 @@ export function AdminPanel({
             <button
               key={item.id}
               type="button"
+              aria-current={active ? 'page' : undefined}
+              data-active={active ? 'true' : 'false'}
               onClick={() => handleSelectTab(item.id)}
               className={`min-h-[52px] px-1 relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-                active ? 'brand-text' : 'text-[#5A6A65]'
+                active ? 'brand-text' : 'text-[#5C6B66]'
               }`}
             >
-              <div className="relative">
+              <span
+                className={`relative px-3 py-1 rounded-full transition-colors ${
+                  active ? 'brand-soft-bg' : ''
+                }`}
+              >
                 <Icon className="w-5 h-5 shrink-0" />
                 {item.id === 'alerts' && unreadOwnerAlertsCount > 0 && (
                   <span
                     aria-label="অপঠিত অ্যালার্ট"
-                    className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-[#9B1C1C]"
+                    className="absolute top-0.5 right-1.5 w-2.5 h-2.5 rounded-full bg-[#9B1C1C]"
                   />
                 )}
-              </div>
+              </span>
               <span className="mobile-nav-label">{item.label}</span>
             </button>
           );
@@ -1930,10 +1986,16 @@ export function AdminPanel({
           type="button"
           onClick={() => setMoreSheetOpen(true)}
           className={`min-h-[52px] px-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-            mobileMoreTabs.some((t) => t.id === activeTab) ? 'brand-text' : 'text-[#5A6A65]'
+            mobileMoreTabs.some((t) => t.id === activeTab) ? 'brand-text' : 'text-[#5C6B66]'
           }`}
         >
-          <MoreHorizontal className="w-5 h-5 shrink-0" />
+          <span
+            className={`px-3 py-1 rounded-full transition-colors ${
+              mobileMoreTabs.some((t) => t.id === activeTab) ? 'brand-soft-bg' : ''
+            }`}
+          >
+            <MoreHorizontal className="w-5 h-5 shrink-0" />
+          </span>
           <span className="mobile-nav-label">আরও</span>
         </button>
       </nav>
@@ -1941,7 +2003,7 @@ export function AdminPanel({
       {/* Mobile "More" Bottom Sheet */}
       {moreSheetOpen && (
         <div
-          className="no-print lg:hidden fixed inset-0 z-50 bg-[#10231F]/45 flex items-end"
+          className="no-print lg:hidden fixed inset-0 z-50 bg-[#10231F]/45 dark:bg-[#04110E]/70 flex items-end"
           role="dialog"
           aria-modal="true"
           aria-label="অতিরিক্ত অ্যাডমিন মেনু"
@@ -1949,7 +2011,7 @@ export function AdminPanel({
             if (e.target === e.currentTarget) setMoreSheetOpen(false);
           }}
         >
-          <div className="w-full max-h-[82vh] overflow-y-auto bg-white rounded-t-[20px] p-4 pb-6 space-y-2">
+          <div className="w-full max-h-[82vh] overflow-y-auto bg-white dark:!bg-[#1A3B35] border-t border-transparent dark:border-[#24544B] rounded-t-[20px] p-4 pb-6 space-y-2">
             <div className="flex items-center justify-between pb-2 border-b border-[#F0EAE1]">
               <span className="font-bold text-base text-[#122622]">আরও অপশন</span>
               <button

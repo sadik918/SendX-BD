@@ -202,7 +202,7 @@ export function CustomerSandboxLog({
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs sm:text-sm">
-              <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+              <thead>
                 <tr>
                   <th className="px-4 py-3 font-semibold">{tr('নম্বর', 'Recipient')}</th>
                   <th className="px-4 py-3 font-semibold">{tr('বার্তা', 'Message')}</th>

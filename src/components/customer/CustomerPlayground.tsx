@@ -805,7 +805,7 @@ export function CustomerPlayground({
         ) : (
           <div className="overflow-x-auto border border-[#ECE5DA] rounded-xl">
             <table className="w-full text-left text-xs sm:text-sm">
-              <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+              <thead>
                 <tr>
                   <th className="px-4 py-2.5 font-semibold">{tr('মোড', 'Mode')}</th>
                   <th className="px-4 py-2.5 font-semibold">{tr('এন্ডপয়েন্ট', 'Endpoint')}</th>

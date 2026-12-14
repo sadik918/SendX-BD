@@ -318,7 +318,18 @@ export function CustomerSendSms({
         </div>
       )}
 
-      <form onSubmit={handleSubmit} className="card-surface p-5 sm:p-6 space-y-5 border border-[#ECE5DA]" noValidate>
+      <form onSubmit={handleSubmit} className="card-surface overflow-hidden" noValidate>
+        <div className="card-header-teal px-5 sm:px-6 py-3.5 flex items-center justify-between gap-2">
+          <span className="text-sm font-bold text-[#1A2E2A]">
+            {tr('নতুন SMS বার্তা', 'Compose SMS Message')}
+          </span>
+          <span className="text-xs font-semibold text-[#5C6B66]">
+            {analysis.encoding === 'unicode'
+              ? tr('বাংলা / Unicode', 'Bangla / Unicode')
+              : 'English / GSM'}
+          </span>
+        </div>
+        <div className="p-5 sm:p-6 space-y-5">
         <div className="space-y-1.5">
           <label htmlFor="sms-recipient" className="block text-sm font-semibold text-[#1A2421]">
             {tr('প্রাপকের মোবাইল নম্বর', 'Recipient Mobile Number')}
@@ -432,7 +443,7 @@ export function CustomerSendSms({
                 </>
               )}
             </div>
-            <div className="text-xs text-[#6B7A75]">
+            <div className="text-xs text-[#5C6B66]">
               {analysis.encoding === 'unicode'
                 ? tr('70 অক্ষর = 1 SMS, এরপর 67/পার্ট', '70 chars = 1 SMS, then 67/part')
                 : tr('160 অক্ষর = 1 SMS, এরপর 153/পার্ট', '160 chars = 1 SMS, then 153/part')}
@@ -503,6 +514,7 @@ export function CustomerSendSms({
                   ? tr('কিউ করা হচ্ছে...', 'Queuing...')
                   : tr('SMS কিউ করুন', 'Queue SMS')}
           </button>
+        </div>
         </div>
       </form>
     </div>

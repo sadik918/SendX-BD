@@ -284,9 +284,9 @@ export function AdminReports({
   };
 
   const statusColorClass = (status: ExtendedSmsStatus) => {
-    if (status === 'delivered' || status === 'sent') return 'text-[#0E6B5C]';
-    if (status === 'failed') return 'text-[#9B1C1C]';
-    return 'text-[#A66E0A]';
+    if (status === 'delivered' || status === 'sent') return 'status-pill-success';
+    if (status === 'failed') return 'status-pill-danger';
+    return 'status-pill-warning';
   };
 
   return (
@@ -302,9 +302,9 @@ export function AdminReports({
               type="button"
               onClick={() => void handleExportCsv()}
               data-testid="admin-reports-csv-export"
-              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
+              className="btn-secondary-teal min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5"
             >
-              <Download className="w-3.5 h-3.5 brand-text" />
+              <Download className="w-3.5 h-3.5" />
               CSV ডাউনলোড
             </button>
           )}
@@ -450,7 +450,7 @@ export function AdminReports({
               <>
                 <p
                   data-testid="daily-trend-text-summary"
-                  className="text-xs text-[#4E5E59] bg-white/80 dark:bg-[#132421] rounded-xl px-3 py-2 border border-[#ECE5DA] tabular-nums"
+                  className="text-xs text-[#4E5E59] bg-white/80 dark:!bg-[#1A3B35] rounded-xl px-3 py-2 border border-[#ECE5DA] tabular-nums"
                 >
                   সারাংশ: মোট {formatNumber(analytics.totalMessages)} বার্তা · সফল{' '}
                   {formatNumber(analytics.sentCount)} · ব্যর্থ {formatNumber(analytics.failedCount)} ·
@@ -471,7 +471,7 @@ export function AdminReports({
                       return (
                         <div key={b.dateKey} className="grid grid-cols-12 items-center gap-2 text-xs">
                           <span className="col-span-3 text-[#4E5E59] truncate">{b.labelBn}</span>
-                          <div className="col-span-7 h-3 bg-white dark:bg-[#132421] rounded-full overflow-hidden border border-[#E5DED3] flex">
+                          <div className="col-span-7 h-3 bg-white dark:!bg-[#102924] rounded-full overflow-hidden border border-[#E5DED3] flex">
                             {b.sentOrDelivered > 0 && (
                               <div
                                 className="h-full brand-bg"
@@ -480,7 +480,7 @@ export function AdminReports({
                             )}
                             {b.failed > 0 && (
                               <div
-                                className="h-full bg-[#C0392B] dark:bg-[#E5735C]"
+                                className="h-full bg-[#C0392B] dark:bg-[#F87171]"
                                 style={{ width: `${Math.max(4, failPct)}%` }}
                               />
                             )}
@@ -532,15 +532,15 @@ export function AdminReports({
       {/* Prompt 08: Delivery Intelligence Section */}
       <section
         data-testid="delivery-intelligence-section"
-        className="card-surface p-5 border border-[#ECE5DA] space-y-5"
+        className="card-surface border border-[#ECE5DA] overflow-hidden"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="card-header-teal px-5 py-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Activity className="w-5 h-5 brand-text" />
             <h2 className="text-lg font-bold text-[#122622]">ডেলিভারি বিশ্লেষণ</h2>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-[#5A6A65] tabular-nums">
-            <span className="inline-flex items-center gap-1 rounded-lg bg-[#FAF6F0] px-2.5 py-1 border border-[#E8E2D9]">
+            <span className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 border border-[#D8E5E1]">
               <Clock className="w-3.5 h-3.5 brand-text" />
               গড় প্রেরণ গতি:{' '}
               <strong className="text-[#122622]">
@@ -549,7 +549,7 @@ export function AdminReports({
                   : 'তথ্য নেই'}
               </strong>
             </span>
-            <span className="inline-flex items-center gap-1 rounded-lg bg-[#FAF6F0] px-2.5 py-1 border border-[#E8E2D9]">
+            <span className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 border border-[#D8E5E1]">
               সাফল্যের হার:{' '}
               <strong className="brand-text">
                 {deliveryIntel.lowData || deliveryIntel.deliveryRatePct === null
@@ -559,6 +559,7 @@ export function AdminReports({
             </span>
           </div>
         </div>
+        <div className="p-5 space-y-5">
 
         {/* Breakdown Tabs (Device / SIM / Recipient Prefix / Message Type) */}
         <div className="space-y-3">
@@ -656,7 +657,7 @@ export function AdminReports({
                 return (
                   <p
                     data-testid="hourly-activity-text-summary"
-                    className="text-xs text-[#4E5E59] bg-white/80 dark:bg-[#132421] rounded-xl px-3 py-2 border border-[#ECE5DA] tabular-nums"
+                    className="text-xs text-[#4E5E59] bg-white/80 dark:!bg-[#1A3B35] rounded-xl px-3 py-2 border border-[#ECE5DA] tabular-nums"
                   >
                     সারাংশ: মোট {formatNumber(deliveryIntel.totalMessages)} বার্তা · সফল{' '}
                     {formatNumber(totalOk)} · ব্যর্থ {formatNumber(totalFail)}
@@ -680,10 +681,10 @@ export function AdminReports({
                       title={`${h.label} — মোট: ${h.total}, সফল: ${h.sentAndDelivered}, ব্যর্থ: ${h.failed}`}
                       className="flex flex-col items-center justify-end h-full gap-0.5"
                     >
-                      <div className="w-full max-w-[14px] flex flex-col justify-end flex-1 bg-white/70 dark:bg-[#132421] rounded-t">
+                      <div className="w-full max-w-[14px] flex flex-col justify-end flex-1 bg-white/70 dark:!bg-[#102924] rounded-t">
                         {h.failed > 0 && (
                           <div
-                            className="w-full bg-[#C0392B] dark:bg-[#E5735C] rounded-t-xs"
+                            className="w-full bg-[#C0392B] dark:bg-[#F87171] rounded-t-xs"
                             style={{ height: `${Math.max(3, failH)}px` }}
                           />
                         )}
@@ -902,6 +903,7 @@ export function AdminReports({
             )}
           </div>
         )}
+        </div>
       </section>
 
       {/* Mobile Compact Search + Filter Modal Button */}
@@ -921,9 +923,9 @@ export function AdminReports({
           type="button"
           data-testid="mobile-report-filter-btn"
           onClick={() => setMobileFilterOpen(true)}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-[#D8D1C5] text-sm font-semibold text-[#122622] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+          className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 shrink-0"
         >
-          <Filter className="w-4 h-4 text-[#0E6B5C]" />
+          <Filter className="w-4 h-4" />
           ফিল্টার{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
         </button>
       </div>
@@ -1016,7 +1018,7 @@ export function AdminReports({
                   type="button"
                   onClick={resetFilters}
                   aria-label="ফিল্টার রিসেট করুন"
-                  className="min-h-[42px] min-w-[42px] rounded-xl border border-[#D8D1C5] text-[#4E5E59] hover:bg-[#FAF6F0] flex items-center justify-center shrink-0 cursor-pointer"
+                  className="btn-secondary-teal min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center shrink-0"
                 >
                   <RotateCcw className="w-4 h-4" />
                 </button>
@@ -1053,7 +1055,7 @@ export function AdminReports({
                       <div className="text-xs text-[#5A6A65] truncate">{msg.websiteName}</div>
                     )}
                   </div>
-                  <span className={`text-xs font-bold shrink-0 ${statusColorClass(msg.status)}`}>
+                  <span className={`shrink-0 ${statusColorClass(msg.status)}`}>
                     {getStatusLabelBn(msg.status)}
                   </span>
                 </div>
@@ -1109,7 +1111,7 @@ export function AdminReports({
           <div className="hidden md:block card-surface border border-[#ECE5DA] overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
-                <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                <thead>
                   <tr>
                     <th className="px-4 py-3 font-semibold">গ্রাহক ও ওয়েবসাইট</th>
                     <th className="px-4 py-3 font-semibold">প্রাপক</th>
@@ -1122,7 +1124,7 @@ export function AdminReports({
                 </thead>
                 <tbody className="divide-y divide-[#F0EAE1]">
                   {filteredMessages.map((msg) => (
-                    <tr key={msg.id} data-testid={`report-row-${msg.id}`} className="hover:bg-[#FAF6F0]/50 align-top">
+                    <tr key={msg.id} data-testid={`report-row-${msg.id}`} className="align-top">
                       <td className="px-4 py-3 whitespace-nowrap">
                         <div className="font-semibold text-[#122622]">{msg.userName}</div>
                         <div className="text-xs text-[#5A6A65]">
@@ -1146,11 +1148,11 @@ export function AdminReports({
                       </td>
                       <td className="px-4 py-3 text-right font-bold tabular-nums">{msg.parts}</td>
                       <td className="px-4 py-3 whitespace-nowrap">
-                        <div className={`text-xs font-bold ${statusColorClass(msg.status)}`}>
+                        <span className={statusColorClass(msg.status)}>
                           {getStatusLabelBn(msg.status)}
-                        </div>
+                        </span>
                         {msg.refunded && (
-                          <div className="text-[11px] font-semibold text-[#0E6B5C] mt-0.5">
+                          <div className="text-[11px] font-semibold text-[#0E6B5C] mt-1">
                             ব্যর্থ SMS ফেরত হয়েছে
                           </div>
                         )}
@@ -1265,7 +1267,7 @@ export function AdminReports({
             <button
               type="button"
               onClick={resetFilters}
-              className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold"
             >
               রিসেট
             </button>

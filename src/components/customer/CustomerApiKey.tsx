@@ -435,21 +435,24 @@ export function CustomerApiKey({
             </div>
           )}
 
-          <div className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <KeyRound className="w-5 h-5 brand-text" />
-                <h2 className="text-lg font-bold text-[#122622]">
+          <div className="card-surface overflow-hidden">
+            <div className="card-header-teal px-5 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="w-8 h-8 rounded-lg icon-tile-teal flex items-center justify-center shrink-0">
+                  <KeyRound className="w-4 h-4" />
+                </span>
+                <h2 className="text-lg font-bold text-[#1A2E2A]">
                   {tr('লাইভ API Key (আসল SMS)', 'Live API Key (Real SMS)')}
                 </h2>
               </div>
               {apiKey && (
-                <div className="flex items-center gap-2 text-sm font-semibold text-[#0E6B5C]">
-                  <Lock className="w-4 h-4" />
+                <div className="status-pill-success inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold">
+                  <Lock className="w-3.5 h-3.5" />
                   <span>{tr('সংরক্ষিত', 'Saved')}</span>
                 </div>
               )}
             </div>
+            <div className="p-5 sm:p-6 space-y-5">
 
             {loading ? (
               <div className="space-y-3 animate-pulse">
@@ -522,7 +525,7 @@ export function CustomerApiKey({
                         setLiveNotice(null);
                         setConfirmOpen(true);
                       }}
-                      className="min-h-[44px] px-4 py-2 rounded-xl border border-[#0E6B5C]/30 text-[#0E6B5C] font-semibold text-sm inline-flex items-center gap-2 hover:bg-[#EEF6F4] disabled:opacity-60 transition-colors cursor-pointer"
+                      className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl font-semibold text-sm inline-flex items-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
                     >
                       <RefreshCw className="w-4 h-4" />
                       {tr('নতুন লাইভ Key তৈরি করুন', 'Regenerate Live Key')}
@@ -544,6 +547,7 @@ export function CustomerApiKey({
                 </div>
               </div>
             )}
+            </div>
           </div>
 
           {/* Sandbox Test Key Card (sxb_test_...) */}
@@ -604,22 +608,25 @@ export function CustomerApiKey({
 
           <div
             data-testid="sandbox-api-key-card"
-            className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-5"
+            className="card-surface overflow-hidden"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <FlaskConical className="w-5 h-5 text-[#A66E0A]" />
-                <h2 className="text-lg font-bold text-[#122622]">
+            <div className="card-header-marigold px-5 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="w-8 h-8 rounded-lg icon-tile-marigold flex items-center justify-center shrink-0">
+                  <FlaskConical className="w-4 h-4" />
+                </span>
+                <h2 className="text-lg font-bold text-[#1A2E2A]">
                   {tr('স্যান্ডবক্স টেস্ট কী (ফ্রি টেস্ট মোড)', 'Sandbox Test Key (Free Test Mode)')}
                 </h2>
               </div>
               {sandboxKey && (
-                <div className="flex items-center gap-2 text-sm font-semibold text-[#0E6B5C]">
-                  <Lock className="w-4 h-4" />
+                <div className="status-pill-success inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold">
+                  <Lock className="w-3.5 h-3.5" />
                   <span>{tr('সংরক্ষিত', 'Saved')}</span>
                 </div>
               )}
             </div>
+            <div className="p-5 sm:p-6 space-y-5">
 
             {sandboxUsage?.sandboxDisabledByAdmin && (
               <div
@@ -663,9 +670,9 @@ export function CustomerApiKey({
                   <button
                     type="button"
                     onClick={onOpenPlayground}
-                    className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#122622] inline-flex items-center gap-1.5 hover:bg-[#FAF6F0] cursor-pointer"
+                    className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <Play className="w-4 h-4 brand-text" />
+                    <Play className="w-4 h-4" />
                     {tr('API টেস্ট করুন', 'Open Playground')}
                   </button>
                 )}
@@ -715,7 +722,7 @@ export function CustomerApiKey({
                         setSandboxNotice(null);
                         setConfirmSandboxOpen(true);
                       }}
-                      className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-[#122622] font-semibold text-sm inline-flex items-center gap-2 hover:bg-[#FAF6F0] disabled:opacity-60 cursor-pointer"
+                      className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl font-semibold text-sm inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer"
                     >
                       <RefreshCw className="w-4 h-4" />
                       {tr('নতুন টেস্ট কী তৈরি করুন', 'Regenerate Test Key')}
@@ -737,6 +744,7 @@ export function CustomerApiKey({
                 </div>
               </div>
             )}
+            </div>
           </div>
         </div>
       )}
@@ -1198,7 +1206,7 @@ export function CustomerApiKey({
               <div className="card-surface border border-[#ECE5DA] overflow-hidden">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
-                    <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                    <thead>
                       <tr>
                         <th className="px-4 py-3 font-semibold">{tr('মোড / ইভেন্ট', 'Mode / Event')}</th>
                         <th className="px-4 py-3 font-semibold">{tr('মেসেজ আইডি', 'Message ID')}</th>

@@ -408,9 +408,9 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
               setFeedback(null);
               setGroupModalOpen(true);
             }}
-            className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#DFD8CC] bg-white text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
+            className="btn-secondary-teal min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5"
           >
-            <FolderPlus className="w-4 h-4 brand-text" />
+            <FolderPlus className="w-4 h-4" />
             {tr('গ্রুপ', 'Groups')} ({formatNumber(groups.length)})
           </button>
 
@@ -420,9 +420,9 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
               setFeedback(null);
               setImportModalOpen(true);
             }}
-            className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#DFD8CC] bg-white text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
+            className="btn-secondary-teal min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5"
           >
-            <Upload className="w-4 h-4 brand-text" />
+            <Upload className="w-4 h-4" />
             {tr('CSV ইমপোর্ট', 'Import CSV')}
           </button>
 
@@ -430,9 +430,9 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
             <button
               type="button"
               onClick={handleExportCsv}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#DFD8CC] bg-white text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
+              className="btn-secondary-teal min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5"
             >
-              <Download className="w-4 h-4 brand-text" />
+              <Download className="w-4 h-4" />
               {tr('CSV ডাউনলোড', 'Export CSV')}
             </button>
           )}
@@ -560,10 +560,8 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                   <button
                     type="button"
                     onClick={() => void handleToggleOptOut(c)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${
-                      c.optedOut
-                        ? 'bg-[#FDF2F2] text-[#9B1C1C] border border-[#F5C6C6]'
-                        : 'bg-[#EEF6F4] text-[#0E6B5C] border border-[#C6E2DC]'
+                    className={`cursor-pointer ${
+                      c.optedOut ? 'status-pill-danger' : 'status-pill-success'
                     }`}
                   >
                     {c.optedOut ? (
@@ -593,7 +591,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                   <button
                     type="button"
                     onClick={() => openEditContactModal(c)}
-                    className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#E5DED3] text-xs font-semibold text-[#122622] inline-flex items-center gap-1 cursor-pointer"
+                    className="btn-secondary-teal min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1"
                   >
                     <Edit3 className="w-3.5 h-3.5" />
                     {tr('সম্পাদনা', 'Edit')}
@@ -618,7 +616,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
           <div className="hidden md:block card-surface border border-[#ECE5DA] overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
-                <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                <thead>
                   <tr>
                     <th className="px-4 py-3 font-semibold">{tr('নাম', 'Name')}</th>
                     <th className="px-4 py-3 font-semibold">{tr('মোবাইল নম্বর', 'Mobile Number')}</th>
@@ -633,7 +631,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                       .map((gid) => groupMap.get(gid))
                       .filter(Boolean) as string[];
                     return (
-                      <tr key={c.id} className="hover:bg-[#FAF6F0]/50">
+                      <tr key={c.id}>
                         <td className="px-4 py-3 font-semibold text-[#122622]" data-no-translate="true">
                           {c.name}
                         </td>
@@ -645,10 +643,8 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                           <button
                             type="button"
                             onClick={() => void handleToggleOptOut(c)}
-                            className={`px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer ${
-                              c.optedOut
-                                ? 'bg-[#FDF2F2] text-[#9B1C1C] border border-[#F5C6C6]'
-                                : 'bg-[#EEF6F4] text-[#0E6B5C] border border-[#C6E2DC]'
+                            className={`cursor-pointer ${
+                              c.optedOut ? 'status-pill-danger' : 'status-pill-success'
                             }`}
                           >
                             {c.optedOut ? (
@@ -669,7 +665,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                             <button
                               type="button"
                               onClick={() => openEditContactModal(c)}
-                              className="min-h-[34px] px-2.5 py-1 rounded-lg border border-[#E5DED3] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] cursor-pointer"
+                              className="btn-secondary-teal min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-semibold"
                             >
                               {tr('সম্পাদনা', 'Edit')}
                             </button>

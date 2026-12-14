@@ -517,7 +517,7 @@ export function Customer360Drawer({
             ) : (
               <div className="border border-[#ECE5DA] rounded-xl overflow-x-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                  <thead>
                     <tr>
                       <th className="px-3 py-2 font-semibold">{tr('নম্বর', 'Recipient')}</th>
                       <th className="px-3 py-2 font-semibold">{tr('বার্তা', 'Message')}</th>
@@ -611,7 +611,7 @@ export function Customer360Drawer({
           ) : (
             <div className="border border-[#ECE5DA] rounded-xl overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
+                <thead>
                   <tr>
                     <th className="px-3 py-2 font-semibold">{tr('তারিখ', 'Date')}</th>
                     <th className="px-3 py-2 font-semibold">{tr('কারণ', 'Reason')}</th>

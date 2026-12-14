@@ -30,10 +30,12 @@ export function BrandWordmark({ size = 'md', override }: BrandWordmarkProps) {
         data-no-translate="true"
         className={`inline-flex items-baseline font-bold tracking-tight whitespace-nowrap shrink-0 select-none ${sizeClass}`}
       >
-        <span style={{ color: primaryColor }}>Send</span>
+        <span className="brand-wordmark-primary" style={{ color: primaryColor }}>
+          Send
+        </span>
         <span className="text-[#E9A426]">X</span>
         <span
-          className="ml-1 text-[0.62em] font-semibold tracking-wider opacity-80"
+          className="brand-wordmark-primary ml-1 text-[0.62em] font-semibold tracking-wider opacity-85"
           style={{ color: primaryColor }}
         >
           BD
@@ -54,7 +56,10 @@ export function BrandWordmark({ size = 'md', override }: BrandWordmarkProps) {
           className={`${logoSizeClass} rounded-lg object-contain shrink-0 bg-white border border-[#E8E2D9] p-0.5`}
         />
       )}
-      <span className="truncate max-w-[180px] sm:max-w-[240px]" style={{ color: primaryColor }}>
+      <span
+        className="brand-wordmark-primary truncate max-w-[180px] sm:max-w-[240px]"
+        style={{ color: primaryColor }}
+      >
         {brandName}
       </span>
     </span>

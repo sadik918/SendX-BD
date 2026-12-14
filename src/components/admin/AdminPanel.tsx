@@ -46,6 +46,7 @@ import {
   evaluateOwnerAlertsApi,
   fetchAdminMessagesOnce,
   fetchGatewayDevicesOnce,
+  fetchPayVerifyStatusSummaryOnce,
   logoutAccount,
   logoutAllDevicesApi,
   savePublicContactSettings,
@@ -72,6 +73,7 @@ import {
   subscribeSimAlertSettings,
   subscribeSimStock,
   subscribeWebhookRejections,
+  type PayVerifyDashboardSummaryDto,
   type PortalSessionStatus,
 } from '../../services/firestoreService';
 import {
@@ -271,9 +273,14 @@ export function AdminPanel({
     minTopUpSms: 100,
     payverifyConfigured: false,
     payverifyConnected: false,
+    lastTestOk: null,
     lastTestedAt: null,
+    lastTestMessageBn: null,
     updatedAt: null,
   });
+  const [payverifySummary, setPayverifySummary] = useState<PayVerifyDashboardSummaryDto | null>(
+    null
+  );
   const [licences, setLicences] = useState<LicenceRecord[]>([]);
   const [licenceAudits, setLicenceAudits] = useState<LicenceAuditRecord[]>([]);
   const [editionAudits, setEditionAudits] = useState<EditionAuditRecord[]>([]);
@@ -415,6 +422,13 @@ export function AdminPanel({
     }
     if (actorSession.isOwner) {
       void evaluateOwnerAlertsApi().catch(() => {});
+      if (!isSingleUser) {
+        void fetchPayVerifyStatusSummaryOnce()
+          .then((res) => {
+            if (res) setPayverifySummary(res);
+          })
+          .catch(() => {});
+      }
       if (effectiveTenantId) {
         void fetchTenantLicenceStatusApi()
           .then((res) => setTenantLicenceStatus(res))
@@ -1506,44 +1520,103 @@ export function AdminPanel({
                   </button>
                 )}
 
-                {!isSingleUser && canActorAccessTab(actorSession, 'payments') && (
-                  <button
-                    type="button"
-                    onClick={() => handleSelectTab('payments')}
-                    data-testid="admin-payverify-integration-card"
-                    className="card-surface p-5 text-left cursor-pointer space-y-2.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="w-9 h-9 rounded-xl icon-tile-teal flex items-center justify-center shrink-0">
-                          <CreditCard className="w-4 h-4" />
+                {!isSingleUser && canActorAccessTab(actorSession, 'payments') && (() => {
+                  const pvDash = payverifySummary
+                    ? {
+                        status: payverifySummary.status,
+                        labelBn:
+                          payverifySummary.status === 'connected'
+                            ? 'সংযুক্ত আছে'
+                            : payverifySummary.status === 'untested'
+                              ? 'পরীক্ষা করা হয়নি'
+                              : 'সংযোগ বিচ্ছিন্ন',
+                        lastTestedAt:
+                          payverifySummary.lastTestedAt ?? paymentPublic.lastTestedAt ?? null,
+                        reasonBn: payverifySummary.reasonBn,
+                      }
+                    : paymentPublic.payverifyConnected
+                      ? {
+                          status: 'connected' as const,
+                          labelBn: 'সংযুক্ত আছে',
+                          lastTestedAt: paymentPublic.lastTestedAt ?? null,
+                          reasonBn: null,
+                        }
+                      : paymentPublic.payverifyConfigured && paymentPublic.lastTestOk !== false
+                        ? {
+                            status: 'untested' as const,
+                            labelBn: 'পরীক্ষা করা হয়নি',
+                            lastTestedAt: paymentPublic.lastTestedAt ?? null,
+                            reasonBn: 'সংরক্ষিত তথ্য যাচাই করতে পরীক্ষা করুন।',
+                          }
+                        : {
+                            status: 'disconnected' as const,
+                            labelBn: 'সংযোগ বিচ্ছিন্ন',
+                            lastTestedAt: paymentPublic.lastTestedAt ?? null,
+                            reasonBn:
+                              paymentPublic.lastTestOk === false &&
+                              paymentPublic.lastTestMessageBn
+                                ? paymentPublic.lastTestMessageBn
+                                : null,
+                          };
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectTab('payments')}
+                      data-testid="admin-payverify-integration-card"
+                      className="card-surface p-5 text-left cursor-pointer space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="w-9 h-9 rounded-xl icon-tile-teal flex items-center justify-center shrink-0">
+                            <CreditCard className="w-4 h-4" />
+                          </span>
+                          <div className="text-sm font-bold text-[#1A2E2A] truncate">
+                            PayVerify ইন্টিগ্রেশন
+                          </div>
+                        </div>
+                        <span
+                          data-testid="admin-payverify-card-badge"
+                          className={`shrink-0 ${
+                            pvDash.status === 'connected'
+                              ? 'status-pill-success'
+                              : pvDash.status === 'untested'
+                                ? 'status-pill-neutral'
+                                : 'status-pill-danger'
+                          }`}
+                        >
+                          {pvDash.status === 'connected' ? (
+                            <span
+                              className="w-2 h-2 rounded-full bg-[#16A34A]"
+                              aria-hidden="true"
+                            />
+                          ) : pvDash.status === 'untested' ? (
+                            <Clock className="w-3 h-3" aria-hidden="true" />
+                          ) : (
+                            <Unlink2 className="w-3 h-3" aria-hidden="true" />
+                          )}
+                          {pvDash.labelBn}
                         </span>
-                        <div className="text-sm font-bold text-[#1A2E2A] truncate">PayVerify ইন্টিগ্রেশন</div>
                       </div>
-                      <span
-                        data-testid="admin-payverify-card-badge"
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[11px] font-bold shrink-0 ${
-                          paymentPublic.payverifyConnected
-                            ? 'bg-[#EEF8F2] border-[#B6E2C8] text-[#146C3C]'
-                            : 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
-                        }`}
-                      >
-                        {paymentPublic.payverifyConnected ? (
-                          <span className="w-2 h-2 rounded-full bg-[#16A34A]" aria-hidden="true" />
-                        ) : (
-                          <Unlink2 className="w-3 h-3" aria-hidden="true" />
-                        )}
-                        {paymentPublic.payverifyConnected ? 'সংযুক্ত আছে' : 'সংযোগ বিচ্ছিন্ন'}
-                      </span>
-                    </div>
-                    <div className="text-xs text-[#5C6B66] tabular-nums">
-                      সর্বশেষ পরীক্ষা:{' '}
-                      {paymentPublic.lastTestedAt
-                        ? formatDateTime(new Date(paymentPublic.lastTestedAt))
-                        : 'এখনও পরীক্ষা করা হয়নি'}
-                    </div>
-                  </button>
-                )}
+                      {pvDash.reasonBn && pvDash.status !== 'connected' && (
+                        <div
+                          className={`text-xs leading-snug line-clamp-2 ${
+                            pvDash.status === 'disconnected'
+                              ? 'text-[#9B1C1C]'
+                              : 'text-[#5C6B66]'
+                          }`}
+                        >
+                          {pvDash.reasonBn}
+                        </div>
+                      )}
+                      <div className="text-xs text-[#5C6B66] tabular-nums">
+                        সর্বশেষ পরীক্ষা:{' '}
+                        {pvDash.lastTestedAt
+                          ? formatDateTime(new Date(pvDash.lastTestedAt))
+                          : 'এখনও পরীক্ষা করা হয়নি'}
+                      </div>
+                    </button>
+                  );
+                })()}
 
                 {actorSession.isOwner && (
                   <button
@@ -1623,6 +1696,7 @@ export function AdminPanel({
               audits={paymentAudits}
               rejections={webhookRejections}
               onShowToast={showToast}
+              onPaymentConfigChanged={setPayverifySummary}
             />
           )}
 

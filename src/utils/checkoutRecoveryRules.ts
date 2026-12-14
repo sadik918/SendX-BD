@@ -49,7 +49,14 @@ export function validateAppVersionPayload(input: AppVersionConfigInput): {
   if (!apkUrl || apkUrl.length > 1000) {
     return {
       valid: false,
-      errorBn: 'সঠিক HTTPS APK ডাউনলোড লিংক লিখুন।',
+      errorBn: 'সঠিক HTTPS APK ডাউনলোড লিংক লিখুন অথবা .apk ফাইল আপলোড করুন।',
+    };
+  }
+
+  if (apkUrl.toLowerCase().startsWith('blob:') || apkUrl.toLowerCase().startsWith('data:')) {
+    return {
+      valid: false,
+      errorBn: 'অস্থায়ী blob লিংক সংরক্ষণ করা যাবে না — স্থায়ী https:// লিংক দিন বা ফাইল আপলোড করুন।',
     };
   }
 
@@ -98,6 +105,60 @@ export function validateAppVersionPayload(input: AppVersionConfigInput): {
       mandatory,
     },
   };
+}
+
+export const MAX_APK_FILE_SIZE_BYTES = 200 * 1024 * 1024; // 200 MB
+
+export function validateApkFileSelection(file: {
+  name: string;
+  size: number;
+  type?: string;
+}): { valid: boolean; errorBn?: string } {
+  const fileName = String(file.name ?? '').trim();
+  if (!fileName || !/\.apk$/i.test(fileName)) {
+    return {
+      valid: false,
+      errorBn: 'শুধুমাত্র .apk ফাইল আপলোড করা যাবে। অনুগ্রহ করে সঠিক Android APK ফাইল বেছে নিন।',
+    };
+  }
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return {
+      valid: false,
+      errorBn: 'নির্বাচিত APK ফাইলটি খালি অথবা পড়া যাচ্ছে না।',
+    };
+  }
+  if (file.size > MAX_APK_FILE_SIZE_BYTES) {
+    return {
+      valid: false,
+      errorBn: 'APK ফাইলের আকার ২০০ MB-এর বেশি হতে পারবে না।',
+    };
+  }
+  return { valid: true };
+}
+
+export function formatApkFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function buildApkStorageObjectPath(
+  fileName: string,
+  version?: string,
+  nowMs: number = Date.now()
+): string {
+  const cleanVer = String(version ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, '');
+  const baseName = String(fileName ?? 'sendx-gateway.apk')
+    .trim()
+    .replace(/\.apk$/i, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64) || 'sendx-gateway';
+  const verPrefix = cleanVer ? `v${cleanVer}-` : '';
+  return `app-releases/${verPrefix}${nowMs}-${baseName}.apk`;
 }
 
 // =============================================================================

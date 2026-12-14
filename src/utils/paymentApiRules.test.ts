@@ -19,7 +19,7 @@ import {
   validateSafeExternalUrl,
   verifyIncomingWebhookSecret,
 } from './paymentApiRules';
-import { formatExpiryCountdown } from './paymentClientUtils';
+import { formatExpiryCountdown, isMaskedSecretPlaceholder, resolvePayVerifyStatus } from './paymentClientUtils';
 
 test('Top-up calculation & exact paisa-level amount verification', () => {
   assert.equal(calculateTopUpAmountBdt(100, 0.3), 30);
@@ -209,6 +209,55 @@ test('PayVerify connected badge is true ONLY when all 4 fields saved AND last te
     }),
     false
   );
+
+  // 3-state resolution returns connected, untested, and disconnected with honest Bangla reasons
+  const connectedState = resolvePayVerifyStatus({
+    baseUrl: DEFAULT_PAYVERIFY_BASE_URL_HINT,
+    storeIdSaved: true,
+    storeKeySaved: true,
+    webhookSecretSaved: true,
+    lastTestOk: true,
+  });
+  assert.equal(connectedState.status, 'connected');
+  assert.equal(connectedState.labelBn, 'সংযুক্ত আছে');
+  assert.equal(connectedState.reasonBn, null);
+
+  const untestedState = resolvePayVerifyStatus({
+    baseUrl: DEFAULT_PAYVERIFY_BASE_URL_HINT,
+    storeIdSaved: true,
+    storeKeySaved: true,
+    webhookSecretSaved: true,
+    lastTestOk: null,
+  });
+  assert.equal(untestedState.status, 'untested');
+  assert.equal(untestedState.labelBn, 'পরীক্ষা করা হয়নি');
+  assert.equal(untestedState.connected, false);
+
+  const missingStoreIdState = resolvePayVerifyStatus({
+    baseUrl: DEFAULT_PAYVERIFY_BASE_URL_HINT,
+    storeIdSaved: false,
+    storeKeySaved: true,
+    webhookSecretSaved: true,
+    lastTestOk: null,
+  });
+  assert.equal(missingStoreIdState.status, 'disconnected');
+  assert.equal(missingStoreIdState.labelBn, 'সংযোগ বিচ্ছিন্ন');
+  assert.ok(missingStoreIdState.reasonBn?.includes('Store ID'));
+
+  const failedTestState = resolvePayVerifyStatus({
+    baseUrl: DEFAULT_PAYVERIFY_BASE_URL_HINT,
+    storeIdSaved: true,
+    storeKeySaved: true,
+    webhookSecretSaved: true,
+    lastTestOk: false,
+    lastTestMessageBn: 'API key সঠিক নয়',
+  });
+  assert.equal(failedTestState.status, 'disconnected');
+  assert.equal(failedTestState.reasonBn, 'API key সঠিক নয়');
+
+  assert.equal(isMaskedSecretPlaceholder('st_l••••99'), true);
+  assert.equal(isMaskedSecretPlaceholder('সংরক্ষিত আছে'), true);
+  assert.equal(isMaskedSecretPlaceholder('store_live_9911'), false);
 });
 
 test('PayVerify partial settings edit preserves untouched credentials and never wipes saved values', () => {

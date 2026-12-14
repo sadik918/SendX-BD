@@ -27,6 +27,72 @@ export interface PayVerifyConnectionInput {
   storeKeySaved?: boolean;
   webhookSecretSaved?: boolean;
   lastTestOk?: boolean | null;
+  lastTestMessageBn?: string | null;
+}
+
+export type PayVerifyConnectionStatus = 'connected' | 'untested' | 'disconnected';
+
+export interface PayVerifyStatusSummary {
+  status: PayVerifyConnectionStatus;
+  connected: boolean;
+  labelBn: string;
+  reasonBn: string | null;
+  missingFieldsBn: string[];
+}
+
+export function resolvePayVerifyStatus(state: PayVerifyConnectionInput): PayVerifyStatusSummary {
+  const hasBaseUrl = typeof state.baseUrl === 'string' && state.baseUrl.trim().length > 0;
+  const missingFieldsBn: string[] = [];
+  if (!hasBaseUrl) missingFieldsBn.push('Base URL');
+  if (state.storeIdSaved !== true) missingFieldsBn.push('Store ID');
+  if (state.storeKeySaved !== true) missingFieldsBn.push('Store API Key');
+  if (state.webhookSecretSaved !== true) missingFieldsBn.push('Webhook Secret');
+
+  const testReason =
+    typeof state.lastTestMessageBn === 'string' && state.lastTestMessageBn.trim()
+      ? state.lastTestMessageBn.trim()
+      : null;
+
+  if (missingFieldsBn.length > 0) {
+    return {
+      status: 'disconnected',
+      connected: false,
+      labelBn: 'সংযোগ বিচ্ছিন্ন',
+      reasonBn:
+        state.lastTestOk === false && testReason
+          ? testReason
+          : `সংরক্ষিত নয়: ${missingFieldsBn.join(', ')}`,
+      missingFieldsBn,
+    };
+  }
+
+  if (state.lastTestOk === true) {
+    return {
+      status: 'connected',
+      connected: true,
+      labelBn: 'সংযুক্ত আছে',
+      reasonBn: null,
+      missingFieldsBn: [],
+    };
+  }
+
+  if (state.lastTestOk === false) {
+    return {
+      status: 'disconnected',
+      connected: false,
+      labelBn: 'সংযোগ বিচ্ছিন্ন',
+      reasonBn: testReason || 'সর্বশেষ সংযোগ পরীক্ষা ব্যর্থ হয়েছে।',
+      missingFieldsBn: [],
+    };
+  }
+
+  return {
+    status: 'untested',
+    connected: false,
+    labelBn: 'পরীক্ষা করা হয়নি',
+    reasonBn: 'সংরক্ষিত তথ্য যাচাই করতে "সংযোগ পরীক্ষা করুন" চাপুন।',
+    missingFieldsBn: [],
+  };
 }
 
 /**
@@ -34,14 +100,12 @@ export interface PayVerifyConnectionInput {
  * Store API Key, Webhook Secret) are saved AND the last connection test passed.
  */
 export function isPayVerifyConnected(state: PayVerifyConnectionInput): boolean {
-  const hasBaseUrl = typeof state.baseUrl === 'string' && state.baseUrl.trim().length > 0;
-  return Boolean(
-    hasBaseUrl &&
-      state.storeIdSaved === true &&
-      state.storeKeySaved === true &&
-      state.webhookSecretSaved === true &&
-      state.lastTestOk === true
-  );
+  return resolvePayVerifyStatus(state).connected;
+}
+
+export function isMaskedSecretPlaceholder(value: string | null | undefined): boolean {
+  if (!value || typeof value !== 'string') return false;
+  return value.includes('••••') || value.trim() === 'সংরক্ষিত আছে';
 }
 
 export function calculateTopUpAmountBdt(smsCount: number, rateBdt: number): number {

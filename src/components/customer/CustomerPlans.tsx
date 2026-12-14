@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -47,6 +47,8 @@ interface CustomerPlansProps {
   legacyRequests: PurchaseRequest[];
   returnReference?: string | null;
   onClearReturnRef?: () => void;
+  preselectedPlanId?: string | null;
+  onClearPreselectedPlan?: () => void;
 }
 
 type CheckoutRetryTarget =
@@ -54,14 +56,9 @@ type CheckoutRetryTarget =
   | { type: 'topup'; smsCount: number };
 
 function openCheckoutUrlCleanly(url: string): void {
+  if (!/^https?:\/\//i.test(url.trim())) return;
   try {
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.target = '_blank';
-    anchor.rel = 'noopener noreferrer';
-    document.body.appendChild(anchor);
-    anchor.click();
-    document.body.removeChild(anchor);
+    window.location.assign(url);
   } catch {
     // Modal & Pending Purchase Card always retain the direct clickable link
   }
@@ -76,6 +73,8 @@ export function CustomerPlans({
   legacyRequests,
   returnReference,
   onClearReturnRef,
+  preselectedPlanId = null,
+  onClearPreselectedPlan,
 }: CustomerPlansProps) {
   const { isOnline, getBlockedMessage } = useOffline();
   const { language, tr } = usePreferences();
@@ -246,6 +245,44 @@ export function CustomerPlans({
     },
     [isOnline, getBlockedMessage, paymentSettings.minTopUpSms, tr]
   );
+
+  const autoTriggeredPlanRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!preselectedPlanId || plansLoading) return;
+    if (autoTriggeredPlanRef.current === preselectedPlanId) return;
+    autoTriggeredPlanRef.current = preselectedPlanId;
+    const matchedPlan = plans.find((p) => p.id === preselectedPlanId && p.isActive !== false);
+    onClearPreselectedPlan?.();
+    if (!matchedPlan) {
+      setBannerError({
+        message: tr(
+          'নির্বাচিত প্ল্যানটি পাওয়া যায়নি বা বর্তমানে সক্রিয় নয়।',
+          'The selected plan was not found or is currently inactive.'
+        ),
+        retryTarget: null,
+      });
+      return;
+    }
+    if (!user.isActive) {
+      setBannerError({
+        message: tr(
+          'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় অবস্থায় আছে। পেমেন্টের জন্য সাপোর্টে যোগাযোগ করুন।',
+          'Your account is currently inactive. Please contact support before purchasing.'
+        ),
+        retryTarget: null,
+      });
+      return;
+    }
+    void executePlanCheckout(matchedPlan);
+  }, [
+    preselectedPlanId,
+    plans,
+    plansLoading,
+    user.isActive,
+    onClearPreselectedPlan,
+    executePlanCheckout,
+    tr,
+  ]);
 
   const handleBuyTopUp = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -51,6 +51,7 @@ interface MerchantAuthPageProps {
   externalError?: string | null;
   registrationBlockedReason?: string | null;
   publicSiteContent?: PublicSiteContent;
+  pendingPlanId?: string | null;
   onClearExternalError?: () => void;
   onRememberEmail?: (email: string) => void;
   onNotifyToast?: (kind: 'success' | 'error', message: string) => void;
@@ -181,6 +182,7 @@ export function MerchantAuthPage({
   externalError = null,
   registrationBlockedReason = null,
   publicSiteContent,
+  pendingPlanId = null,
   onClearExternalError,
   onRememberEmail,
   onNotifyToast,
@@ -551,6 +553,22 @@ export function MerchantAuthPage({
           </div>
 
           <div className="p-6 sm:p-8 space-y-5">
+            {pendingPlanId && (
+              <div
+                role="status"
+                data-testid="merchant-auth-plan-notice"
+                className="rounded-xl bg-[#EAF4F2] border border-[#BBDAD3] px-3.5 py-3 flex items-start gap-2.5 text-xs text-[#0E564A]"
+              >
+                <Info className="w-4 h-4 shrink-0 mt-0.5 text-[#0E6B5C]" />
+                <p className="leading-relaxed font-medium">
+                  {tr(
+                    'প্ল্যানটি কিনতে লগইন অথবা নতুন অ্যাকাউন্ট তৈরি করুন — লগইন সম্পন্ন হলেই সরাসরি PayVerify পেমেন্ট পেজে নিয়ে যাওয়া হবে।',
+                    'Sign in or create an account to buy this plan — you will continue straight to PayVerify payment afterwards.'
+                  )}
+                </p>
+              </div>
+            )}
+
             {(isSingleUser || registrationBlockedReason) && effectiveMode !== 'reset' && (
               <div
                 role="status"

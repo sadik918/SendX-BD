@@ -7,6 +7,7 @@ import {
   type Auth,
 } from 'firebase/auth';
 import { getFirestore, setLogLevel, type Firestore } from 'firebase/firestore';
+import { getStorage, type FirebaseStorage } from 'firebase/storage';
 import firebaseConfig from '../config/firebaseConfig';
 import {
   getPortalFirebaseAppName,
@@ -23,6 +24,7 @@ function initNamedPortalApp(portal: AuthPortalScope): {
   app: FirebaseApp;
   auth: Auth;
   db: Firestore;
+  storage: FirebaseStorage;
 } {
   const appName = getPortalFirebaseAppName(portal);
   const existing = getApps().find((a) => a.name === appName);
@@ -48,8 +50,9 @@ function initNamedPortalApp(portal: AuthPortalScope): {
   // Pair each portal's Firestore client with its own named FirebaseApp so every Firestore
   // query/listener carries ONLY that portal+tab's Auth token.
   const portalDb = getFirestore(app);
+  const portalStorage = getStorage(app);
 
-  return { app, auth: portalAuth, db: portalDb };
+  return { app, auth: portalAuth, db: portalDb, storage: portalStorage };
 }
 
 const merchantFirebase = initNamedPortalApp('merchant');
@@ -62,6 +65,7 @@ export const merchantDb: Firestore = merchantFirebase.db;
 export const adminApp: FirebaseApp = adminFirebase.app;
 export const adminAuth: Auth = adminFirebase.auth;
 export const adminDb: Firestore = adminFirebase.db;
+export const adminStorage: FirebaseStorage = adminFirebase.storage;
 
 let activeAuthPortal: AuthPortalScope =
   typeof window !== 'undefined'

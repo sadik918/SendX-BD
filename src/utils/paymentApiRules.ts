@@ -18,28 +18,13 @@ export type SmsType = SmsApiType;
 export type PurchaseType = 'plan' | 'topup';
 export type PurchaseStatusV3 = 'payment_pending' | 'paid' | 'expired' | 'amount_mismatch';
 
-export interface PayVerifyConnectionInput {
-  baseUrl?: string | null;
-  storeIdSaved?: boolean;
-  storeKeySaved?: boolean;
-  webhookSecretSaved?: boolean;
-  lastTestOk?: boolean | null;
-}
-
-/**
- * Returns true ONLY when Base URL, Store ID, Store API Key, and Webhook Secret
- * are all saved AND the last connection test succeeded.
- */
-export function isPayVerifyConnected(state: PayVerifyConnectionInput): boolean {
-  const hasBaseUrl = typeof state.baseUrl === 'string' && state.baseUrl.trim().length > 0;
-  return Boolean(
-    hasBaseUrl &&
-      state.storeIdSaved === true &&
-      state.storeKeySaved === true &&
-      state.webhookSecretSaved === true &&
-      state.lastTestOk === true
-  );
-}
+export {
+  isPayVerifyConnected,
+  resolvePayVerifyStatus,
+  type PayVerifyConnectionInput,
+  type PayVerifyConnectionStatus,
+  type PayVerifyStatusSummary,
+} from './paymentClientUtils';
 
 /**
  * Merges a partial PayVerify settings edit while strictly preserving untouched

@@ -162,6 +162,8 @@ interface CustomerPanelProps {
   onDismissLoginSecurityNotice?: () => void;
   initialTab?: MerchantTabId;
   initialApiSubTab?: 'key' | 'webhook' | 'docs' | null;
+  initialPlanId?: string | null;
+  onClearInitialPlan?: () => void;
   onNavigateTab?: (tab: MerchantTabId) => void;
   onBackHome: () => void;
   onAfterSignOut: () => void;
@@ -176,6 +178,8 @@ export function CustomerPanel({
   onDismissLoginSecurityNotice,
   initialTab = 'dashboard',
   initialApiSubTab = null,
+  initialPlanId = null,
+  onClearInitialPlan,
   onNavigateTab,
   onBackHome,
   onAfterSignOut,
@@ -205,6 +209,21 @@ export function CustomerPanel({
     const params = new URLSearchParams(window.location.search);
     return params.get('payment') === 'return' ? params.get('ref') : null;
   });
+  const [preselectedPlanId, setPreselectedPlanId] = useState<string | null>(() => {
+    if (initialPlanId && initialPlanId.trim()) return initialPlanId.trim();
+    const params = new URLSearchParams(window.location.search);
+    const p = params.get('plan');
+    return p && p.trim() ? p.trim() : null;
+  });
+
+  useEffect(() => {
+    if (initialPlanId && initialPlanId.trim()) {
+      setPreselectedPlanId(initialPlanId.trim());
+      if (!isSingleUser) {
+        setActiveTab('plans');
+      }
+    }
+  }, [initialPlanId, isSingleUser]);
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
 
   const [apiKey, setApiKey] = useState<ApiKeyRecord | null>(null);
@@ -1765,6 +1784,24 @@ export function CustomerPanel({
               onClearReturnRef={() => {
                 setReturnRef(null);
                 window.history.replaceState({}, '', window.location.pathname);
+              }}
+              preselectedPlanId={preselectedPlanId}
+              onClearPreselectedPlan={() => {
+                setPreselectedPlanId(null);
+                if (onClearInitialPlan) {
+                  onClearInitialPlan();
+                } else {
+                  const params = new URLSearchParams(window.location.search);
+                  if (params.has('plan')) {
+                    params.delete('plan');
+                    const qs = params.toString();
+                    window.history.replaceState(
+                      {},
+                      '',
+                      window.location.pathname + (qs ? `?${qs}` : '')
+                    );
+                  }
+                }
               }}
             />
           )}

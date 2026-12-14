@@ -232,13 +232,16 @@ export interface PaymentPublicSettings {
   minTopUpSms: number;
   payverifyConfigured: boolean;
   payverifyConnected?: boolean;
+  lastTestOk?: boolean | null;
   lastTestedAt?: string | null;
+  lastTestMessageBn?: string | null;
   paymentMethods?: string[];
   updatedAt?: Timestamp | null;
 }
 
 export interface PaymentAdminConfig {
   baseUrl: string;
+  storeId?: string | null;
   storeIdMasked: string | null;
   storeIdSavedAt: Timestamp | null;
   storeKeyMasked: string | null;

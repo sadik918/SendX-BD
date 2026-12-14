@@ -85,6 +85,23 @@ html[data-text-size="xl"] {
     outline: 2.5px solid var(--focus-ring);
     outline-offset: 2px;
   }
+
+  /* Hide visible scrollbars everywhere while keeping mouse wheel, trackpad, touch, and keyboard scrolling working */
+  html,
+  body,
+  * {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  html::-webkit-scrollbar,
+  body::-webkit-scrollbar,
+  *::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+    background: transparent;
+  }
 }
 
 /* Skip-to-content accessibility link (visible on keyboard Tab focus) */
@@ -205,7 +222,23 @@ html:not([data-theme="dark"]) .page-canvas-warm {
     transform: translateY(0);
   }
 
-  /* Semantic soft status pills (WCAG AA ink contrast in light & dark modes) */
+  /* Semantic soft status pills (shared inline-flex geometry + WCAG AA ink contrast) */
+  .status-pill-success,
+  .status-pill-warning,
+  .status-pill-danger,
+  .status-pill-neutral {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.25rem 0.65rem;
+    border-radius: 9999px;
+    font-size: 0.75rem;
+    font-weight: 700;
+    line-height: 1.25;
+    white-space: nowrap;
+    vertical-align: middle;
+  }
+
   html:not([data-theme="dark"]) .status-pill-success {
     background-color: #E7F6EF;
     border: 1px solid #B8E3CD;
@@ -331,67 +364,70 @@ html[data-theme="dark"] .hero-teal-surface {
     inset 0 1px 0 rgba(47, 191, 155, 0.22);
 }
 
-/* Deep Teal Gradient Sidebar (Light Mode) */
+/* Clean Ivory/White Sidebar with Teal Active Item & Marigold Indicator (Light Mode) */
 html:not([data-theme="dark"]) .sidebar-teal {
-  background: linear-gradient(180deg, #0E6B5C 0%, #0A5649 58%, #074137 100%) !important;
-  border-right: 1px solid rgba(7, 52, 44, 0.32) !important;
-  box-shadow: 4px 0 26px -8px rgba(14, 107, 92, 0.24);
-  color: #FFFFFF;
+  background: linear-gradient(180deg, #FFFFFF 0%, #FCF9F4 62%, #FAF6F0 100%) !important;
+  border-right: 1px solid #E6DDD0 !important;
+  box-shadow: 4px 0 24px -10px rgba(26, 46, 42, 0.08);
+  color: #1A2E2A;
 }
 html:not([data-theme="dark"]) .sidebar-teal .brand-wordmark-primary {
-  color: #FFFFFF !important;
+  color: #0E6B5C !important;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-divider {
-  border-color: rgba(255, 255, 255, 0.14) !important;
+  border-color: #EAE1D4 !important;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-role-badge {
-  background-color: rgba(233, 164, 38, 0.22);
-  border: 1px solid rgba(233, 164, 38, 0.5);
-  color: #FFE4A8;
+  background-color: #FEF5E3;
+  border: 1px solid #F0D399;
+  color: #7A4B00;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-nav-item {
-  color: rgba(242, 249, 247, 0.88);
-  transition: background-color 150ms ease, color 150ms ease, transform 150ms ease;
+  color: #2E423E;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-nav-item:hover {
-  background-color: rgba(255, 255, 255, 0.12);
-  color: #FFFFFF;
+  background-color: #EDF7F4;
+  color: #0E6B5C;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-nav-item[data-active="true"] {
-  background: linear-gradient(135deg, rgba(47, 163, 140, 0.48) 0%, rgba(233, 164, 38, 0.32) 100%) !important;
+  background: linear-gradient(135deg, #0E6B5C 0%, #0B564A 100%) !important;
   color: #FFFFFF !important;
-  border: 1px solid rgba(233, 164, 38, 0.62);
-  box-shadow: 0 6px 16px -6px rgba(4, 32, 27, 0.38);
+  border: 1px solid #0B564A;
+  box-shadow:
+    inset 4px 0 0 #E9A426,
+    0 6px 16px -6px rgba(14, 107, 92, 0.35);
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-nav-item .sidebar-icon {
-  color: #F4C462;
+  color: #0E6B5C;
   transition: color 150ms ease;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-nav-item:hover .sidebar-icon {
-  color: #FFD782;
+  color: #0B564A;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-nav-item[data-active="true"] .sidebar-icon {
-  color: #FFD87A !important;
+  color: #FCD34D !important;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-user-name {
-  color: #FFFFFF;
+  color: #1A2E2A;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-user-email {
-  color: rgba(235, 245, 242, 0.78);
+  color: #5C6B66;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-footer-btn {
-  background-color: rgba(255, 255, 255, 0.1);
-  border-color: rgba(255, 255, 255, 0.22);
-  color: #F4FAF8;
+  background-color: #FFFFFF;
+  border-color: #DFD7C8;
+  color: #2E423E;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-footer-btn:hover {
-  background-color: rgba(255, 255, 255, 0.2);
-  color: #FFFFFF;
+  background-color: #EDF7F4;
+  border-color: rgba(14, 107, 92, 0.42);
+  color: #0E6B5C;
 }
 html:not([data-theme="dark"]) .sidebar-teal .sidebar-footer-btn-danger:hover {
-  background-color: rgba(229, 115, 92, 0.26);
-  border-color: rgba(254, 202, 202, 0.48);
-  color: #FFF0F0;
+  background-color: #FDF2F2;
+  border-color: #F2BDBD;
+  color: #9B1C1C;
 }
 
 /* Deep Teal Night Sidebar (Dark Mode — darker than #0B1F1C, crisp white text & glowing active pill) */
@@ -460,11 +496,11 @@ html[data-theme="dark"] .sidebar-teal .sidebar-footer-btn-danger:hover {
   color: #FCA5A5 !important;
 }
 
-/* Warm Light Ivory Topbar Elevation (Light Mode) */
+/* Clean White Topbar with Soft Shadow (Light Mode) */
 html:not([data-theme="dark"]) .topbar-warm {
-  background-color: rgba(250, 246, 240, 0.96);
-  border-bottom-color: #E6DDD0;
-  box-shadow: 0 1px 10px -2px rgba(26, 46, 42, 0.06);
+  background-color: rgba(255, 255, 255, 0.96) !important;
+  border-bottom-color: #E6DDD0 !important;
+  box-shadow: 0 2px 14px -4px rgba(26, 46, 42, 0.08);
 }
 
 /* Deep Teal Night Topbar Elevation (Dark Mode) */
@@ -581,10 +617,14 @@ html:not([data-theme="dark"]) textarea::placeholder {
   color: #73827D;
 }
 
-/* Lift washed-out muted greys in light mode so contrast stays WCAG AA */
+/* Lift washed-out muted greys in light mode so contrast stays WCAG AA on ivory & white */
 html:not([data-theme="dark"]):not([data-contrast="high"]) .text-\[\#6B7A75\],
 html:not([data-theme="dark"]):not([data-contrast="high"]) .text-\[\#7A8782\],
-html:not([data-theme="dark"]):not([data-contrast="high"]) .text-\[\#7A8984\] {
+html:not([data-theme="dark"]):not([data-contrast="high"]) .text-\[\#7A8984\],
+html:not([data-theme="dark"]):not([data-contrast="high"]) .text-\[\#7A8A84\],
+html:not([data-theme="dark"]):not([data-contrast="high"]) .text-\[\#7A8A85\],
+html:not([data-theme="dark"]):not([data-contrast="high"]) .text-\[\#8E9B96\],
+html:not([data-theme="dark"]):not([data-contrast="high"]) .text-\[\#9AA8A3\] {
   color: #5C6B66;
 }
 

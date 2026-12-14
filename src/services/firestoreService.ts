@@ -117,6 +117,9 @@ import {
   DEFAULT_MIN_TOPUP_SMS,
   DEFAULT_TOPUP_RATE_BDT,
   generateRechargeTokenBrowser,
+  isMaskedSecretPlaceholder,
+  resolvePayVerifyStatus,
+  type PayVerifyConnectionStatus,
 } from '../utils/paymentClientUtils';
 import {
   analyzeSmsText,
@@ -1780,14 +1783,24 @@ export function subscribePaymentPublicSettings(
     (snap) => {
       if (snap.exists()) {
         const d = snap.data();
+        const payverifyConnected = Boolean(d.payverifyConnected);
+        const lastTestOk =
+          typeof d.lastTestOk === 'boolean'
+            ? d.lastTestOk
+            : payverifyConnected
+              ? true
+              : null;
         onChange({
           topUpRateBdt:
             typeof d.topUpRateBdt === 'number' ? d.topUpRateBdt : DEFAULT_TOPUP_RATE_BDT,
           minTopUpSms:
             typeof d.minTopUpSms === 'number' ? d.minTopUpSms : DEFAULT_MIN_TOPUP_SMS,
           payverifyConfigured: Boolean(d.payverifyConfigured),
-          payverifyConnected: Boolean(d.payverifyConnected),
+          payverifyConnected,
+          lastTestOk,
           lastTestedAt: typeof d.lastTestedAt === 'string' ? d.lastTestedAt : null,
+          lastTestMessageBn:
+            typeof d.lastTestMessageBn === 'string' ? d.lastTestMessageBn : null,
           paymentMethods: Array.isArray(d.paymentMethods)
             ? d.paymentMethods.filter((m): m is string => typeof m === 'string')
             : undefined,
@@ -1799,7 +1812,9 @@ export function subscribePaymentPublicSettings(
           minTopUpSms: DEFAULT_MIN_TOPUP_SMS,
           payverifyConfigured: false,
           payverifyConnected: false,
+          lastTestOk: null,
           lastTestedAt: null,
+          lastTestMessageBn: null,
           updatedAt: null,
         });
       }
@@ -1810,7 +1825,9 @@ export function subscribePaymentPublicSettings(
         minTopUpSms: DEFAULT_MIN_TOPUP_SMS,
         payverifyConfigured: false,
         payverifyConnected: false,
+        lastTestOk: null,
         lastTestedAt: null,
+        lastTestMessageBn: null,
         updatedAt: null,
       });
     }
@@ -1953,11 +1970,15 @@ export function subscribeCustomerWebhookLogs(
 
 export interface AdminPaymentSettingsDto {
   baseUrl: string;
+  storeId?: string | null;
   storeIdMasked: string | null;
+  storeIdSaved?: boolean;
   storeIdSavedAt: string | null;
   storeKeyMasked: string | null;
+  storeKeySaved?: boolean;
   storeKeySavedAt: string | null;
   webhookSecretMasked: string | null;
+  webhookSecretSaved?: boolean;
   webhookSecretSavedAt: string | null;
   lastTestOk: boolean | null;
   lastTestedAt: string | null;
@@ -1968,27 +1989,244 @@ export interface AdminPaymentSettingsDto {
   updatedAt: string | null;
 }
 
+export interface PayVerifyDashboardSummaryDto {
+  status: PayVerifyConnectionStatus;
+  payverifyConnected: boolean;
+  lastTestOk: boolean | null;
+  lastTestedAt: string | null;
+  lastTestMessageBn: string | null;
+  reasonBn: string | null;
+}
+
+function toIsoStringOrNull(val: unknown): string | null {
+  if (typeof val === 'string' && val.trim()) return val.trim();
+  if (val && typeof val === 'object' && 'toDate' in val) {
+    const fn = (val as { toDate?: unknown }).toDate;
+    if (typeof fn === 'function') {
+      const d = fn.call(val) as Date;
+      if (d instanceof Date && !Number.isNaN(d.getTime())) {
+        return d.toISOString();
+      }
+    }
+  }
+  return null;
+}
+
+function readFirstNonEmptyString(...candidates: unknown[]): string | null {
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) {
+      return c.trim();
+    }
+  }
+  return null;
+}
+
+function maskStoreIdForDisplay(rawStoreId: string): string {
+  const s = rawStoreId.trim();
+  if (s.length <= 4) return s;
+  if (s.length <= 8) return `${s.slice(0, 2)}••••${s.slice(-2)}`;
+  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+}
+
+async function readFirestorePaymentConfigDoc(): Promise<Record<string, unknown> | null> {
+  try {
+    const tenantCtx = getActiveTenantRequestContext();
+    const targetRef = tenantCtx.tenantId
+      ? doc(getPortalDb(), 'tenantSettings', `${tenantCtx.tenantId}_paymentConfig`)
+      : doc(getPortalDb(), 'settings', 'paymentConfig');
+    const snap = await getDoc(targetRef);
+    return snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeAdminPaymentSettingsDto(
+  rawConfig: Record<string, unknown> | null | undefined,
+  fsDoc: Record<string, unknown> | null = null,
+  savedHint?: { storeId?: string; credentialsChanged?: boolean }
+): AdminPaymentSettingsDto {
+  const raw = rawConfig ?? {};
+  const fs = fsDoc ?? {};
+
+  const baseUrl =
+    readFirstNonEmptyString(raw.baseUrl, fs.baseUrl) ?? '';
+
+  const rawPlainStoreId = readFirstNonEmptyString(
+    raw.storeId,
+    raw.store_id,
+    fs.storeId,
+    fs.store_id,
+    savedHint?.storeId
+  );
+  const storeId =
+    rawPlainStoreId && !isMaskedSecretPlaceholder(rawPlainStoreId)
+      ? rawPlainStoreId
+      : null;
+
+  const rawMaskedStoreId = readFirstNonEmptyString(
+    raw.storeIdMasked,
+    raw.store_id_masked,
+    fs.storeIdMasked,
+    fs.store_id_masked
+  );
+
+  const storeIdSavedFromFlags = Boolean(
+    raw.storeIdSaved === true ||
+      raw.hasStoreId === true ||
+      fs.storeIdSaved === true ||
+      (typeof fs.storeIdEnc === 'string' && fs.storeIdEnc.trim().length > 0) ||
+      (typeof fs.storeIdEnc === 'object' && fs.storeIdEnc !== null)
+  );
+
+  const storeIdMasked =
+    rawMaskedStoreId ??
+    (storeId ? maskStoreIdForDisplay(storeId) : null) ??
+    (storeIdSavedFromFlags ? 'সংরক্ষিত আছে' : null);
+  const storeIdSaved = Boolean(storeId || storeIdMasked || storeIdSavedFromFlags);
+
+  const rawStoreKeyMasked = readFirstNonEmptyString(
+    raw.storeKeyMasked,
+    fs.storeKeyMasked
+  );
+  const storeKeySavedFromFlags = Boolean(
+    raw.storeKeySaved === true ||
+      raw.hasStoreKey === true ||
+      fs.storeKeySaved === true ||
+      (typeof fs.storeKeyEnc === 'string' && fs.storeKeyEnc.trim().length > 0) ||
+      (typeof fs.storeKeyEnc === 'object' && fs.storeKeyEnc !== null)
+  );
+  const storeKeyMasked =
+    rawStoreKeyMasked ?? (storeKeySavedFromFlags ? 'সংরক্ষিত আছে' : null);
+  const storeKeySaved = Boolean(storeKeyMasked || storeKeySavedFromFlags);
+
+  const rawWebhookSecretMasked = readFirstNonEmptyString(
+    raw.webhookSecretMasked,
+    fs.webhookSecretMasked
+  );
+  const webhookSecretSavedFromFlags = Boolean(
+    raw.webhookSecretSaved === true ||
+      raw.hasWebhookSecret === true ||
+      fs.webhookSecretSaved === true ||
+      (typeof fs.webhookSecretEnc === 'string' && fs.webhookSecretEnc.trim().length > 0) ||
+      (typeof fs.webhookSecretEnc === 'object' && fs.webhookSecretEnc !== null)
+  );
+  const webhookSecretMasked =
+    rawWebhookSecretMasked ?? (webhookSecretSavedFromFlags ? 'সংরক্ষিত আছে' : null);
+  const webhookSecretSaved = Boolean(webhookSecretMasked || webhookSecretSavedFromFlags);
+
+  const rawLastTestOk =
+    typeof raw.lastTestOk === 'boolean'
+      ? raw.lastTestOk
+      : typeof fs.lastTestOk === 'boolean'
+        ? fs.lastTestOk
+        : raw.payverifyConnected === true || fs.payverifyConnected === true
+          ? true
+          : null;
+
+  const lastTestOk = savedHint?.credentialsChanged ? null : rawLastTestOk;
+  const lastTestedAt = savedHint?.credentialsChanged
+    ? null
+    : toIsoStringOrNull(raw.lastTestedAt) ?? toIsoStringOrNull(fs.lastTestedAt);
+  const lastTestMessageBn = savedHint?.credentialsChanged
+    ? null
+    : readFirstNonEmptyString(raw.lastTestMessageBn, raw.lastTestMessage, fs.lastTestMessageBn);
+
+  const statusSummary = resolvePayVerifyStatus({
+    baseUrl,
+    storeIdSaved,
+    storeKeySaved,
+    webhookSecretSaved,
+    lastTestOk,
+    lastTestMessageBn,
+  });
+
+  return {
+    baseUrl,
+    storeId,
+    storeIdMasked,
+    storeIdSaved,
+    storeIdSavedAt:
+      toIsoStringOrNull(raw.storeIdSavedAt) ?? toIsoStringOrNull(fs.storeIdSavedAt),
+    storeKeyMasked,
+    storeKeySaved,
+    storeKeySavedAt:
+      toIsoStringOrNull(raw.storeKeySavedAt) ?? toIsoStringOrNull(fs.storeKeySavedAt),
+    webhookSecretMasked,
+    webhookSecretSaved,
+    webhookSecretSavedAt:
+      toIsoStringOrNull(raw.webhookSecretSavedAt) ??
+      toIsoStringOrNull(fs.webhookSecretSavedAt),
+    lastTestOk,
+    lastTestedAt,
+    lastTestMessageBn,
+    payverifyConnected: statusSummary.connected,
+    topUpRateBdt:
+      typeof raw.topUpRateBdt === 'number'
+        ? raw.topUpRateBdt
+        : typeof fs.topUpRateBdt === 'number'
+          ? fs.topUpRateBdt
+          : DEFAULT_TOPUP_RATE_BDT,
+    minTopUpSms:
+      typeof raw.minTopUpSms === 'number'
+        ? raw.minTopUpSms
+        : typeof fs.minTopUpSms === 'number'
+          ? fs.minTopUpSms
+          : DEFAULT_MIN_TOPUP_SMS,
+    updatedAt: toIsoStringOrNull(raw.updatedAt) ?? toIsoStringOrNull(fs.updatedAt),
+  };
+}
+
 export async function fetchAdminPaymentSettings(): Promise<{
   config: AdminPaymentSettingsDto;
   webhookEndpointUrl: string;
 }> {
   const token = await getAuthBearerToken();
-  const res = await tenantFetch('/api/admin/payment-settings', {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const [res, fsDoc] = await Promise.all([
+    tenantFetch('/api/admin/payment-settings', {
+      headers: { Authorization: `Bearer ${token}` },
+    }),
+    readFirestorePaymentConfigDoc(),
+  ]);
   const data = (await res.json()) as {
     ok?: boolean;
-    config?: AdminPaymentSettingsDto;
+    config?: Record<string, unknown>;
     webhookEndpointUrl?: string;
     message?: string;
   };
-  if (!res.ok || !data.config) {
+  if (!res.ok || (!data.config && data.ok === false)) {
     throw new Error(data.message || 'পেমেন্ট সেটিংস লোড করা যায়নি।');
   }
+  const configSource =
+    data.config ?? (data as unknown as Record<string, unknown>);
   return {
-    config: data.config,
+    config: normalizeAdminPaymentSettingsDto(configSource, fsDoc),
     webhookEndpointUrl: data.webhookEndpointUrl || '',
   };
+}
+
+export async function fetchPayVerifyStatusSummaryOnce(): Promise<PayVerifyDashboardSummaryDto | null> {
+  try {
+    const { config } = await fetchAdminPaymentSettings();
+    const summary = resolvePayVerifyStatus({
+      baseUrl: config.baseUrl,
+      storeIdSaved: Boolean(config.storeId || config.storeIdMasked || config.storeIdSaved),
+      storeKeySaved: Boolean(config.storeKeyMasked || config.storeKeySaved),
+      webhookSecretSaved: Boolean(config.webhookSecretMasked || config.webhookSecretSaved),
+      lastTestOk: config.lastTestOk,
+      lastTestMessageBn: config.lastTestMessageBn,
+    });
+    return {
+      status: summary.status,
+      payverifyConnected: summary.connected,
+      lastTestOk: config.lastTestOk,
+      lastTestedAt: config.lastTestedAt,
+      lastTestMessageBn: config.lastTestMessageBn,
+      reasonBn: summary.reasonBn,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function saveAdminPaymentSettings(payload: {
@@ -2010,14 +2248,51 @@ export async function saveAdminPaymentSettings(payload: {
   });
   const data = (await res.json()) as {
     ok?: boolean;
-    config?: AdminPaymentSettingsDto;
+    config?: Record<string, unknown>;
     message?: string;
   };
-  if (!res.ok || !data.config) {
+  if (!res.ok || data.ok === false) {
     throw new Error(data.message || 'পেমেন্ট সেটিংস সংরক্ষণ করা যায়নি।');
   }
+
+  const credentialsChanged = Boolean(
+    payload.baseUrl !== undefined ||
+      payload.storeId !== undefined ||
+      payload.storeKey !== undefined ||
+      payload.webhookSecret !== undefined
+  );
+
+  let rawConfig = data.config ?? null;
+  let fsDoc = await readFirestorePaymentConfigDoc();
+
+  // If the remote Worker response omitted config or Store ID fields, immediately re-read settings from server
+  if (
+    !rawConfig ||
+    (payload.storeId &&
+      !rawConfig.storeId &&
+      !rawConfig.storeIdMasked &&
+      !rawConfig.storeIdSaved)
+  ) {
+    try {
+      const refreshed = await fetchAdminPaymentSettings();
+      return {
+        config: normalizeAdminPaymentSettingsDto(
+          refreshed.config as unknown as Record<string, unknown>,
+          fsDoc,
+          { storeId: payload.storeId, credentialsChanged }
+        ),
+        message: data.message || 'সংরক্ষিত হয়েছে।',
+      };
+    } catch {
+      // Fall back to normalizing what we already received
+    }
+  }
+
   return {
-    config: data.config,
+    config: normalizeAdminPaymentSettingsDto(rawConfig, fsDoc, {
+      storeId: payload.storeId,
+      credentialsChanged,
+    }),
     message: data.message || 'সংরক্ষিত হয়েছে।',
   };
 }
@@ -2062,16 +2337,38 @@ export async function testAdminPayVerifyConnection(): Promise<{
       httpStatus: number | null;
     };
   };
+  const resolvedMessage =
+    readFirstNonEmptyString(data.messageBn, data.message) ??
+    'সংযোগ পরীক্ষা ব্যর্থ হয়েছে।';
   if (!res.ok) {
-    throw new Error(data.messageBn || data.message || 'সংযোগ পরীক্ষা ব্যর্থ হয়েছে।');
+    throw new Error(resolvedMessage);
   }
   const ok = Boolean(data.ok);
+  const lastTestOk = ok
+    ? typeof data.lastTestOk === 'boolean'
+      ? data.lastTestOk
+      : true
+    : false;
+  const checksComplete = data.checks
+    ? data.checks.baseUrlOk &&
+      data.checks.storeIdSaved &&
+      data.checks.storeKeySaved &&
+      data.checks.webhookSecretSaved
+    : true;
+  const payverifyConnected =
+    ok && lastTestOk && checksComplete
+      ? typeof data.payverifyConnected === 'boolean'
+        ? data.payverifyConnected
+        : true
+      : false;
   return {
     ok,
-    lastTestOk: typeof data.lastTestOk === 'boolean' ? data.lastTestOk : ok,
+    lastTestOk,
     lastTestedAt: typeof data.lastTestedAt === 'string' ? data.lastTestedAt : null,
-    payverifyConnected: typeof data.payverifyConnected === 'boolean' ? data.payverifyConnected : ok,
-    messageBn: data.messageBn || 'সংযোগ পরীক্ষা সম্পন্ন হয়েছে।',
+    payverifyConnected,
+    messageBn:
+      readFirstNonEmptyString(data.messageBn, data.message) ??
+      (ok ? 'PayVerify সংযোগ ঠিক আছে।' : 'PayVerify সংযোগ পরীক্ষা ব্যর্থ হয়েছে।'),
     checks: data.checks,
   };
 }

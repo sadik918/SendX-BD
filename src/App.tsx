@@ -17,7 +17,6 @@ import { NotFoundPage } from './components/NotFoundPage';
 import { OfflineProvider } from './components/OfflineContext';
 import { PreferencesProvider, usePreferences } from './components/PreferencesContext';
 import { PublicClaimPaymentPage } from './components/PublicClaimPaymentPage';
-import { PublicPlanCheckoutPage } from './components/PublicPlanCheckoutPage';
 import { PublicRechargePage } from './components/PublicRechargePage';
 import { PublicStatusPage } from './components/PublicStatusPage';
 import { TenantSetupWizardPage } from './components/TenantSetupWizardPage';
@@ -514,6 +513,30 @@ function SendXApp({
     navigateTo,
   ]);
 
+  // Route legacy /checkout/:planId links straight into authenticated /login/plans?plan=... flow
+  useEffect(() => {
+    if (!authReady || tenantCtxLoading || tenantCtx?.notFoundSlug) return;
+    if (resolved.portal !== 'checkout' || !resolved.checkoutPlanId) return;
+    const planQuery = `?plan=${encodeURIComponent(resolved.checkoutPlanId)}`;
+    const plansTarget = buildTenantPrefixedPath(`/login/plans${planQuery}`, urlTenantSlug);
+    if (firebaseUser && userProfile) {
+      navigateTo(plansTarget, true);
+    } else {
+      sessionStorage.setItem(MERCHANT_NEXT_KEY, plansTarget);
+      navigateTo(buildTenantPrefixedPath(`/login${planQuery}`, urlTenantSlug), true);
+    }
+  }, [
+    authReady,
+    tenantCtxLoading,
+    tenantCtx?.notFoundSlug,
+    resolved.portal,
+    resolved.checkoutPlanId,
+    urlTenantSlug,
+    firebaseUser,
+    userProfile,
+    navigateTo,
+  ]);
+
   // Authenticated profile subscription (never clobber an already-bootstrapped profile with transient null)
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
@@ -649,11 +672,20 @@ function SendXApp({
             .catch(() => {});
 
           const savedNext = sessionStorage.getItem(MERCHANT_NEXT_KEY);
+          const urlPlan = new URLSearchParams(window.location.search).get('plan');
           if (savedNext) {
             sessionStorage.removeItem(MERCHANT_NEXT_KEY);
             if (isSafePortalRedirectPath(savedNext, 'merchant')) {
               navigateToRef.current(savedNext, true);
             }
+          } else if (urlPlan && urlPlan.trim()) {
+            navigateToRef.current(
+              buildTenantPrefixedPath(
+                `/login/plans?plan=${encodeURIComponent(urlPlan.trim())}`,
+                urlTenantSlug
+              ),
+              true
+            );
           } else if (window.location.search.includes('mode=')) {
             navigateToRef.current(buildTenantPrefixedPath('/login', urlTenantSlug), true);
           }
@@ -844,7 +876,7 @@ function SendXApp({
     totpChallengePortal,
   ]);
 
-  // Strip ?mode=login|register|reset when already verified in merchant dashboard
+  // Strip ?mode=login|register|reset when already verified in merchant dashboard (preserving any ?plan=)
   useEffect(() => {
     if (
       resolved.portal === 'merchant' &&
@@ -852,7 +884,18 @@ function SendXApp({
       portalSession?.merchantAllowed &&
       locationState.search.includes('mode=')
     ) {
-      navigateToRef.current(buildTenantPrefixedPath('/login', urlTenantSlug), true);
+      const urlPlan = new URLSearchParams(locationState.search).get('plan');
+      if (urlPlan && urlPlan.trim()) {
+        navigateToRef.current(
+          buildTenantPrefixedPath(
+            `/login/plans?plan=${encodeURIComponent(urlPlan.trim())}`,
+            urlTenantSlug
+          ),
+          true
+        );
+      } else {
+        navigateToRef.current(buildTenantPrefixedPath('/login', urlTenantSlug), true);
+      }
     }
   }, [
     resolved.portal,
@@ -1063,22 +1106,15 @@ function SendXApp({
       return <PublicRechargePage token={resolved.rechargeToken} maintenance={maintenance} />;
     }
 
-    // 1a-ii. Public Guest Plan Checkout (/checkout/:planId)
+    // 1a-ii. Legacy Checkout Route (/checkout/:planId) -> redirects cleanly into /login/plans?plan=<id>
     if (resolved.portal === 'checkout' && resolved.checkoutPlanId) {
       return (
-        <PublicPlanCheckoutPage
-          planId={resolved.checkoutPlanId}
-          plans={plans}
-          plansLoading={plansLoading}
-          initialReturnRef={resolved.paymentReturnRef}
-          onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
-          onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}
-          onOpenLogin={() => navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug))}
-          onCompleteToDashboard={(toastMsg) => {
-            if (toastMsg) showAuthToast('success', toastMsg);
-            navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
-          }}
-        />
+        <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-[#FAF6F0] text-[#5A6A65]">
+          <BrandWordmark size="lg" />
+          <p className="text-sm font-medium">
+            {tr('পেমেন্ট পেজে নিয়ে যাওয়া হচ্ছে...', 'Taking you to checkout...')}
+          </p>
+        </div>
       );
     }
 
@@ -1246,6 +1282,21 @@ function SendXApp({
 
     // 4. Dedicated Merchant Portal (/login and /login/*)
     if (resolved.portal === 'merchant') {
+      const pendingPlanParam = new URLSearchParams(locationState.search).get('plan');
+      const syncMerchantAuthModeUrl = (mode: 'login' | 'register' | 'reset') => {
+        const planQs =
+          pendingPlanParam && pendingPlanParam.trim()
+            ? `plan=${encodeURIComponent(pendingPlanParam.trim())}`
+            : '';
+        const target =
+          mode === 'register'
+            ? `/login?mode=register${planQs ? `&${planQs}` : ''}`
+            : mode === 'reset'
+              ? `/login?mode=reset${planQs ? `&${planQs}` : ''}`
+              : `/login${planQs ? `?${planQs}` : ''}`;
+        navigateTo(buildTenantPrefixedPath(target, urlTenantSlug), true);
+      };
+
       if (!firebaseUser) {
         return (
           <MerchantAuthPage
@@ -1254,6 +1305,7 @@ function SendXApp({
             externalError={merchantExternalError}
             registrationBlockedReason={registrationBlockedReason}
             publicSiteContent={publicSiteContent}
+            pendingPlanId={pendingPlanParam}
             onClearExternalError={() => setMerchantExternalError(null)}
             onRememberEmail={(em) => setRememberedMerchantEmail(em)}
             onNotifyToast={showAuthToast}
@@ -1262,15 +1314,7 @@ function SendXApp({
             }}
             onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
             onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}
-            onSyncModeUrl={(mode) => {
-              const target =
-                mode === 'register'
-                  ? '/login?mode=register'
-                  : mode === 'reset'
-                    ? '/login?mode=reset'
-                    : '/login';
-              navigateTo(buildTenantPrefixedPath(target, urlTenantSlug), true);
-            }}
+            onSyncModeUrl={syncMerchantAuthModeUrl}
           />
         );
       }
@@ -1307,6 +1351,12 @@ function SendXApp({
             onDismissLoginSecurityNotice={() => setLoginSecurityNotice(null)}
             initialTab={resolved.merchantTab}
             initialApiSubTab={resolved.merchantApiSubTab}
+            initialPlanId={
+              resolved.merchantTab === 'plans' ? pendingPlanParam : null
+            }
+            onClearInitialPlan={() => {
+              navigateTo(buildMerchantTabPath('plans', urlTenantSlug), true);
+            }}
             onNavigateTab={(tab: MerchantTabId) => {
               const next = buildMerchantTabPath(tab, urlTenantSlug);
               const search = resolved.paymentReturnRef ? locationState.search : '';
@@ -1335,6 +1385,7 @@ function SendXApp({
           externalError={fallbackRejectedError}
           registrationBlockedReason={registrationBlockedReason}
           publicSiteContent={publicSiteContent}
+          pendingPlanId={pendingPlanParam}
           onClearExternalError={() => setMerchantExternalError(null)}
           onRememberEmail={(em) => setRememberedMerchantEmail(em)}
           onNotifyToast={showAuthToast}
@@ -1343,15 +1394,7 @@ function SendXApp({
           }}
           onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
           onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}
-          onSyncModeUrl={(mode) => {
-            const target =
-              mode === 'register'
-                ? '/login?mode=register'
-                : mode === 'reset'
-                  ? '/login?mode=reset'
-                  : '/login';
-            navigateTo(buildTenantPrefixedPath(target, urlTenantSlug), true);
-          }}
+          onSyncModeUrl={syncMerchantAuthModeUrl}
         />
       );
     }
@@ -1376,14 +1419,13 @@ function SendXApp({
           }
         }}
         onSelectPlan={(planId) => {
+          const planQuery = `?plan=${encodeURIComponent(planId)}`;
+          const plansTarget = buildTenantPrefixedPath(`/login/plans${planQuery}`, urlTenantSlug);
           if (firebaseUser && userProfile) {
-            navigateTo(
-              buildTenantPrefixedPath(`/login/plans?plan=${encodeURIComponent(planId)}`, urlTenantSlug)
-            );
+            navigateTo(plansTarget);
           } else {
-            navigateTo(
-              buildTenantPrefixedPath(`/checkout/${encodeURIComponent(planId)}`, urlTenantSlug)
-            );
+            sessionStorage.setItem(MERCHANT_NEXT_KEY, plansTarget);
+            navigateTo(buildTenantPrefixedPath(`/login${planQuery}`, urlTenantSlug));
           }
         }}
         onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}

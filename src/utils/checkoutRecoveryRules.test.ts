@@ -2,13 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   CLAIM_WINDOW_MS,
+  MAX_APK_FILE_SIZE_BYTES,
+  buildApkStorageObjectPath,
   canUnlinkGoogleProvider,
   evaluateUnclaimedClaimEligibility,
+  formatApkFileSize,
   formatLinkedProvidersSummaryBn,
   isSameEmailCaseInsensitive,
   isValidTrxId,
   matchesBuyerContact,
   normalizeTrxId,
+  validateApkFileSelection,
   validateAppVersionPayload,
   validateEmailChangeInput,
   validateGuestCheckoutInput,
@@ -28,12 +32,20 @@ test('validateAppVersionPayload accepts valid semver + https APK URL', () => {
   assert.equal(res.data?.mandatory, true);
 });
 
-test('validateAppVersionPayload rejects http, localhost, invalid semver, and non-positive versionCode', () => {
+test('validateAppVersionPayload rejects http, blob:, localhost, invalid semver, and non-positive versionCode', () => {
   assert.equal(
     validateAppVersionPayload({
       latestVersion: '1.2.0',
       latestVersionCode: 12,
       apkUrl: 'http://downloads.sendxbd.com/app.apk',
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateAppVersionPayload({
+      latestVersion: '1.2.0',
+      latestVersionCode: 12,
+      apkUrl: 'blob:https://sendxbd.web.app/1234-5678',
     }).valid,
     false
   );
@@ -61,6 +73,36 @@ test('validateAppVersionPayload rejects http, localhost, invalid semver, and non
     }).valid,
     false
   );
+});
+
+test('APK upload helpers validate .apk extension, size limit, formatting, and safe storage path', () => {
+  assert.equal(
+    validateApkFileSelection({ name: 'sendx-gateway-v1.2.0.apk', size: 12_500_000 }).valid,
+    true
+  );
+  assert.equal(
+    validateApkFileSelection({ name: 'SendX.APK', size: 1024 }).valid,
+    true
+  );
+  assert.equal(
+    validateApkFileSelection({ name: 'archive.zip', size: 1024 }).valid,
+    false
+  );
+  assert.equal(
+    validateApkFileSelection({ name: 'empty.apk', size: 0 }).valid,
+    false
+  );
+  assert.equal(
+    validateApkFileSelection({ name: 'huge.apk', size: MAX_APK_FILE_SIZE_BYTES + 1 }).valid,
+    false
+  );
+
+  assert.equal(formatApkFileSize(512), '512 B');
+  assert.equal(formatApkFileSize(2048), '2.0 KB');
+  assert.equal(formatApkFileSize(10 * 1024 * 1024), '10.00 MB');
+
+  const path = buildApkStorageObjectPath('SendX Gateway (final).apk', '1.2.0', 1700000000000);
+  assert.match(path, /^app-releases\/v1\.2\.0-1700000000000-SendX-Gateway-final\.apk$/);
 });
 
 test('validateGuestCheckoutInput normalizes BD phone and validates email & planId', () => {

@@ -1,6 +1,19 @@
+import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import { apiFetch, getActiveUiLanguage } from '../config/apiConfig';
-import { getActiveAuthPortal, getPortalAuth, type AuthPortalScope } from '../lib/firebase';
+import {
+  adminAuth,
+  adminStorage,
+  getActiveAuthPortal,
+  getPortalAuth,
+  getPortalDb,
+  type AuthPortalScope,
+} from '../lib/firebase';
 import type { AppVersionConfigDto, UnclaimedPaymentItem } from '../types/models';
+import {
+  buildApkStorageObjectPath,
+  validateApkFileSelection,
+} from '../utils/checkoutRecoveryRules';
 import { getPortalSessionStorageKey } from '../utils/sessionIsolationRules';
 import { getTenantRequestHeaders } from './prompt13Service';
 
@@ -27,26 +40,200 @@ async function getBearerHeaders(
 }
 
 // =============================================================================
-// 1. Android App Update Settings
+// 1. Android App Update Settings & Firebase Storage APK Upload
 // =============================================================================
+
+function mapApkStorageUploadErrorBn(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  if (code === 'storage/canceled') {
+    return 'APK আপলোড বাতিল করা হয়েছে।';
+  }
+  if (code === 'storage/unauthorized' || code === 'storage/unauthenticated') {
+    return 'Firebase Storage-এ আপলোডের অনুমতি পাওয়া যায়নি। অনুগ্রহ করে Firebase Console থেকে Storage চালু ও storage.rules প্রকাশ করুন অথবা সরাসরি HTTPS লিংক ব্যবহার করুন।';
+  }
+  if (code === 'storage/bucket-not-found' || code === 'storage/project-not-found') {
+    return 'Firebase Storage বাকেট এখনও সক্রিয় নয়। Firebase Console থেকে Storage চালু করে আবার চেষ্টা করুন।';
+  }
+  if (code === 'storage/quota-exceeded') {
+    return 'Firebase Storage কোটা পূর্ণ হয়ে গেছে।';
+  }
+  if (code === 'storage/retry-limit-exceeded') {
+    return 'নেটওয়ার্ক সমস্যার কারণে APK আপলোড সম্পন্ন হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।';
+  }
+  if (err instanceof Error && err.message.trim()) {
+    return err.message;
+  }
+  return 'APK ফাইল আপলোড করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন অথবা সরাসরি HTTPS লিংক বসান।';
+}
+
+export async function uploadApkToFirebaseStorage(params: {
+  file: File;
+  version?: string;
+  onProgress?: (percent: number) => void;
+  onTaskReady?: (cancel: () => void) => void;
+}): Promise<{ downloadUrl: string; storagePath: string }> {
+  const check = validateApkFileSelection(params.file);
+  if (!check.valid) {
+    throw new Error(check.errorBn || 'সঠিক .apk ফাইল বেছে নিন।');
+  }
+
+  if (!adminAuth.currentUser) {
+    throw new Error('অ্যাডমিন সেশন পাওয়া যায়নি। পুনরায় লগইন করে চেষ্টা করুন।');
+  }
+
+  const storagePath = buildApkStorageObjectPath(params.file.name, params.version);
+  const storageRef = ref(adminStorage, storagePath);
+
+  return new Promise<{ downloadUrl: string; storagePath: string }>((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, params.file, {
+      contentType: 'application/vnd.android.package-archive',
+    });
+
+    params.onTaskReady?.(() => {
+      task.cancel();
+    });
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (snapshot.totalBytes > 0) {
+          const pct = Math.min(
+            100,
+            Math.max(0, Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100))
+          );
+          params.onProgress?.(pct);
+        }
+      },
+      (error) => {
+        reject(new Error(mapApkStorageUploadErrorBn(error)));
+      },
+      () => {
+        void (async () => {
+          try {
+            const downloadUrl = await getDownloadURL(task.snapshot.ref);
+            if (!downloadUrl || !downloadUrl.startsWith('https://') || downloadUrl.startsWith('blob:')) {
+              reject(new Error('স্থায়ী HTTPS ডাউনলোড লিংক তৈরি করা যায়নি।'));
+              return;
+            }
+            params.onProgress?.(100);
+            resolve({ downloadUrl, storagePath });
+          } catch (urlErr) {
+            reject(new Error(mapApkStorageUploadErrorBn(urlErr)));
+          }
+        })();
+      }
+    );
+  });
+}
+
+function isEndpointNotImplementedOnWorker(
+  status: number,
+  data?: { errorCode?: string; message?: string } | null
+): boolean {
+  if (status === 501 || status === 404) return true;
+  if (data?.errorCode === 'NOT_IMPLEMENTED_ON_WORKER') return true;
+  const msg = typeof data?.message === 'string' ? data.message : '';
+  return msg.includes('Worker-এ আসেনি') || msg.includes('ওয়ার্কারে আসেনি');
+}
+
+function normalizeAppVersionDto(raw: Partial<AppVersionConfigDto> & {
+  updatedAt?: { toDate?: () => Date } | string | null;
+}): AppVersionConfigDto {
+  const latestVersion =
+    typeof raw.latestVersion === 'string' ? raw.latestVersion.trim() : '';
+  const latestVersionCode = Number(raw.latestVersionCode || 0);
+  const apkUrl = typeof raw.apkUrl === 'string' ? raw.apkUrl.trim() : '';
+  const releaseNotesBn =
+    typeof raw.releaseNotesBn === 'string' ? raw.releaseNotesBn : '';
+  const mandatory = Boolean(raw.mandatory);
+  const configured =
+    typeof raw.configured === 'boolean'
+      ? raw.configured
+      : Boolean(latestVersion && latestVersionCode > 0 && apkUrl);
+
+  let updatedAtIso: string | null =
+    typeof raw.updatedAtIso === 'string' && raw.updatedAtIso.trim()
+      ? raw.updatedAtIso
+      : null;
+  if (!updatedAtIso && raw.updatedAt) {
+    if (typeof raw.updatedAt === 'string') {
+      updatedAtIso = raw.updatedAt;
+    } else if (typeof raw.updatedAt.toDate === 'function') {
+      const d = raw.updatedAt.toDate();
+      if (!Number.isNaN(d.getTime())) updatedAtIso = d.toISOString();
+    }
+  }
+
+  return {
+    configured,
+    latestVersion,
+    latestVersionCode: Number.isFinite(latestVersionCode) ? latestVersionCode : 0,
+    apkUrl,
+    releaseNotesBn,
+    mandatory,
+    updatedAtIso,
+    updatedByName: typeof raw.updatedByName === 'string' ? raw.updatedByName : null,
+  };
+}
+
+async function readAppVersionFromFirestore(): Promise<AppVersionConfigDto | null> {
+  try {
+    const snap = await getDoc(doc(getPortalDb(), 'settings', 'appVersion'));
+    if (!snap.exists()) return null;
+    return normalizeAppVersionDto(
+      snap.data() as Partial<AppVersionConfigDto> & { updatedAt?: { toDate?: () => Date } }
+    );
+  } catch {
+    return null;
+  }
+}
 
 export async function fetchAdminAppVersionApi(): Promise<AppVersionConfigDto> {
   const headers = await getBearerHeaders(false, 'admin');
   const res = await apiFetch('/api/admin/app-version', { method: 'GET', headers });
-  const data = (await res.json()) as AppVersionConfigDto & { ok?: boolean; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'অ্যাপ আপডেট তথ্য লোড করা যায়নি।');
-  }
-  return {
-    configured: Boolean(data.configured),
-    latestVersion: String(data.latestVersion || ''),
-    latestVersionCode: Number(data.latestVersionCode || 0),
-    apkUrl: String(data.apkUrl || ''),
-    releaseNotesBn: String(data.releaseNotesBn || ''),
-    mandatory: Boolean(data.mandatory),
-    updatedAtIso: data.updatedAtIso ?? null,
-    updatedByName: data.updatedByName ?? null,
+  const data = (await res.json()) as Partial<AppVersionConfigDto> & {
+    ok?: boolean;
+    errorCode?: string;
+    message?: string;
   };
+
+  if (res.ok && data.ok !== false) {
+    return normalizeAppVersionDto(data);
+  }
+
+  if (isEndpointNotImplementedOnWorker(res.status, data)) {
+    try {
+      const pubRes = await apiFetch('/api/public/app-version', { method: 'GET' });
+      const pubData = (await pubRes.json()) as Partial<AppVersionConfigDto> & {
+        ok?: boolean;
+      };
+      if (pubRes.ok && pubData.ok !== false) {
+        const pubDto = normalizeAppVersionDto(pubData);
+        if (pubDto.configured) return pubDto;
+      }
+    } catch {
+      // Fall through to Firestore settings/appVersion check
+    }
+
+    const fsDto = await readAppVersionFromFirestore();
+    if (fsDto) return fsDto;
+
+    return {
+      configured: false,
+      latestVersion: '',
+      latestVersionCode: 0,
+      apkUrl: '',
+      releaseNotesBn: '',
+      mandatory: false,
+      updatedAtIso: null,
+      updatedByName: null,
+    };
+  }
+
+  throw new Error(data.message || 'অ্যাপ আপডেট তথ্য লোড করা যায়নি।');
 }
 
 export async function saveAdminAppVersionApi(payload: {
@@ -62,21 +249,57 @@ export async function saveAdminAppVersionApi(payload: {
     headers,
     body: JSON.stringify(payload),
   });
-  const data = (await res.json()) as AppVersionConfigDto & { ok?: boolean; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'অ্যাপ আপডেট তথ্য সংরক্ষণ করা যায়নি।');
-  }
-  return {
-    configured: Boolean(data.configured),
-    latestVersion: String(data.latestVersion || ''),
-    latestVersionCode: Number(data.latestVersionCode || 0),
-    apkUrl: String(data.apkUrl || ''),
-    releaseNotesBn: String(data.releaseNotesBn || ''),
-    mandatory: Boolean(data.mandatory),
-    updatedAtIso: data.updatedAtIso ?? null,
-    updatedByName: data.updatedByName ?? null,
-    message: data.message || 'অ্যাপ আপডেট তথ্য সফলভাবে সংরক্ষণ করা হয়েছে।',
+  const data = (await res.json()) as Partial<AppVersionConfigDto> & {
+    ok?: boolean;
+    errorCode?: string;
+    message?: string;
   };
+
+  if (res.ok && data.ok !== false) {
+    const normalized = normalizeAppVersionDto({
+      configured: true,
+      latestVersion: data.latestVersion ?? payload.latestVersion,
+      latestVersionCode: data.latestVersionCode ?? payload.latestVersionCode,
+      apkUrl: data.apkUrl ?? payload.apkUrl,
+      releaseNotesBn: data.releaseNotesBn ?? payload.releaseNotesBn,
+      mandatory: data.mandatory ?? payload.mandatory,
+      updatedAtIso: data.updatedAtIso ?? new Date().toISOString(),
+      updatedByName: data.updatedByName ?? null,
+    });
+    return {
+      ...normalized,
+      message: data.message || 'অ্যাপ আপডেট তথ্য সফলভাবে সংরক্ষণ করা হয়েছে।',
+    };
+  }
+
+  if (isEndpointNotImplementedOnWorker(res.status, data)) {
+    const updatedByName =
+      adminAuth.currentUser?.displayName ||
+      adminAuth.currentUser?.email ||
+      'অ্যাডমিন';
+    await setDoc(doc(getPortalDb(), 'settings', 'appVersion'), {
+      latestVersion: payload.latestVersion,
+      latestVersionCode: payload.latestVersionCode,
+      apkUrl: payload.apkUrl,
+      releaseNotesBn: payload.releaseNotesBn,
+      mandatory: payload.mandatory,
+      updatedAt: serverTimestamp(),
+      updatedByName,
+    });
+    return {
+      configured: true,
+      latestVersion: payload.latestVersion,
+      latestVersionCode: payload.latestVersionCode,
+      apkUrl: payload.apkUrl,
+      releaseNotesBn: payload.releaseNotesBn,
+      mandatory: payload.mandatory,
+      updatedAtIso: new Date().toISOString(),
+      updatedByName,
+      message: 'অ্যাপ আপডেট তথ্য সফলভাবে সংরক্ষণ করা হয়েছে।',
+    };
+  }
+
+  throw new Error(data.message || 'অ্যাপ আপডেট তথ্য সংরক্ষণ করা যায়নি।');
 }
 
 // =============================================================================
@@ -110,7 +333,14 @@ export async function createGuestCheckoutApi(payload: {
     headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
     body: JSON.stringify(payload),
   });
-  const data = (await res.json()) as GuestCheckoutCreateResponse & { ok?: boolean; message?: string };
+  const data = (await res.json()) as GuestCheckoutCreateResponse & {
+    ok?: boolean;
+    errorCode?: string;
+    message?: string;
+  };
+  if (isEndpointNotImplementedOnWorker(res.status, data)) {
+    throw new Error('প্ল্যান কিনতে অনুগ্রহ করে আগে লগইন বা নতুন অ্যাকাউন্ট তৈরি করুন।');
+  }
   if (!res.ok || !data.ok) {
     throw new Error(data.message || 'চেকআউট তৈরি করা যায়নি।');
   }

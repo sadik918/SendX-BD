@@ -942,13 +942,16 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const [cfgData, pubData] = await Promise.all([
+      const secretDocId = actor.tenantId ? `tenant_${actor.tenantId}_payverify` : 'payverify';
+      const [cfgData, pubData, secretSnap] = await Promise.all([
         getTenantSettingDoc(db, actor.tenantId, 'paymentConfig'),
         getTenantSettingDoc(db, actor.tenantId, 'paymentPublic'),
+        getDoc(doc(db, 'serverSecrets', secretDocId)).catch(() => null),
       ]);
 
       const cfg = cfgData ?? {};
       const pub = pubData ?? {};
+      const sec = secretSnap && secretSnap.exists() ? secretSnap.data() : {};
       const baseOrigin = await resolveCanonicalBaseUrlForRequest(req, getBackendService);
       const isNonWorkerHost =
         !baseOrigin ||
@@ -960,8 +963,24 @@ export function registerPaymentAndApiRoutes(params: {
         actor.tenantId ? `?tenant=${encodeURIComponent(actor.tenantId)}` : ''
       }`;
 
-      const baseUrl = typeof cfg.baseUrl === 'string' ? cfg.baseUrl : '';
-      const storeIdMasked = typeof cfg.storeIdMasked === 'string' ? cfg.storeIdMasked : null;
+      const baseUrl =
+        typeof cfg.baseUrl === 'string' && cfg.baseUrl.trim()
+          ? cfg.baseUrl.trim()
+          : typeof sec.baseUrl === 'string'
+            ? sec.baseUrl.trim()
+            : '';
+      const rawStoreId =
+        typeof cfg.storeId === 'string' && cfg.storeId.trim()
+          ? cfg.storeId.trim()
+          : typeof sec.storeId === 'string' && sec.storeId.trim()
+            ? sec.storeId.trim()
+            : null;
+      const storeIdMasked =
+        typeof cfg.storeIdMasked === 'string' && cfg.storeIdMasked.trim()
+          ? cfg.storeIdMasked
+          : rawStoreId
+            ? maskSecretValue(rawStoreId)
+            : null;
       const storeKeyMasked = typeof cfg.storeKeyMasked === 'string' ? cfg.storeKeyMasked : null;
       const webhookSecretMasked =
         typeof cfg.webhookSecretMasked === 'string' ? cfg.webhookSecretMasked : null;
@@ -975,7 +994,7 @@ export function registerPaymentAndApiRoutes(params: {
 
       const payverifyConnected = isPayVerifyConnected({
         baseUrl,
-        storeIdSaved: Boolean(storeIdMasked),
+        storeIdSaved: Boolean(rawStoreId || storeIdMasked),
         storeKeySaved: Boolean(storeKeyMasked),
         webhookSecretSaved: Boolean(webhookSecretMasked),
         lastTestOk,
@@ -985,6 +1004,7 @@ export function registerPaymentAndApiRoutes(params: {
         ok: true,
         config: {
           baseUrl,
+          storeId: rawStoreId,
           storeIdMasked,
           storeIdSavedAt: toIsoSafe(cfg.storeIdSavedAt),
           storeKeyMasked,
@@ -1172,6 +1192,7 @@ export function registerPaymentAndApiRoutes(params: {
 
       const cfgPayload: Record<string, unknown> = {
         baseUrl: merged.baseUrl,
+        storeId: merged.storeId || null,
         storeIdMasked: merged.storeIdChanged
           ? maskSecretValue(merged.storeId)
           : prevCfg.storeIdMasked ?? (merged.storeId ? maskSecretValue(merged.storeId) : null),
@@ -1207,7 +1228,9 @@ export function registerPaymentAndApiRoutes(params: {
         minTopUpSms: finalMinTopUp,
         payverifyConfigured: allConfigured,
         payverifyConnected,
+        lastTestOk: nextLastTestOk,
         lastTestedAt: nextLastTestedAtIso,
+        lastTestMessageBn: nextLastTestMessageBn,
         updatedAt: serverTimestamp(),
       });
 
@@ -1233,6 +1256,10 @@ export function registerPaymentAndApiRoutes(params: {
         message: 'পেমেন্ট সেটিংস নিরাপদে সংরক্ষিত হয়েছে।',
         config: {
           baseUrl: fresh.baseUrl || '',
+          storeId:
+            typeof fresh.storeId === 'string' && fresh.storeId.trim()
+              ? fresh.storeId.trim()
+              : merged.storeId || null,
           storeIdMasked: fresh.storeIdMasked || null,
           storeIdSavedAt: toIsoSafe(fresh.storeIdSavedAt),
           storeKeyMasked: fresh.storeKeyMasked || null,
@@ -1321,7 +1348,9 @@ export function registerPaymentAndApiRoutes(params: {
                 : DEFAULT_MIN_TOPUP_SMS,
             payverifyConfigured: allConfigured,
             payverifyConnected: connected,
+            lastTestOk: ok,
             lastTestedAt: nowIso,
+            lastTestMessageBn: messageBn,
             updatedAt: serverTimestamp(),
           }).catch(() => {}),
         ]);

@@ -1,4 +1,4 @@
-import { auth } from '../lib/firebase';
+import { getActiveAuthPortal, getPortalAuth } from '../lib/firebase';
 import type {
   AdminAuditRecord,
   BrandingSettings,
@@ -51,14 +51,15 @@ export function getTenantRequestHeaders(): Record<string, string> {
 }
 
 async function getAuthHeaders(includeJson: boolean = true): Promise<Record<string, string>> {
-  const user = auth.currentUser;
+  const portal = getActiveAuthPortal();
+  const user = getPortalAuth(portal).currentUser;
   if (!user) throw new Error('লগইন সেশন পাওয়া যায়নি।');
   const token = await user.getIdToken();
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
     ...getTenantRequestHeaders(),
   };
-  const sid = getStoredSessionId();
+  const sid = getStoredSessionId(portal);
   if (sid) headers['x-sendx-session'] = sid;
   if (includeJson) headers['Content-Type'] = 'application/json';
   return headers;
@@ -193,7 +194,7 @@ export async function submitTenantSetupStepApi(
   planId?: string;
   message?: string;
 }> {
-  const user = auth.currentUser;
+  const user = getPortalAuth('admin').currentUser;
   if (!user) throw new Error('অনুগ্রহ করে প্রথমে লগইন বা সাইন-আপ করুন।');
   const idToken = await user.getIdToken();
   const res = await apiFetch(`/api/public/tenant-setup/${encodeURIComponent(token)}/step`, {

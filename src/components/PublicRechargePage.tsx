@@ -29,6 +29,7 @@ import { applyBrandCssVariables, useBrand } from './BrandContext';
 import { BrandWordmark } from './BrandWordmark';
 import { Modal } from './Modal';
 import { OfflineBanner, useOffline } from './OfflineContext';
+import { PaymentMethodBadges } from './PaymentMethodBadges';
 import { QuickThemeLangControls } from './PreferenceControls';
 import { usePreferences } from './PreferencesContext';
 
@@ -259,8 +260,11 @@ export function PublicRechargePage({ token, maintenance = null }: PublicRecharge
                   </div>
                 </div>
               </div>
-              <div className="text-xs text-[#5A6A65]">
-                PayVerify পেমেন্ট যাচাইয়ের পর SMS স্বয়ংক্রিয়ভাবে যুক্ত হবে
+              <div className="space-y-1.5 text-left sm:text-right">
+                <PaymentMethodBadges compact />
+                <div className="text-xs text-[#5A6A65]">
+                  অনলাইন পেমেন্ট যাচাইয়ের পর SMS স্বয়ংক্রিয়ভাবে যুক্ত হবে
+                </div>
               </div>
             </div>
 
@@ -362,7 +366,7 @@ export function PublicRechargePage({ token, maintenance = null }: PublicRecharge
                             : 'bg-[#FAF6F0] brand-text border border-[var(--brand-primary)]/25 hover:bg-[var(--brand-soft)]'
                         }`}
                       >
-                        {busy ? 'অপেক্ষা করুন...' : 'PayVerify দিয়ে রিচার্জ করুন'}
+                        {busy ? 'অপেক্ষা করুন...' : 'পেমেন্ট করুন'}
                       </button>
                     </div>
                   );
@@ -460,7 +464,7 @@ export function PublicRechargePage({ token, maintenance = null }: PublicRecharge
               <div className="rounded-xl brand-soft-bg border border-[var(--brand-primary)]/20 p-4 flex items-start gap-2.5 text-sm text-[#122622]">
                 <Info className="w-5 h-5 brand-text shrink-0 mt-0.5" />
                 <p className="leading-relaxed">
-                  নিচের বাটনে ক্লিক করে ৩০ মিনিটের মধ্যে PayVerify-তে পেমেন্ট সম্পন্ন করুন।
+                  নিচের বাটনে ক্লিক করে ৩০ মিনিটের মধ্যে অনলাইন পেমেন্ট সম্পন্ন করুন।
                 </p>
               </div>
             )}
@@ -480,7 +484,7 @@ export function PublicRechargePage({ token, maintenance = null }: PublicRecharge
                   rel="noopener noreferrer"
                   className="min-h-[44px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2"
                 >
-                  PayVerify-তে পেমেন্ট করুন
+                  পেমেন্ট পেজে যান
                   <ExternalLink className="w-4 h-4" />
                 </a>
               )}

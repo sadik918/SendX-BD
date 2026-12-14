@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Ban,
   CheckCircle2,
   Download,
@@ -32,6 +33,7 @@ import {
 } from '../../utils/prompt05Rules';
 import { formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import { usePreferences } from '../PreferencesContext';
 
 interface CustomerContactsProps {
   uid: string;
@@ -52,6 +54,7 @@ function downloadTextFile(filename: string, content: string, mimeType: string) {
 }
 
 export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProps) {
+  const { language, tr } = usePreferences();
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedGroupFilter, setSelectedGroupFilter] = useState<string>('all');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -65,6 +68,12 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
   const [cOptedOut, setCOptedOut] = useState(false);
   const [savingContact, setSavingContact] = useState(false);
 
+  // Delete Confirmations
+  const [deleteContactTarget, setDeleteContactTarget] = useState<ContactRecord | null>(null);
+  const [deletingContact, setDeletingContact] = useState(false);
+  const [deleteGroupTarget, setDeleteGroupTarget] = useState<ContactGroupRecord | null>(null);
+  const [deletingGroup, setDeletingGroup] = useState(false);
+
   // Group Manager Modal
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
@@ -77,6 +86,13 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
   const [csvRawText, setCsvRawText] = useState('');
   const [importGroupIds, setImportGroupIds] = useState<string[]>([]);
   const [importingCsv, setImportingCsv] = useState(false);
+
+  // Auto-clear success banners so they never linger stale after subsequent actions
+  useEffect(() => {
+    if (!feedback || feedback.type !== 'ok') return;
+    const t = window.setTimeout(() => setFeedback(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [feedback]);
 
   const groupMap = useMemo(() => new Map(groups.map((g) => [g.id, g.name])), [groups]);
 
@@ -114,6 +130,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
   }, [csvRawText, contacts]);
 
   const openAddContactModal = () => {
+    setFeedback(null);
     setEditingContact(null);
     setCName('');
     setCPhone('');
@@ -127,6 +144,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
   };
 
   const openEditContactModal = (c: ContactRecord) => {
+    setFeedback(null);
     setEditingContact(c);
     setCName(c.name);
     setCPhone(c.phone);
@@ -141,7 +159,13 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
 
     const norm = normalizeContactPhone(cPhone);
     if (!norm.valid) {
-      setFeedback({ type: 'err', text: 'সঠিক ১১ সংখ্যার বাংলাদেশী মোবাইল নম্বর দিন (01XXXXXXXXX)।' });
+      setFeedback({
+        type: 'err',
+        text: tr(
+          'সঠিক ১১ সংখ্যার বাংলাদেশী মোবাইল নম্বর দিন (01XXXXXXXXX)।',
+          'Enter a valid 11-digit Bangladesh mobile number (01XXXXXXXXX).'
+        ),
+      });
       return;
     }
 
@@ -149,7 +173,10 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
     if (dup.duplicate) {
       setFeedback({
         type: 'err',
-        text: `এই নম্বরটি ইতিমধ্যেই "${dup.existingContact?.name}" নামে সংরক্ষিত আছে।`,
+        text: tr(
+          `এই নম্বরটি ইতিমধ্যেই "${dup.existingContact?.name}" নামে সংরক্ষিত আছে।`,
+          `This number is already saved under "${dup.existingContact?.name}".`
+        ),
       });
       return;
     }
@@ -163,7 +190,10 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
           groupIds: cGroupIds,
           optedOut: cOptedOut,
         });
-        setFeedback({ type: 'ok', text: 'কনট্যাক্ট তথ্য আপডেট হয়েছে।' });
+        setFeedback({
+          type: 'ok',
+          text: tr('কনট্যাক্ট তথ্য আপডেট হয়েছে।', 'Contact updated.'),
+        });
       } else {
         await createContact(uid, {
           name: cName,
@@ -171,39 +201,71 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
           groupIds: cGroupIds,
           optedOut: cOptedOut,
         });
-        setFeedback({ type: 'ok', text: 'নতুন কনট্যাক্ট সংরক্ষিত হয়েছে।' });
+        setFeedback({
+          type: 'ok',
+          text: tr('নতুন কনট্যাক্ট সংরক্ষিত হয়েছে।', 'New contact saved.'),
+        });
       }
       setContactModalOpen(false);
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'কনট্যাক্ট সংরক্ষণ করা যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('কনট্যাক্ট সংরক্ষণ করা যায়নি।', 'Could not save contact.'),
       });
     } finally {
       setSavingContact(false);
     }
   };
 
-  const handleDeleteContact = async (c: ContactRecord) => {
+  const handleConfirmDeleteContact = async () => {
+    if (!deleteContactTarget) return;
+    setDeletingContact(true);
+    setFeedback(null);
     try {
-      await deleteContact(c.id);
-      setFeedback({ type: 'ok', text: `${c.name} কনট্যাক্ট তালিকা থেকে মুছে ফেলা হয়েছে।` });
+      const removedName = deleteContactTarget.name;
+      await deleteContact(deleteContactTarget.id);
+      setDeleteContactTarget(null);
+      setFeedback({
+        type: 'ok',
+        text: tr(
+          `"${removedName}" কনট্যাক্ট তালিকা থেকে মুছে ফেলা হয়েছে।`,
+          `Contact "${removedName}" deleted.`
+        ),
+      });
     } catch {
-      setFeedback({ type: 'err', text: 'কনট্যাক্ট মুছে ফেলা যায়নি।' });
+      setFeedback({
+        type: 'err',
+        text: tr('কনট্যাক্ট মুছে ফেলা যায়নি।', 'Could not delete contact.'),
+      });
+    } finally {
+      setDeletingContact(false);
     }
   };
 
   const handleToggleOptOut = async (c: ContactRecord) => {
+    setFeedback(null);
     try {
       await toggleContactOptOut(c.id, !c.optedOut);
       setFeedback({
         type: 'ok',
         text: !c.optedOut
-          ? `${c.name}-কে "SMS পাঠাবেন না" তালিকায় যুক্ত করা হয়েছে।`
-          : `${c.name} পুনরায় ক্যাম্পেইন SMS পাবেন।`,
+          ? tr(
+              `${c.name}-কে "SMS পাঠাবেন না" তালিকায় যুক্ত করা হয়েছে।`,
+              `${c.name} added to the opt-out list.`
+            )
+          : tr(
+              `${c.name} পুনরায় ক্যাম্পেইন SMS পাবেন।`,
+              `${c.name} re-enabled for campaign SMS.`
+            ),
       });
     } catch {
-      setFeedback({ type: 'err', text: 'অবস্থা পরিবর্তন করা যায়নি।' });
+      setFeedback({
+        type: 'err',
+        text: tr('অবস্থা পরিবর্তন করা যায়নি।', 'Could not update status.'),
+      });
     }
   };
 
@@ -211,14 +273,21 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
     e.preventDefault();
     if (!newGroupName.trim()) return;
     setSavingGroup(true);
+    setFeedback(null);
     try {
       await createContactGroup(uid, newGroupName);
       setNewGroupName('');
-      setFeedback({ type: 'ok', text: 'নতুন গ্রুপ তৈরি হয়েছে।' });
+      setFeedback({
+        type: 'ok',
+        text: tr('নতুন গ্রুপ তৈরি হয়েছে।', 'New group created.'),
+      });
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'গ্রুপ তৈরি করা যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('গ্রুপ তৈরি করা যায়নি।', 'Could not create group.'),
       });
     } finally {
       setSavingGroup(false);
@@ -228,23 +297,49 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
   const handleRenameGroup = async (groupId: string) => {
     if (!editingGroupName.trim()) return;
     setSavingGroup(true);
+    setFeedback(null);
     try {
       await renameContactGroup(groupId, editingGroupName);
       setEditingGroupId(null);
       setEditingGroupName('');
+      setFeedback({
+        type: 'ok',
+        text: tr('গ্রুপের নাম আপডেট হয়েছে।', 'Group renamed.'),
+      });
     } catch {
-      setFeedback({ type: 'err', text: 'গ্রুপের নাম পরিবর্তন করা যায়নি।' });
+      setFeedback({
+        type: 'err',
+        text: tr('গ্রুপের নাম পরিবর্তন করা যায়নি।', 'Could not rename group.'),
+      });
     } finally {
       setSavingGroup(false);
     }
   };
 
-  const handleDeleteGroup = async (groupId: string) => {
+  const handleConfirmDeleteGroup = async () => {
+    if (!deleteGroupTarget) return;
+    setDeletingGroup(true);
+    setFeedback(null);
     try {
-      await deleteContactGroup(groupId);
-      if (selectedGroupFilter === groupId) setSelectedGroupFilter('all');
+      const removedGroupName = deleteGroupTarget.name;
+      const removedId = deleteGroupTarget.id;
+      await deleteContactGroup(removedId);
+      if (selectedGroupFilter === removedId) setSelectedGroupFilter('all');
+      setDeleteGroupTarget(null);
+      setFeedback({
+        type: 'ok',
+        text: tr(
+          `"${removedGroupName}" গ্রুপ মুছে ফেলা হয়েছে।`,
+          `Group "${removedGroupName}" deleted.`
+        ),
+      });
     } catch {
-      setFeedback({ type: 'err', text: 'গ্রুপ মুছে ফেলা যায়নি।' });
+      setFeedback({
+        type: 'err',
+        text: tr('গ্রুপ মুছে ফেলা যায়নি।', 'Could not delete group.'),
+      });
+    } finally {
+      setDeletingGroup(false);
     }
   };
 
@@ -263,6 +358,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
   const handleConfirmCsvImport = async () => {
     if (!csvPreview || csvPreview.validRows.length === 0) return;
     setImportingCsv(true);
+    setFeedback(null);
     try {
       const count = await batchImportContacts(
         uid,
@@ -277,16 +373,23 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
       setImportGroupIds([]);
       setFeedback({
         type: 'ok',
-        text: `${formatNumber(count)}টি নতুন কনট্যাক্ট সফলভাবে ইমপোর্ট হয়েছে।`,
+        text: tr(
+          `${formatNumber(count)}টি নতুন কনট্যাক্ট সফলভাবে ইমপোর্ট হয়েছে।`,
+          `${formatNumber(count)} new contact(s) imported successfully.`
+        ),
       });
     } catch {
-      setFeedback({ type: 'err', text: 'CSV ইমপোর্ট করতে সমস্যা হয়েছে।' });
+      setFeedback({
+        type: 'err',
+        text: tr('CSV ইমপোর্ট করতে সমস্যা হয়েছে।', 'Could not import CSV.'),
+      });
     } finally {
       setImportingCsv(false);
     }
   };
 
   const handleExportCsv = () => {
+    setFeedback(null);
     const csv = exportContactsToCsv(contacts, groups);
     downloadTextFile('sendx-contacts.csv', csv, 'text/csv;charset=utf-8');
   };
@@ -294,25 +397,33 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">কনট্যাক্ট তালিকা</h1>
+        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
+          {tr('কনট্যাক্ট তালিকা', 'Contacts')}
+        </h1>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => setGroupModalOpen(true)}
+            onClick={() => {
+              setFeedback(null);
+              setGroupModalOpen(true);
+            }}
             className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#DFD8CC] bg-white text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
           >
             <FolderPlus className="w-4 h-4 brand-text" />
-            গ্রুপ ({formatNumber(groups.length)})
+            {tr('গ্রুপ', 'Groups')} ({formatNumber(groups.length)})
           </button>
 
           <button
             type="button"
-            onClick={() => setImportModalOpen(true)}
+            onClick={() => {
+              setFeedback(null);
+              setImportModalOpen(true);
+            }}
             className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#DFD8CC] bg-white text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
           >
             <Upload className="w-4 h-4 brand-text" />
-            CSV ইমপোর্ট
+            {tr('CSV ইমপোর্ট', 'Import CSV')}
           </button>
 
           {contacts.length > 0 && (
@@ -322,7 +433,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
               className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#DFD8CC] bg-white text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Download className="w-4 h-4 brand-text" />
-              CSV ডাউনলোড
+              {tr('CSV ডাউনলোড', 'Export CSV')}
             </button>
           )}
 
@@ -332,7 +443,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
             className="min-h-[42px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
           >
             <UserPlus className="w-4 h-4" />
-            কনট্যাক্ট যোগ করুন
+            {tr('কনট্যাক্ট যোগ করুন', 'Add Contact')}
           </button>
         </div>
       </div>
@@ -357,8 +468,11 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
           <input
             type="text"
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="নাম অথবা মোবাইল নম্বর দিয়ে খুঁজুন..."
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              if (feedback) setFeedback(null);
+            }}
+            placeholder={tr('নাম অথবা মোবাইল নম্বর দিয়ে খুঁজুন...', 'Search by name or mobile number...')}
             className="w-full min-h-[44px] pl-10 pr-4 py-2 rounded-xl border border-[#DFD8CC] bg-[#FAF6F0]/50 text-sm focus:outline-none focus:ring-2 focus:ring-[#0E6B5C]"
           />
         </div>
@@ -366,41 +480,50 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => setSelectedGroupFilter('all')}
+            onClick={() => {
+              setSelectedGroupFilter('all');
+              if (feedback) setFeedback(null);
+            }}
             className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer ${
               selectedGroupFilter === 'all'
                 ? 'brand-bg text-white'
                 : 'bg-[#FAF6F0] text-[#44544F] hover:bg-[#EFEAE0]'
             }`}
           >
-            সব কনট্যাক্ট ({formatNumber(contacts.length)})
+            {tr('সব কনট্যাক্ট', 'All Contacts')} ({formatNumber(contacts.length)})
           </button>
 
           {groups.map((g) => (
             <button
               key={g.id}
               type="button"
-              onClick={() => setSelectedGroupFilter(g.id)}
+              onClick={() => {
+                setSelectedGroupFilter(g.id);
+                if (feedback) setFeedback(null);
+              }}
               className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer ${
                 selectedGroupFilter === g.id
                   ? 'brand-bg text-white'
                   : 'bg-[#FAF6F0] text-[#44544F] hover:bg-[#EFEAE0]'
               }`}
             >
-              {g.name} ({formatNumber(groupCountMap.get(g.id) || 0)})
+              <span data-no-translate="true">{g.name}</span> ({formatNumber(groupCountMap.get(g.id) || 0)})
             </button>
           ))}
 
           <button
             type="button"
-            onClick={() => setSelectedGroupFilter('opted_out')}
+            onClick={() => {
+              setSelectedGroupFilter('opted_out');
+              if (feedback) setFeedback(null);
+            }}
             className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer ${
               selectedGroupFilter === 'opted_out'
                 ? 'bg-[#9B1C1C] text-white'
                 : 'bg-[#FDF2F2] text-[#9B1C1C] hover:bg-[#FCE6E6]'
             }`}
           >
-            SMS পাঠাবেন না ({formatNumber(optedOutCount)})
+            {tr('SMS পাঠাবেন না', 'Opted Out')} ({formatNumber(optedOutCount)})
           </button>
         </div>
       </div>
@@ -410,10 +533,15 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
         <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-2">
           <Users className="w-8 h-8 text-[#5A6A65] mx-auto" />
           <p className="text-base font-semibold text-[#122622]">
-            {contacts.length === 0 ? 'এখনও কোনো কনট্যাক্ট সংরক্ষিত নেই' : 'এই ফিল্টারে কোনো কনট্যাক্ট পাওয়া যায়নি'}
+            {contacts.length === 0
+              ? tr('এখনও কোনো কনট্যাক্ট সংরক্ষিত নেই', 'No contacts saved yet')
+              : tr('এই ফিল্টারে কোনো কনট্যাক্ট পাওয়া যায়নি', 'No contacts match this filter')}
           </p>
           <p className="text-sm text-[#5A6A65]">
-            হাতে লিখে কনট্যাক্ট যোগ করুন অথবা একসাথে CSV ফাইল ইমপোর্ট করুন।
+            {tr(
+              'হাতে লিখে কনট্যাক্ট যোগ করুন অথবা একসাথে CSV ফাইল ইমপোর্ট করুন।',
+              'Add contacts manually or import them in bulk from a CSV file.'
+            )}
           </p>
         </div>
       ) : (
@@ -424,7 +552,9 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
               <div key={c.id} className="card-surface p-4 border border-[#ECE5DA] space-y-3">
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-base font-bold text-[#122622]">{c.name}</div>
+                    <div className="text-base font-bold text-[#122622]" data-no-translate="true">
+                      {c.name}
+                    </div>
                     <div className="font-mono text-sm text-[#4E5E59] tabular-nums">{c.phone}</div>
                   </div>
                   <button
@@ -439,31 +569,23 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                     {c.optedOut ? (
                       <>
                         <Ban className="w-3 h-3" />
-                        SMS পাঠাবেন না
+                        {tr('SMS পাঠাবেন না', 'Opted Out')}
                       </>
                     ) : (
                       <>
                         <CheckCircle2 className="w-3 h-3" />
-                        সক্রিয়
+                        {tr('সক্রিয়', 'Active')}
                       </>
                     )}
                   </button>
                 </div>
 
                 {c.groupIds?.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {c.groupIds.map((gid) => {
-                      const gName = groupMap.get(gid);
-                      if (!gName) return null;
-                      return (
-                        <span
-                          key={gid}
-                          className="px-2 py-0.5 rounded-md bg-[#FAF6F0] border border-[#E8E2D9] text-xs text-[#44544F]"
-                        >
-                          {gName}
-                        </span>
-                      );
-                    })}
+                  <div className="text-xs text-[#44544F]">
+                    {c.groupIds
+                      .map((gid) => groupMap.get(gid))
+                      .filter(Boolean)
+                      .join(' · ')}
                   </div>
                 )}
 
@@ -474,15 +596,18 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                     className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#E5DED3] text-xs font-semibold text-[#122622] inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Edit3 className="w-3.5 h-3.5" />
-                    সম্পাদনা
+                    {tr('সম্পাদনা', 'Edit')}
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handleDeleteContact(c)}
+                    onClick={() => {
+                      setFeedback(null);
+                      setDeleteContactTarget(c);
+                    }}
                     className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#F5C6C6] text-xs font-semibold text-[#9B1C1C] inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    মুছুন
+                    {tr('মুছুন', 'Delete')}
                   </button>
                 </div>
               </div>
@@ -495,80 +620,74 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
               <table className="w-full text-left text-sm">
                 <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
                   <tr>
-                    <th className="px-4 py-3 font-semibold">নাম</th>
-                    <th className="px-4 py-3 font-semibold">মোবাইল নম্বর</th>
-                    <th className="px-4 py-3 font-semibold">গ্রুপ</th>
-                    <th className="px-4 py-3 font-semibold">অবস্থা</th>
-                    <th className="px-4 py-3 font-semibold text-right">পদক্ষেপ</th>
+                    <th className="px-4 py-3 font-semibold">{tr('নাম', 'Name')}</th>
+                    <th className="px-4 py-3 font-semibold">{tr('মোবাইল নম্বর', 'Mobile Number')}</th>
+                    <th className="px-4 py-3 font-semibold">{tr('গ্রুপ', 'Groups')}</th>
+                    <th className="px-4 py-3 font-semibold">{tr('অবস্থা', 'Status')}</th>
+                    <th className="px-4 py-3 font-semibold text-right">{tr('পদক্ষেপ', 'Actions')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F0EAE1]">
-                  {filteredContacts.map((c) => (
-                    <tr key={c.id} className="hover:bg-[#FAF6F0]/50">
-                      <td className="px-4 py-3 font-semibold text-[#122622]">{c.name}</td>
-                      <td className="px-4 py-3 font-mono tabular-nums text-[#2A3A35]">{c.phone}</td>
-                      <td className="px-4 py-3">
-                        <div className="flex flex-wrap gap-1.5">
-                          {(c.groupIds || []).map((gid) => {
-                            const gName = groupMap.get(gid);
-                            if (!gName) return null;
-                            return (
-                              <span
-                                key={gid}
-                                className="px-2 py-0.5 rounded-md bg-[#FAF6F0] border border-[#E8E2D9] text-xs text-[#44544F]"
-                              >
-                                {gName}
-                              </span>
-                            );
-                          })}
-                          {(!c.groupIds || c.groupIds.length === 0) && (
-                            <span className="text-xs text-[#8A9792]">—</span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3">
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleOptOut(c)}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer ${
-                            c.optedOut
-                              ? 'bg-[#FDF2F2] text-[#9B1C1C] border border-[#F5C6C6]'
-                              : 'bg-[#EEF6F4] text-[#0E6B5C] border border-[#C6E2DC]'
-                          }`}
-                        >
-                          {c.optedOut ? (
-                            <>
-                              <Ban className="w-3.5 h-3.5" />
-                              SMS পাঠাবেন না
-                            </>
-                          ) : (
-                            <>
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              সক্রিয়
-                            </>
-                          )}
-                        </button>
-                      </td>
-                      <td className="px-4 py-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-2">
+                  {filteredContacts.map((c) => {
+                    const groupNames = (c.groupIds || [])
+                      .map((gid) => groupMap.get(gid))
+                      .filter(Boolean) as string[];
+                    return (
+                      <tr key={c.id} className="hover:bg-[#FAF6F0]/50">
+                        <td className="px-4 py-3 font-semibold text-[#122622]" data-no-translate="true">
+                          {c.name}
+                        </td>
+                        <td className="px-4 py-3 font-mono tabular-nums text-[#2A3A35]">{c.phone}</td>
+                        <td className="px-4 py-3 text-xs text-[#44544F]" data-no-translate="true">
+                          {groupNames.length > 0 ? groupNames.join(' · ') : '—'}
+                        </td>
+                        <td className="px-4 py-3">
                           <button
                             type="button"
-                            onClick={() => openEditContactModal(c)}
-                            className="min-h-[34px] px-2.5 py-1 rounded-lg border border-[#E5DED3] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] cursor-pointer"
+                            onClick={() => void handleToggleOptOut(c)}
+                            className={`px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer ${
+                              c.optedOut
+                                ? 'bg-[#FDF2F2] text-[#9B1C1C] border border-[#F5C6C6]'
+                                : 'bg-[#EEF6F4] text-[#0E6B5C] border border-[#C6E2DC]'
+                            }`}
                           >
-                            সম্পাদনা
+                            {c.optedOut ? (
+                              <>
+                                <Ban className="w-3.5 h-3.5" />
+                                {tr('SMS পাঠাবেন না', 'Opted Out')}
+                              </>
+                            ) : (
+                              <>
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                {tr('সক্রিয়', 'Active')}
+                              </>
+                            )}
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteContact(c)}
-                            className="min-h-[34px] px-2.5 py-1 rounded-lg border border-[#F5C6C6] text-xs font-semibold text-[#9B1C1C] hover:bg-[#FDF2F2] cursor-pointer"
-                          >
-                            মুছুন
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => openEditContactModal(c)}
+                              className="min-h-[34px] px-2.5 py-1 rounded-lg border border-[#E5DED3] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] cursor-pointer"
+                            >
+                              {tr('সম্পাদনা', 'Edit')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFeedback(null);
+                                setDeleteContactTarget(c);
+                              }}
+                              className="min-h-[34px] px-2.5 py-1 rounded-lg border border-[#F5C6C6] text-xs font-semibold text-[#9B1C1C] hover:bg-[#FDF2F2] cursor-pointer"
+                            >
+                              {tr('মুছুন', 'Delete')}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -579,25 +698,33 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
       {/* Add / Edit Contact Modal */}
       <Modal
         open={contactModalOpen}
-        title={editingContact ? 'কনট্যাক্ট সম্পাদনা' : 'নতুন কনট্যাক্ট যোগ করুন'}
-        onClose={() => setContactModalOpen(false)}
+        title={
+          editingContact
+            ? tr('কনট্যাক্ট সম্পাদনা', 'Edit Contact')
+            : tr('নতুন কনট্যাক্ট যোগ করুন', 'Add New Contact')
+        }
+        onClose={() => !savingContact && setContactModalOpen(false)}
       >
         <form onSubmit={(e) => void handleSaveContact(e)} className="space-y-4">
           <div className="space-y-1.5">
-            <label className="block text-sm font-semibold text-[#122622]">নাম</label>
+            <label className="block text-sm font-semibold text-[#122622]">
+              {tr('নাম', 'Name')}
+            </label>
             <input
               type="text"
               value={cName}
               onChange={(e) => setCName(e.target.value)}
               required
               maxLength={80}
-              placeholder="উদা: রহিম উদ্দিন"
+              placeholder={tr('উদা: রহিম উদ্দিন', 'e.g. Rahim Uddin')}
               className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#DFD8CC] text-sm focus:outline-none focus:ring-2 focus:ring-[#0E6B5C]"
             />
           </div>
 
           <div className="space-y-1.5">
-            <label className="block text-sm font-semibold text-[#122622]">মোবাইল নম্বর</label>
+            <label className="block text-sm font-semibold text-[#122622]">
+              {tr('মোবাইল নম্বর', 'Mobile Number')}
+            </label>
             <input
               type="tel"
               value={cPhone}
@@ -610,7 +737,9 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
 
           {groups.length > 0 && (
             <div className="space-y-1.5">
-              <label className="block text-sm font-semibold text-[#122622]">গ্রুপ (ঐচ্ছিক)</label>
+              <label className="block text-sm font-semibold text-[#122622]">
+                {tr('গ্রুপ (ঐচ্ছিক)', 'Groups (Optional)')}
+              </label>
               <div className="flex flex-wrap gap-2">
                 {groups.map((g) => {
                   const checked = cGroupIds.includes(g.id);
@@ -629,7 +758,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                           : 'bg-[#FAF6F0] text-[#44544F] border-[#DFD8CC]'
                       }`}
                     >
-                      {g.name}
+                      <span data-no-translate="true">{g.name}</span>
                     </button>
                   );
                 })}
@@ -645,33 +774,121 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
               className="w-4 h-4 accent-[#9B1C1C]"
             />
             <span className="text-sm font-semibold text-[#9B1C1C]">
-              SMS পাঠাবেন না (ক্যাম্পেইন থেকে স্বয়ংক্রিয়ভাবে বাদ থাকবে)
+              {tr(
+                'SMS পাঠাবেন না (ক্যাম্পেইন থেকে স্বয়ংক্রিয়ভাবে বাদ থাকবে)',
+                'Opt out (automatically excluded from campaigns)'
+              )}
             </span>
           </label>
 
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
+              disabled={savingContact}
               onClick={() => setContactModalOpen(false)}
               className="min-h-[42px] px-4 py-2 rounded-xl border border-[#DFD8CC] text-sm font-semibold text-[#5A6A65] cursor-pointer"
             >
-              বাতিল
+              {tr('বাতিল', 'Cancel')}
             </button>
             <button
               type="submit"
               disabled={savingContact}
               className="min-h-[42px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
             >
-              {savingContact ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
+              {savingContact ? tr('সংরক্ষণ হচ্ছে...', 'Saving...') : tr('সংরক্ষণ করুন', 'Save')}
             </button>
           </div>
         </form>
       </Modal>
 
+      {/* Delete Contact Confirmation Modal */}
+      <Modal
+        open={Boolean(deleteContactTarget)}
+        title={tr('কনট্যাক্ট মুছে ফেলবেন?', 'Delete Contact?')}
+        onClose={() => !deletingContact && setDeleteContactTarget(null)}
+      >
+        {deleteContactTarget && (
+          <div className="space-y-5">
+            <div className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] p-4 flex items-start gap-3 text-sm text-[#9B1C1C]">
+              <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+              <p className="leading-relaxed">
+                {tr(
+                  `আপনি কি নিশ্চিতভাবে "${deleteContactTarget.name}" (${deleteContactTarget.phone}) কনট্যাক্টটি মুছে ফেলতে চান?`,
+                  `Are you sure you want to delete contact "${deleteContactTarget.name}" (${deleteContactTarget.phone})?`
+                )}
+              </p>
+            </div>
+            <div className="flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingContact}
+                onClick={() => setDeleteContactTarget(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#DFD8CC] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              >
+                {tr('বাতিল', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={deletingContact}
+                onClick={() => void handleConfirmDeleteContact()}
+                data-testid="confirm-delete-contact-btn"
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#B42318] text-white text-sm font-semibold hover:bg-[#912018] disabled:opacity-60 cursor-pointer"
+              >
+                {deletingContact
+                  ? tr('মুছে ফেলা হচ্ছে...', 'Deleting...')
+                  : tr('হ্যাঁ, মুছুন', 'Yes, Delete')}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Delete Group Confirmation Modal */}
+      <Modal
+        open={Boolean(deleteGroupTarget)}
+        title={tr('গ্রুপ মুছে ফেলবেন?', 'Delete Group?')}
+        onClose={() => !deletingGroup && setDeleteGroupTarget(null)}
+      >
+        {deleteGroupTarget && (
+          <div className="space-y-5">
+            <div className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] p-4 flex items-start gap-3 text-sm text-[#9B1C1C]">
+              <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+              <p className="leading-relaxed">
+                {tr(
+                  `আপনি কি নিশ্চিতভাবে "${deleteGroupTarget.name}" গ্রুপটি মুছে ফেলতে চান? গ্রুপের কনট্যাক্টগুলো তালিকা থেকে মুছবে না।`,
+                  `Are you sure you want to delete the group "${deleteGroupTarget.name}"? Contacts inside will remain in your list.`
+                )}
+              </p>
+            </div>
+            <div className="flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingGroup}
+                onClick={() => setDeleteGroupTarget(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#DFD8CC] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              >
+                {tr('বাতিল', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={deletingGroup}
+                onClick={() => void handleConfirmDeleteGroup()}
+                data-testid="confirm-delete-group-btn"
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#B42318] text-white text-sm font-semibold hover:bg-[#912018] disabled:opacity-60 cursor-pointer"
+              >
+                {deletingGroup
+                  ? tr('মুছে ফেলা হচ্ছে...', 'Deleting...')
+                  : tr('হ্যাঁ, মুছুন', 'Yes, Delete')}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
       {/* Group Manager Modal */}
       <Modal
         open={groupModalOpen}
-        title="কনট্যাক্ট গ্রুপ পরিচালনা"
+        title={tr('কনট্যাক্ট গ্রুপ পরিচালনা', 'Manage Contact Groups')}
         onClose={() => setGroupModalOpen(false)}
       >
         <div className="space-y-4">
@@ -681,7 +898,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
               value={newGroupName}
               onChange={(e) => setNewGroupName(e.target.value)}
               maxLength={60}
-              placeholder="নতুন গ্রুপের নাম লিখুন..."
+              placeholder={tr('নতুন গ্রুপের নাম লিখুন...', 'Enter new group name...')}
               className="flex-1 min-h-[44px] px-3.5 py-2 rounded-xl border border-[#DFD8CC] text-sm focus:outline-none focus:ring-2 focus:ring-[#0E6B5C]"
             />
             <button
@@ -690,12 +907,14 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
               className="min-h-[44px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              তৈরি করুন
+              {tr('তৈরি করুন', 'Create')}
             </button>
           </form>
 
           {groups.length === 0 ? (
-            <p className="text-sm text-[#5A6A65] text-center py-4">এখনও কোনো গ্রুপ তৈরি হয়নি।</p>
+            <p className="text-sm text-[#5A6A65] text-center py-4">
+              {tr('এখনও কোনো গ্রুপ তৈরি হয়নি।', 'No groups created yet.')}
+            </p>
           ) : (
             <div className="space-y-2">
               {groups.map((g) => (
@@ -716,15 +935,17 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                         onClick={() => void handleRenameGroup(g.id)}
                         className="px-3 py-1.5 rounded-lg brand-bg text-white text-xs font-semibold cursor-pointer"
                       >
-                        সেভ
+                        {tr('সেভ', 'Save')}
                       </button>
                     </div>
                   ) : (
                     <>
                       <div>
-                        <div className="text-sm font-bold text-[#122622]">{g.name}</div>
+                        <div className="text-sm font-bold text-[#122622]" data-no-translate="true">
+                          {g.name}
+                        </div>
                         <div className="text-xs text-[#5A6A65] tabular-nums">
-                          {formatNumber(groupCountMap.get(g.id) || 0)} জন কনট্যাক্ট
+                          {formatNumber(groupCountMap.get(g.id) || 0)} {tr('জন কনট্যাক্ট', 'contact(s)')}
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5">
@@ -735,15 +956,18 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                             setEditingGroupName(g.name);
                           }}
                           className="p-2 rounded-lg text-[#4E5E59] hover:bg-white cursor-pointer"
-                          aria-label="নাম পরিবর্তন"
+                          aria-label={tr('নাম পরিবর্তন', 'Rename group')}
                         >
                           <Edit3 className="w-4 h-4" />
                         </button>
                         <button
                           type="button"
-                          onClick={() => void handleDeleteGroup(g.id)}
+                          onClick={() => {
+                            setFeedback(null);
+                            setDeleteGroupTarget(g);
+                          }}
                           className="p-2 rounded-lg text-[#9B1C1C] hover:bg-white cursor-pointer"
-                          aria-label="গ্রুপ মুছুন"
+                          aria-label={tr('গ্রুপ মুছুন', 'Delete group')}
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -760,14 +984,16 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
       {/* CSV Import Modal */}
       <Modal
         open={importModalOpen}
-        title="CSV থেকে কনট্যাক্ট ইমপোর্ট"
-        onClose={() => setImportModalOpen(false)}
+        title={tr('CSV থেকে কনট্যাক্ট ইমপোর্ট', 'Import Contacts from CSV')}
+        onClose={() => !importingCsv && setImportModalOpen(false)}
         maxWidthClass="max-w-2xl"
       >
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#FAF6F0] border border-[#E8E2D9]">
             <span className="text-xs text-[#44544F]">
-              ফরম্যাট: <code className="font-mono font-bold">name,number</code> (সর্বোচ্চ ১,০০০ সারি)
+              {tr('ফরম্যাট:', 'Format:')}{' '}
+              <code className="font-mono font-bold">name,number</code>{' '}
+              {tr('(সর্বোচ্চ ১,০০০ সারি)', '(up to 1,000 rows)')}
             </span>
             <button
               type="button"
@@ -781,12 +1007,14 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
               className="px-3 py-1.5 rounded-lg bg-white border border-[#DFD8CC] text-xs font-semibold brand-text inline-flex items-center gap-1 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              নমুনা CSV ডাউনলোড
+              {tr('নমুনা CSV ডাউনলোড', 'Download Sample CSV')}
             </button>
           </div>
 
           <div className="space-y-1.5">
-            <label className="block text-sm font-semibold text-[#122622]">CSV ফাইল নির্বাচন করুন</label>
+            <label className="block text-sm font-semibold text-[#122622]">
+              {tr('CSV ফাইল নির্বাচন করুন', 'Select CSV File')}
+            </label>
             <input
               type="file"
               accept=".csv,text/csv"
@@ -797,7 +1025,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
 
           <div className="space-y-1.5">
             <label className="block text-sm font-semibold text-[#122622]">
-              অথবা CSV টেক্সট পেস্ট করুন
+              {tr('অথবা CSV টেক্সট পেস্ট করুন', 'Or paste CSV text')}
             </label>
             <textarea
               rows={4}
@@ -811,7 +1039,10 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
           {groups.length > 0 && (
             <div className="space-y-1.5">
               <label className="block text-sm font-semibold text-[#122622]">
-                ইমপোর্ট করা কনট্যাক্ট কোন গ্রুপে যুক্ত হবে (ঐচ্ছিক)
+                {tr(
+                  'ইমপোর্ট করা কনট্যাক্ট কোন গ্রুপে যুক্ত হবে (ঐচ্ছিক)',
+                  'Assign imported contacts to groups (optional)'
+                )}
               </label>
               <div className="flex flex-wrap gap-2">
                 {groups.map((g) => {
@@ -831,7 +1062,7 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                           : 'bg-[#FAF6F0] text-[#44544F] border-[#DFD8CC]'
                       }`}
                     >
-                      {g.name}
+                      <span data-no-translate="true">{g.name}</span>
                     </button>
                   );
                 })}
@@ -843,19 +1074,19 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
             <div className="space-y-3 p-4 rounded-xl bg-[#FAF6F0] border border-[#E8E2D9]">
               <div className="grid grid-cols-3 gap-2 text-center">
                 <div className="p-2 rounded-lg bg-white border border-[#C6E2DC]">
-                  <div className="text-[11px] text-[#5A6A65]">বৈধ নতুন</div>
+                  <div className="text-[11px] text-[#5A6A65]">{tr('বৈধ নতুন', 'Valid New')}</div>
                   <div className="text-lg font-bold text-[#0E6B5C] tabular-nums">
                     {formatNumber(csvPreview.validRows.length)}
                   </div>
                 </div>
                 <div className="p-2 rounded-lg bg-white border border-[#F3D79B]">
-                  <div className="text-[11px] text-[#5A6A65]">ডুপ্লিকেট বাদ</div>
+                  <div className="text-[11px] text-[#5A6A65]">{tr('ডুপ্লিকেট বাদ', 'Duplicates')}</div>
                   <div className="text-lg font-bold text-[#A66E0A] tabular-nums">
                     {formatNumber(csvPreview.duplicateRows.length)}
                   </div>
                 </div>
                 <div className="p-2 rounded-lg bg-white border border-[#F5C6C6]">
-                  <div className="text-[11px] text-[#5A6A65]">ভুল ফরম্যাট</div>
+                  <div className="text-[11px] text-[#5A6A65]">{tr('ভুল ফরম্যাট', 'Invalid')}</div>
                   <div className="text-lg font-bold text-[#9B1C1C] tabular-nums">
                     {formatNumber(csvPreview.invalidRows.length)}
                   </div>
@@ -866,12 +1097,14 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
                 <div className="max-h-32 overflow-y-auto space-y-1 text-xs">
                   {csvPreview.invalidRows.slice(0, 8).map((r) => (
                     <div key={`inv-${r.rowNumber}`} className="text-[#9B1C1C]">
-                      সারি {r.rowNumber} ({r.rawPhone}): {r.reasonBn}
+                      {tr('সারি', 'Row')} {r.rowNumber} ({r.rawPhone}):{' '}
+                      {language === 'en' ? r.reasonEn || r.reasonBn : r.reasonBn}
                     </div>
                   ))}
                   {csvPreview.duplicateRows.slice(0, 8).map((r) => (
                     <div key={`dup-${r.rowNumber}`} className="text-[#A66E0A]">
-                      সারি {r.rowNumber} ({r.rawPhone}): {r.reasonBn}
+                      {tr('সারি', 'Row')} {r.rowNumber} ({r.rawPhone}):{' '}
+                      {language === 'en' ? r.reasonEn || r.reasonBn : r.reasonBn}
                     </div>
                   ))}
                 </div>
@@ -882,10 +1115,11 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
+              disabled={importingCsv}
               onClick={() => setImportModalOpen(false)}
               className="min-h-[42px] px-4 py-2 rounded-xl border border-[#DFD8CC] text-sm font-semibold text-[#5A6A65] cursor-pointer"
             >
-              বাতিল
+              {tr('বাতিল', 'Cancel')}
             </button>
             <button
               type="button"
@@ -894,8 +1128,11 @@ export function CustomerContacts({ uid, contacts, groups }: CustomerContactsProp
               className="min-h-[42px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold disabled:opacity-50 cursor-pointer"
             >
               {importingCsv
-                ? 'ইমপোর্ট হচ্ছে...'
-                : `${formatNumber(csvPreview?.validRows.length || 0)}টি ইমপোর্ট নিশ্চিত করুন`}
+                ? tr('ইমপোর্ট হচ্ছে...', 'Importing...')
+                : tr(
+                    `${formatNumber(csvPreview?.validRows.length || 0)}টি ইমপোর্ট নিশ্চিত করুন`,
+                    `Import ${formatNumber(csvPreview?.validRows.length || 0)} Contact(s)`
+                  )}
             </button>
           </div>
         </div>

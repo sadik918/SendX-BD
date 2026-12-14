@@ -10,6 +10,7 @@ import {
   Lock,
   ShieldAlert,
   ShieldCheck,
+  Unlink2,
   Wifi,
 } from 'lucide-react';
 import {
@@ -27,9 +28,12 @@ import type {
 } from '../../types/models';
 import {
   DEFAULT_MIN_TOPUP_SMS,
+  DEFAULT_PAYVERIFY_BASE_URL_HINT,
+  DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL,
   DEFAULT_TOPUP_RATE_BDT,
   formatBdtAmount,
   getPurchaseStatusLabelBn,
+  isPayVerifyConnected,
   type PurchaseStatusV3,
 } from '../../utils/paymentClientUtils';
 import {
@@ -76,20 +80,27 @@ export function AdminPayments({
 
   const [config, setConfig] = useState<AdminPaymentSettingsDto>({
     baseUrl: '',
+    storeIdMasked: null,
+    storeIdSavedAt: null,
     storeKeyMasked: null,
     storeKeySavedAt: null,
     webhookSecretMasked: null,
     webhookSecretSavedAt: null,
+    lastTestOk: null,
+    lastTestedAt: null,
+    lastTestMessageBn: null,
+    payverifyConnected: false,
     topUpRateBdt: DEFAULT_TOPUP_RATE_BDT,
     minTopUpSms: DEFAULT_MIN_TOPUP_SMS,
     updatedAt: null,
   });
-  const [webhookUrl, setWebhookUrl] = useState('');
+  const [webhookUrl, setWebhookUrl] = useState(DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
 
-  // PayVerify credentials form (locked until Edit)
+  // PayVerify credentials form (locked until Edit; Edit preserves all saved values)
   const [editingPv, setEditingPv] = useState(false);
   const [pvBaseUrl, setPvBaseUrl] = useState('');
+  const [pvStoreId, setPvStoreId] = useState('');
   const [pvStoreKey, setPvStoreKey] = useState('');
   const [pvWebhookSecret, setPvWebhookSecret] = useState('');
   const [savingPv, setSavingPv] = useState(false);
@@ -114,13 +125,23 @@ export function AdminPayments({
   const [manualError, setManualError] = useState<string | null>(null);
   const [manualSuccess, setManualSuccess] = useState<string | null>(null);
 
+  const payverifyConnected = isPayVerifyConnected({
+    baseUrl: config.baseUrl,
+    storeIdSaved: Boolean(config.storeIdMasked),
+    storeKeySaved: Boolean(config.storeKeyMasked),
+    webhookSecretSaved: Boolean(config.webhookSecretMasked),
+    lastTestOk: config.lastTestOk,
+  });
+
+  const effectiveWebhookUrl = webhookUrl || DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL;
+
   const loadSettings = async () => {
     setLoading(true);
     setLoadError(null);
     try {
       const res = await fetchAdminPaymentSettings();
       setConfig(res.config);
-      setWebhookUrl(res.webhookEndpointUrl);
+      setWebhookUrl(res.webhookEndpointUrl || DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL);
       setPvBaseUrl(res.config.baseUrl);
       setRateInput(String(res.config.topUpRateBdt));
       setMinSmsInput(String(res.config.minTopUpSms));
@@ -141,8 +162,7 @@ export function AdminPayments({
   }, [isOwner]);
 
   const handleCopyWebhookUrl = async () => {
-    if (!webhookUrl) return;
-    const ok = await copyTextWithFallback(webhookUrl);
+    const ok = await copyTextWithFallback(effectiveWebhookUrl);
     if (ok) {
       setCopiedWebhook(true);
       onShowToast?.('ওয়েবহুক URL কপি করা হয়েছে।', 'success');
@@ -153,7 +173,9 @@ export function AdminPayments({
   };
 
   const handleStartEditPv = () => {
+    // Keep saved Base URL filled and keep masked saved values visibly intact (never wipe)
     setPvBaseUrl(config.baseUrl);
+    setPvStoreId('');
     setPvStoreKey('');
     setPvWebhookSecret('');
     setPvNotice(null);
@@ -162,6 +184,7 @@ export function AdminPayments({
 
   const handleCancelEditPv = () => {
     setPvBaseUrl(config.baseUrl);
+    setPvStoreId('');
     setPvStoreKey('');
     setPvWebhookSecret('');
     setPvNotice(null);
@@ -176,19 +199,35 @@ export function AdminPayments({
       onShowToast?.(msg, 'error');
       return;
     }
+
+    const payload: {
+      baseUrl?: string;
+      storeId?: string;
+      storeKey?: string;
+      webhookSecret?: string;
+    } = {};
+    const trimmedBase = pvBaseUrl.trim();
+    if (trimmedBase && trimmedBase !== config.baseUrl) {
+      payload.baseUrl = trimmedBase;
+    }
+    if (pvStoreId.trim()) payload.storeId = pvStoreId.trim();
+    if (pvStoreKey.trim()) payload.storeKey = pvStoreKey.trim();
+    if (pvWebhookSecret.trim()) payload.webhookSecret = pvWebhookSecret.trim();
+
+    if (Object.keys(payload).length === 0) {
+      setEditingPv(false);
+      setPvNotice({ ok: true, text: 'কোনো পরিবর্তন হয়নি — পূর্বের সংরক্ষিত তথ্য অপরিবর্তিত আছে।' });
+      return;
+    }
+
     setSavingPv(true);
     setPvNotice(null);
     setTestResult(null);
     try {
-      const payload: { baseUrl: string; storeKey?: string; webhookSecret?: string } = {
-        baseUrl: pvBaseUrl.trim(),
-      };
-      if (pvStoreKey.trim()) payload.storeKey = pvStoreKey.trim();
-      if (pvWebhookSecret.trim()) payload.webhookSecret = pvWebhookSecret.trim();
-
       const res = await saveAdminPaymentSettings(payload);
       setConfig(res.config);
       setPvBaseUrl(res.config.baseUrl);
+      setPvStoreId('');
       setPvStoreKey('');
       setPvWebhookSecret('');
       setEditingPv(false);
@@ -214,6 +253,13 @@ export function AdminPayments({
     setTestResult(null);
     try {
       const res = await testAdminPayVerifyConnection();
+      setConfig((prev) => ({
+        ...prev,
+        lastTestOk: res.lastTestOk,
+        lastTestedAt: res.lastTestedAt ?? new Date().toISOString(),
+        lastTestMessageBn: res.messageBn,
+        payverifyConnected: res.payverifyConnected,
+      }));
       setTestResult({ ok: res.ok, text: res.messageBn });
       onShowToast?.(res.messageBn, res.ok ? 'success' : 'error');
     } catch (err) {
@@ -221,6 +267,13 @@ export function AdminPayments({
         err instanceof Error && err.message.trim()
           ? err.message
           : 'PayVerify সংযোগ পরীক্ষা ব্যর্থ হয়েছে।';
+      setConfig((prev) => ({
+        ...prev,
+        lastTestOk: false,
+        lastTestedAt: new Date().toISOString(),
+        lastTestMessageBn: msg,
+        payverifyConnected: false,
+      }));
       setTestResult({ ok: false, text: msg });
       onShowToast?.(msg, 'error');
     } finally {
@@ -375,15 +428,47 @@ export function AdminPayments({
 
           {/* PayVerify Credentials Form (Locked until Edit) */}
           <div className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <h2 className="text-lg font-bold text-[#122622]">PayVerify কনফিগারেশন</h2>
-                {!editingPv && (
-                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
-                    <Lock className="w-3.5 h-3.5" />
-                    লক করা
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="text-lg font-bold text-[#122622]">PayVerify কনফিগারেশন</h2>
+                  <span
+                    data-testid="payverify-connection-badge"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold ${
+                      payverifyConnected
+                        ? 'bg-[#EEF8F2] border-[#B6E2C8] text-[#146C3C]'
+                        : config.lastTestOk === false
+                          ? 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
+                          : 'bg-[#F5F1E9] border-[#DFD7CA] text-[#5A6A65]'
+                    }`}
+                  >
+                    {payverifyConnected ? (
+                      <span
+                        className="w-2 h-2 rounded-full bg-[#16A34A] shrink-0"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Unlink2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    <span>{payverifyConnected ? 'সংযুক্ত আছে' : 'সংযোগ বিচ্ছিন্ন'}</span>
                   </span>
-                )}
+                  {!editingPv && (
+                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
+                      <Lock className="w-3.5 h-3.5" />
+                      লক করা
+                    </span>
+                  )}
+                </div>
+                <div
+                  data-testid="payverify-last-tested"
+                  className="text-xs text-[#5A6A65] tabular-nums flex items-center gap-1.5"
+                >
+                  <Clock className="w-3.5 h-3.5 shrink-0 text-[#7A8A85]" />
+                  <span>
+                    সর্বশেষ পরীক্ষা:{' '}
+                    {config.lastTestedAt ? formatIsoDate(config.lastTestedAt) : 'এখনও পরীক্ষা করা হয়নি'}
+                  </span>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -433,8 +518,8 @@ export function AdminPayments({
                 data-testid="payverify-test-result"
                 className={`rounded-xl px-4 py-3 text-sm border flex items-start gap-2.5 ${
                   testResult.ok
-                    ? 'bg-[#EEF6F4] border-[#BBDAD3] text-[#0E6B5C]'
-                    : 'bg-[#FFF8EB] border-[#F3D79B] text-[#8A5A00]'
+                    ? 'bg-[#EEF8F2] border-[#B6E2C8] text-[#146C3C]'
+                    : 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
                 }`}
               >
                 {testResult.ok ? (
@@ -454,22 +539,68 @@ export function AdminPayments({
               </div>
             ) : !editingPv ? (
               <div className="space-y-4">
-                <div className="space-y-1">
-                  <div className="text-xs font-medium text-[#5A6A65]">PayVerify Base URL</div>
-                  <input
-                    type="text"
-                    readOnly
-                    disabled
-                    aria-label="সংরক্ষিত PayVerify Base URL"
-                    value={config.baseUrl || 'সেট করা হয়নি'}
-                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-sm text-[#2A3A35] cursor-not-allowed"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[#5A6A65]">PayVerify Base URL</span>
+                      {config.baseUrl ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
+                          <Lock className="w-3 h-3" />
+                          সংরক্ষিত
+                        </span>
+                      ) : (
+                        <span className="text-xs font-medium text-[#A66E0A]">সংরক্ষিত নয়</span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      readOnly
+                      disabled
+                      aria-label="সংরক্ষিত PayVerify Base URL"
+                      value={config.baseUrl || 'সেট করা হয়নি'}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-sm text-[#2A3A35] cursor-not-allowed"
+                    />
+                    {!config.baseUrl && (
+                      <div className="text-[11px] text-[#6B7A75] font-mono break-all">
+                        উদাহরণ: {DEFAULT_PAYVERIFY_BASE_URL_HINT}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[#5A6A65]">Store ID</span>
+                      {config.storeIdMasked ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
+                          <Lock className="w-3 h-3" />
+                          সংরক্ষিত
+                        </span>
+                      ) : (
+                        <span className="text-xs font-medium text-[#A66E0A]">সংরক্ষিত নয়</span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      readOnly
+                      disabled
+                      aria-label="সংরক্ষিত Store ID"
+                      value={config.storeIdMasked || '—'}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-sm text-[#2A3A35] cursor-not-allowed"
+                    />
+                    {config.storeIdSavedAt && (
+                      <div className="text-[11px] text-[#6B7A75] tabular-nums">
+                        সংরক্ষণের তারিখ: {formatIsoDate(config.storeIdSavedAt)}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-[#5A6A65]">Store Key</span>
+                      <span className="text-xs font-medium text-[#5A6A65]">
+                        Store API Key (<span className="font-mono">x-store-key</span>)
+                      </span>
                       {config.storeKeyMasked ? (
                         <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0E6B5C]">
                           <Lock className="w-3 h-3" />
@@ -483,7 +614,7 @@ export function AdminPayments({
                       type="text"
                       readOnly
                       disabled
-                      aria-label="সংরক্ষিত Store Key"
+                      aria-label="সংরক্ষিত Store API Key"
                       value={config.storeKeyMasked || '—'}
                       className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-sm text-[#2A3A35] cursor-not-allowed"
                     />
@@ -524,26 +655,71 @@ export function AdminPayments({
               </div>
             ) : (
               <form onSubmit={handleSavePv} className="space-y-4">
-                <div className="space-y-1.5">
-                  <label htmlFor="pv-base-url" className="block text-sm font-medium text-[#2A3A35]">
-                    PayVerify Base URL
-                  </label>
-                  <input
-                    id="pv-base-url"
-                    type="url"
-                    value={pvBaseUrl}
-                    onChange={(e) => setPvBaseUrl(e.target.value)}
-                    placeholder="https://pay.payverify.com"
-                    maxLength={300}
-                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm focus:outline-none focus:border-[#0E6B5C]"
-                  />
+                <div className="rounded-xl bg-[#FAF6F0] border border-[#E6DFD3] px-3.5 py-2.5 text-xs text-[#4E5E59]">
+                  সংরক্ষিত কোনো মান মুছে যাবে না — যে ফিল্ড পরিবর্তন করতে চান শুধু সেটি লিখুন, বাকিগুলো খালি রাখলে আগের সংরক্ষিত মানই বজায় থাকবে।
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1.5">
-                    <label htmlFor="pv-store-key" className="block text-sm font-medium text-[#2A3A35]">
-                      নতুন Store Key
+                    <label htmlFor="pv-base-url" className="block text-sm font-medium text-[#2A3A35]">
+                      PayVerify Base URL
                     </label>
+                    <input
+                      id="pv-base-url"
+                      type="url"
+                      value={pvBaseUrl}
+                      onChange={(e) => setPvBaseUrl(e.target.value)}
+                      placeholder={DEFAULT_PAYVERIFY_BASE_URL_HINT}
+                      maxLength={300}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm focus:outline-none focus:border-[#0E6B5C]"
+                    />
+                    <div className="text-[11px] text-[#6B7A75] font-mono break-all">
+                      ডিফল্ট হিন্ট: {DEFAULT_PAYVERIFY_BASE_URL_HINT}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="pv-store-id" className="block text-sm font-medium text-[#2A3A35]">
+                        Store ID
+                      </label>
+                      {config.storeIdMasked && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-[#0E6B5C]">
+                          <Lock className="w-3 h-3" />
+                          {config.storeIdMasked}
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      id="pv-store-id"
+                      type="text"
+                      autoComplete="off"
+                      value={pvStoreId}
+                      onChange={(e) => setPvStoreId(e.target.value)}
+                      placeholder={
+                        config.storeIdMasked
+                          ? 'সংরক্ষিত আছে — পরিবর্তন করতে নতুন Store ID লিখুন'
+                          : 'PayVerify Store ID লিখুন'
+                      }
+                      maxLength={160}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm focus:outline-none focus:border-[#0E6B5C]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="pv-store-key" className="block text-sm font-medium text-[#2A3A35]">
+                        Store API Key (<span className="font-mono text-xs">x-store-key</span>)
+                      </label>
+                      {config.storeKeyMasked && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-[#0E6B5C]">
+                          <Lock className="w-3 h-3" />
+                          {config.storeKeyMasked}
+                        </span>
+                      )}
+                    </div>
                     <input
                       id="pv-store-key"
                       type="password"
@@ -552,8 +728,8 @@ export function AdminPayments({
                       onChange={(e) => setPvStoreKey(e.target.value)}
                       placeholder={
                         config.storeKeyMasked
-                          ? 'অপরিবর্তিত রাখতে খালি রাখুন'
-                          : 'PayVerify Store Key লিখুন'
+                          ? 'সংরক্ষিত আছে — অপরিবর্তিত রাখতে খালি রাখুন'
+                          : 'PayVerify Store API Key লিখুন'
                       }
                       maxLength={200}
                       className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm focus:outline-none focus:border-[#0E6B5C]"
@@ -561,12 +737,20 @@ export function AdminPayments({
                   </div>
 
                   <div className="space-y-1.5">
-                    <label
-                      htmlFor="pv-webhook-secret"
-                      className="block text-sm font-medium text-[#2A3A35]"
-                    >
-                      নতুন Webhook Secret
-                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="pv-webhook-secret"
+                        className="block text-sm font-medium text-[#2A3A35]"
+                      >
+                        Webhook Secret
+                      </label>
+                      {config.webhookSecretMasked && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-[#0E6B5C]">
+                          <Lock className="w-3 h-3" />
+                          {config.webhookSecretMasked}
+                        </span>
+                      )}
+                    </div>
                     <input
                       id="pv-webhook-secret"
                       type="password"
@@ -575,7 +759,7 @@ export function AdminPayments({
                       onChange={(e) => setPvWebhookSecret(e.target.value)}
                       placeholder={
                         config.webhookSecretMasked
-                          ? 'অপরিবর্তিত রাখতে খালি রাখুন'
+                          ? 'সংরক্ষিত আছে — অপরিবর্তিত রাখতে খালি রাখুন'
                           : 'PayVerify Webhook Secret লিখুন'
                       }
                       maxLength={200}
@@ -605,30 +789,29 @@ export function AdminPayments({
             )}
 
             {/* Webhook Endpoint Copy Box */}
-            {webhookUrl && (
-              <div className="pt-4 border-t border-[#F0EAE1] space-y-1.5">
-                <div className="text-xs font-semibold text-[#4E5E59]">
-                  PayVerify ড্যাশবোর্ডে বসানোর Webhook URL
-                </div>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="text"
-                    readOnly
-                    aria-label="PayVerify Webhook URL"
-                    value={webhookUrl}
-                    className="flex-1 min-h-[42px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-xs text-[#2A3A35] select-all"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleCopyWebhookUrl}
-                    className="min-h-[42px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    {copiedWebhook ? <Check className="w-4 h-4 text-[#0E6B5C]" /> : <Copy className="w-4 h-4" />}
-                    {copiedWebhook ? 'কপি হয়েছে' : 'কপি করুন'}
-                  </button>
-                </div>
+            <div className="pt-4 border-t border-[#F0EAE1] space-y-1.5">
+              <div className="text-xs font-semibold text-[#4E5E59]">
+                PayVerify ড্যাশবোর্ডে বসানোর Webhook URL
               </div>
-            )}
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  aria-label="PayVerify Webhook URL"
+                  data-testid="payverify-webhook-url"
+                  value={effectiveWebhookUrl}
+                  className="flex-1 min-h-[42px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-xs text-[#2A3A35] select-all"
+                />
+                <button
+                  type="button"
+                  onClick={handleCopyWebhookUrl}
+                  className="min-h-[42px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {copiedWebhook ? <Check className="w-4 h-4 text-[#0E6B5C]" /> : <Copy className="w-4 h-4" />}
+                  {copiedWebhook ? 'কপি হয়েছে' : 'কপি করুন'}
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* Top-up Rate & Minimum SMS Card (Locked until Edit) */}

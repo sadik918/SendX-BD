@@ -97,6 +97,7 @@ export interface CsvImportRejectedRow {
   name: string;
   rawPhone: string;
   reasonBn: string;
+  reasonEn?: string;
 }
 
 export interface CsvImportPreview {
@@ -152,6 +153,7 @@ export function parseContactsCsv(
         name: rawName || '—',
         rawPhone: rawPhone || '—',
         reasonBn: 'নাম খালি রয়েছে।',
+        reasonEn: 'Name is empty.',
       });
       return;
     }
@@ -163,6 +165,7 @@ export function parseContactsCsv(
         name: rawName,
         rawPhone: rawPhone || '—',
         reasonBn: 'অবৈধ বাংলাদেশী মোবাইল নম্বর।',
+        reasonEn: 'Invalid Bangladeshi mobile number.',
       });
       return;
     }
@@ -174,6 +177,7 @@ export function parseContactsCsv(
         name: rawName,
         rawPhone: phoneCheck.normalized,
         reasonBn: `ইতিমধ্যে অ্যাকাউন্টে সংরক্ষিত (${existingName})।`,
+        reasonEn: `Already saved in account (${existingName}).`,
       });
       return;
     }
@@ -185,6 +189,7 @@ export function parseContactsCsv(
         name: rawName,
         rawPhone: phoneCheck.normalized,
         reasonBn: `CSV ফাইলের ভেতরেই ডুপ্লিকেট (${fileDupName})।`,
+        reasonEn: `Duplicate inside CSV file (${fileDupName}).`,
       });
       return;
     }
@@ -321,8 +326,14 @@ export function analyzeTemplatePreview(
   body: string,
   sampleContact?: { name?: string; number?: string } | null
 ) {
-  const sampleName = sampleContact?.name?.trim() || 'গ্রাহক';
-  const sampleNumber = sampleContact?.number?.trim() || '01700000000';
+  const probeRendered = substituteTemplateVariables(body, {
+    name: 'Customer',
+    number: '01700000000',
+  }).trim();
+  const baseEncoding = analyzeSmsText(probeRendered).encoding;
+  const defaultSampleName = baseEncoding === 'unicode' ? 'রহিম উদ্দিন' : 'Rahim Uddin';
+  const sampleName = sampleContact?.name?.trim() || defaultSampleName;
+  const sampleNumber = sampleContact?.number?.trim() || '01712345678';
   const rendered = substituteTemplateVariables(body, {
     name: sampleName,
     number: sampleNumber,
@@ -607,6 +618,20 @@ export function formatDhakaDateTimeBn(utcMs: number | null): string {
   return `${formatted} (বাংলাদেশ সময়)`;
 }
 
+export function formatDhakaDateTimeEn(utcMs: number | null): string {
+  if (!utcMs || !Number.isFinite(utcMs)) return '—';
+  const formatted = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Dhaka',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(new Date(utcMs));
+  return `${formatted} (Bangladesh Time)`;
+}
+
 export function getDefaultDhakaScheduleInputs(nowMs: number = Date.now()): {
   dateStr: string;
   timeStr: string;
@@ -667,6 +692,29 @@ export function getCampaignStatusLabelBn(status: CampaignStatusType): string {
       return 'বাতিল';
     case 'failed_to_queue':
       return 'কিউ ব্যর্থ';
+  }
+}
+
+export function getCampaignStatusLabelEn(status: CampaignStatusType): string {
+  switch (status) {
+    case 'scheduled':
+      return 'Scheduled';
+    case 'pending_approval':
+      return 'Pending Approval';
+    case 'reduced_pending_confirm':
+      return 'Reduced Batch Pending';
+    case 'rejected':
+      return 'Rejected';
+    case 'queuing':
+      return 'Queuing';
+    case 'running':
+      return 'Running';
+    case 'completed':
+      return 'Completed';
+    case 'cancelled':
+      return 'Cancelled';
+    case 'failed_to_queue':
+      return 'Queue Failed';
   }
 }
 
@@ -775,12 +823,12 @@ export interface OwnerAlertEvalInput {
   devices: Array<{
     uid: string;
     deviceName: string;
-    status: 'active' | 'disconnected';
+    status: 'active' | 'disconnected' | 'blocked';
     lastSeenAtMs: number | null;
     sims: Array<{ bundleRemaining: number }>;
   }>;
   totalCreditsSold: number;
-  manualSimStockRemaining: number;
+  manualSimStockRemaining: number | null;
   recentMessagesLastHour: Array<{ status: ExtendedSmsStatus }>;
   mismatchPurchases: Array<{
     id: string;
@@ -849,15 +897,19 @@ export function evaluateOwnerAlertConditions(
     }
   }
 
-  // 3. Sold credits > SIM stock remaining (Provider mode)
-  if (input.editionMode === 'provider' && input.totalCreditsSold > input.manualSimStockRemaining) {
+  // 3. Sold credits > Phone-synced SIM bundle remaining (Provider mode)
+  if (
+    input.editionMode === 'provider' &&
+    input.manualSimStockRemaining !== null &&
+    input.totalCreditsSold > input.manualSimStockRemaining
+  ) {
     const deficit = input.totalCreditsSold - input.manualSimStockRemaining;
     results.push({
       conditionKey: 'sold_exceeds_stock',
       type: 'sold_exceeds_stock',
       severity: 'critical',
       titleBn: 'বিক্রি করা ক্রেডিট স্টকের চেয়ে বেশি',
-      messageBn: `গ্রাহকদের দেওয়া ক্রেডিট (${input.totalCreditsSold}) অবশিষ্ট SIM স্টকের (${input.manualSimStockRemaining}) চেয়ে ${deficit} SMS বেশি।`,
+      messageBn: `গ্রাহকদের দেওয়া ক্রেডিট (${input.totalCreditsSold}) ফোনে অবশিষ্ট SIM বান্ডেলের (${input.manualSimStockRemaining}) চেয়ে ${deficit} SMS বেশি।`,
       targetTab: 'simstock',
     });
   }

@@ -143,12 +143,17 @@ export function AdminGatewayHealth({
             <span>{tr('মোট SIM বান্ডেল বাকি', 'Total SIM Bundle Remaining')}</span>
           </div>
           <div className="text-2xl sm:text-3xl font-bold text-[#122622] tabular-nums">
-            {formatNumber(summary.totalSimBundleRemaining)}
+            {summary.bundleHasSyncedData ? formatNumber(summary.totalSimBundleRemaining) : '—'}
           </div>
           <div className="text-xs text-[#5A6A65]">
-            {summary.totalSimBundleRemaining > 0
-              ? tr('নথিভুক্ত সক্রিয় বান্ডেল', 'Across active recorded bundles')
-              : tr('কোনো সক্রিয় বান্ডেল নেই', 'No active bundle stock')}
+            {summary.bundleHasSyncedData
+              ? summary.bundleAnyPhoneOnline
+                ? tr('ফোন থেকে sync করা', 'Synced from phone')
+                : tr(
+                    `শেষ sync: ${formatRelativeLastSeenBn(summary.bundleLastSyncedMs, nowMs)}, ফোন অফলাইন`,
+                    `Last sync: ${formatRelativeLastSeenBn(summary.bundleLastSyncedMs, nowMs)}, phone offline`
+                  )
+              : tr('ফোন থেকে sync হয়নি', 'Not synced from phone yet')}
           </div>
         </div>
       </section>

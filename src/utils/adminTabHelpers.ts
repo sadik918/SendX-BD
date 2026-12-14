@@ -19,7 +19,7 @@ import type {
   UserProfile,
   UserSessionRecord,
 } from '../types/models';
-import { isDeviceOnline } from './gatewayRules';
+import { computePhoneSyncedBundleSummary, isDeviceOnline } from './gatewayRules';
 import type { AdminTabId } from './portalRules';
 import { isValidPublicContactValue } from './portalRules';
 
@@ -704,6 +704,9 @@ export interface GatewayHealthSummary {
   totalSentAndDelivered: number;
   totalFailed: number;
   totalSimBundleRemaining: number;
+  bundleHasSyncedData: boolean;
+  bundleAnyPhoneOnline: boolean;
+  bundleLastSyncedMs: number | null;
   phones: PhoneHealthRow[];
   timeline: GatewayHealthTimelineItem[];
 }
@@ -796,12 +799,11 @@ export function computeGatewayHealthMetrics(params: {
         attempts > 0 ? Math.round(((sSent + sDelivered) / attempts) * 100) : null;
 
       const stockMatch = simDigits ? stockBySim.get(simDigits) : undefined;
+      // Single source of truth: remaining SMS comes strictly from phone heartbeat, never web simStock
       const bundleRemaining =
         typeof sim.bundleRemaining === 'number'
           ? Math.max(0, sim.bundleRemaining)
-          : stockMatch
-            ? stockMatch.remaining
-            : null;
+          : null;
 
       const dailyAvg7d = sentLast7d > 0 ? sentLast7d / 7 : 0;
       const estimatedDaysLeft =
@@ -889,13 +891,10 @@ export function computeGatewayHealthMetrics(params: {
   const overallDeliveryRatePct =
     totalAttempts > 0 ? Math.round((totalSentAndDelivered / totalAttempts) * 100) : null;
 
-  const simStockRemainingTotal = params.simStockEntries.reduce(
-    (sum, s) => sum + Math.max(0, (s.totalSmsBought || 0) - (s.sentSmsCount || 0)),
-    0
-  );
-  const phoneReportedRemainingTotal = phones.reduce(
-    (sum, p) => sum + (p.totalBundleRemaining ?? 0),
-    0
+  const phoneBundle = computePhoneSyncedBundleSummary(
+    params.devices,
+    { thresholdHigh: 200, thresholdMedium: 100, thresholdLow: 50 },
+    nowMs
   );
 
   return {
@@ -904,8 +903,10 @@ export function computeGatewayHealthMetrics(params: {
     overallDeliveryRatePct,
     totalSentAndDelivered,
     totalFailed,
-    totalSimBundleRemaining:
-      simStockRemainingTotal > 0 ? simStockRemainingTotal : phoneReportedRemainingTotal,
+    totalSimBundleRemaining: phoneBundle.remainingSms ?? 0,
+    bundleHasSyncedData: phoneBundle.hasSyncedData,
+    bundleAnyPhoneOnline: phoneBundle.anyPhoneOnline,
+    bundleLastSyncedMs: phoneBundle.lastSyncedMs,
     phones,
     timeline: timeline.slice(0, 30),
   };

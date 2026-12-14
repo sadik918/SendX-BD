@@ -21,7 +21,7 @@ import type { StaffRolePreset } from '../types/models';
 import { getEditionModeAndOwner, type BackendSvcContext } from './licenceAndBrandingRoutes';
 import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { writeAdminAudit } from './prompt05Routes';
-import { getLiveSecuritySettings } from './prompt11Routes';
+import { getLiveSecuritySettings, invalidateSessionStatusCache } from './prompt11Routes';
 import {
   checkTenantCustomerRegistrationGate,
   getActorTenantAssignment,
@@ -62,7 +62,14 @@ export function extractJwtAuthTimeMs(idToken: string): number | null {
 export async function lookupFirebaseTokenUser(
   firebaseConfig: ServerFirebaseConfig,
   idToken: string
-): Promise<{ uid: string; email: string; emailVerified: boolean; authTimeMs: number | null } | null> {
+): Promise<{
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  authTimeMs: number | null;
+  linkedProviders: string[];
+  googleEmail: string | null;
+} | null> {
   if (!idToken || idToken.length < 20 || idToken.length > 4096) return null;
   try {
     const authRes = await fetch(
@@ -76,16 +83,37 @@ export async function lookupFirebaseTokenUser(
     if (!authRes.ok) return null;
 
     const authJson = (await authRes.json()) as {
-      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+      users?: Array<{
+        localId?: string;
+        email?: string;
+        emailVerified?: boolean;
+        providerUserInfo?: Array<{ providerId?: string; email?: string }>;
+      }>;
     };
     const fbUser = authJson.users?.[0];
     if (!fbUser?.localId || !fbUser.email) return null;
+
+    const providersSet = new Set<string>();
+    let googleEmail: string | null = null;
+    if (Array.isArray(fbUser.providerUserInfo)) {
+      for (const info of fbUser.providerUserInfo) {
+        if (typeof info?.providerId === 'string' && info.providerId.trim()) {
+          const pid = info.providerId.trim();
+          providersSet.add(pid);
+          if (pid === 'google.com' && typeof info.email === 'string' && info.email.trim()) {
+            googleEmail = info.email.trim().toLowerCase();
+          }
+        }
+      }
+    }
 
     return {
       uid: fbUser.localId,
       email: fbUser.email.trim().toLowerCase(),
       emailVerified: Boolean(fbUser.emailVerified),
       authTimeMs: extractJwtAuthTimeMs(idToken),
+      linkedProviders: Array.from(providersSet),
+      googleEmail,
     };
   } catch {
     return null;
@@ -439,6 +467,7 @@ export function registerPortalAuthRoutes(params: {
           }).catch(() => {});
         }
       }
+      invalidateSessionStatusCache();
 
       const storedRole = userData && typeof userData.role === 'string' ? userData.role : null;
       const adminEval = evaluateServerAdminEligibility({

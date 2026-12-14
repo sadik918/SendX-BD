@@ -253,6 +253,7 @@ export const ADMIN_TAB_REQUIRED_PERMISSIONS: Record<
   gateway: { anyOf: ['viewGatewayPhones', 'remotePhoneCommands', 'pairDisconnectPhone'] },
   gateway_health: { anyOf: ['viewGatewayPhones', 'viewReports'] },
   payments: { anyOf: ['viewPayments', 'manualMarkPaid'] },
+  unclaimed_payments: { anyOf: ['viewPayments', 'manualMarkPaid'] },
   profit: { anyOf: ['viewProfitCost'] },
   reports: { anyOf: ['viewReports'] },
   customers: {
@@ -270,6 +271,7 @@ export const ADMIN_TAB_REQUIRED_PERMISSIONS: Record<
   branding: { ownerOnly: true },
   staff: { ownerOnly: true },
   security: { ownerOnly: true },
+  app_update: { ownerOnly: true, platformOwnerOnly: true },
   backup: { ownerOnly: true, platformOwnerOnly: true },
   health: { anyOf: ['viewDashboard', 'viewGatewayPhones', 'viewReports'] },
   audits: { anyOf: ['viewAudits'] },

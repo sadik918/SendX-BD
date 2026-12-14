@@ -105,6 +105,7 @@ import {
   resolveRequestTenantContext,
 } from './src/server/prompt13Routes';
 import { evaluateTenantBoundary, normalizeTenantId } from './src/utils/prompt13Rules';
+import { registerFeatureRoutes } from './src/server/featureRoutes';
 
 import firebaseConfig from './src/config/firebaseConfig';
 
@@ -291,8 +292,9 @@ interface StoredGatewayDevice {
   maskedKey: string;
   keyHash: string;
   pairingToken: string;
-  status: 'active' | 'disconnected';
+  status: 'active' | 'disconnected' | 'blocked';
   paused: boolean;
+  blocked?: boolean;
   remotePaused?: boolean;
   queuePaused: boolean;
   pauseReason?: string | null;
@@ -350,6 +352,14 @@ async function authenticateGatewayDevice(
       res.status(401).json({
         errorCode: 'INVALID_DEVICE_KEY',
         message: 'ডিভাইস কী মেলেনি।',
+      });
+      return null;
+    }
+
+    if (deviceData.status === 'blocked' || deviceData.blocked === true) {
+      res.status(403).json({
+        errorCode: 'DEVICE_BLOCKED',
+        message: 'এই গেটওয়ে ফোনটি অ্যাডমিন দ্বারা ব্লক করা হয়েছে। আনব্লক না করা পর্যন্ত সংযোগ করা যাবে না।',
       });
       return null;
     }
@@ -417,6 +427,15 @@ async function authenticateOptionalGatewayDevice(req: Request): Promise<
         httpStatus: 401,
         errorCode: 'INVALID_DEVICE_KEY',
         message: 'ডিভাইস কী মেলেনি।',
+      };
+    }
+
+    if (deviceData.status === 'blocked' || deviceData.blocked === true) {
+      return {
+        status: 'invalid',
+        httpStatus: 403,
+        errorCode: 'DEVICE_BLOCKED',
+        message: 'এই গেটওয়ে ফোনটি অ্যাডমিন দ্বারা ব্লক করা হয়েছে। আনব্লক না করা পর্যন্ত সংযোগ করা যাবে না।',
       };
     }
 
@@ -976,8 +995,47 @@ async function startServer() {
       return;
     }
 
+    const rawFingerprint =
+      typeof req.body?.deviceFingerprint === 'string'
+        ? req.body.deviceFingerprint.trim().slice(0, 160)
+        : typeof req.body?.androidId === 'string'
+          ? req.body.androidId.trim().slice(0, 160)
+          : '';
+    const deviceFingerprint = rawFingerprint || null;
+
     try {
       const { db: backendDb } = await getBackendService();
+      if (deviceFingerprint) {
+        const blockedSnap = slot.tenantId
+          ? await getDocs(
+              query(
+                collection(backendDb, 'gatewayDevices'),
+                where('tenantId', '==', slot.tenantId),
+                limit(100)
+              )
+            )
+          : await getDocs(
+              query(
+                collection(backendDb, 'gatewayDevices'),
+                where('status', '==', 'blocked'),
+                limit(100)
+              )
+            );
+        const matchingBlocked = blockedSnap.docs.some((d) => {
+          const data = d.data();
+          const sameTenant = slot.tenantId ? data.tenantId === slot.tenantId : !data.tenantId;
+          const isBlocked = data.status === 'blocked' || data.blocked === true;
+          return sameTenant && isBlocked && data.deviceFingerprint === deviceFingerprint;
+        });
+        if (matchingBlocked) {
+          res.status(403).json({
+            errorCode: 'DEVICE_BLOCKED',
+            message: 'এই ফোনটি অ্যাডমিন দ্বারা ব্লক করা আছে। আনব্লক না করা পর্যন্ত নতুন QR দিয়ে পেয়ার করা যাবে না।',
+          });
+          return;
+        }
+      }
+
       const phoneGate = await checkTenantPhoneLimitGate(backendDb, slot.tenantId);
       if (!phoneGate.allowed) {
         res.status(403).json({
@@ -1043,8 +1101,11 @@ async function startServer() {
           tenantId: slot.tenantId ?? null,
           status: 'active',
           paused: false,
+          blocked: false,
+          blockedAt: null,
           queuePaused: false,
           pauseReason: null,
+          ...(deviceFingerprint ? { deviceFingerprint } : {}),
           sims,
           todaySentCount: 0,
           todayDate,
@@ -1762,6 +1823,13 @@ async function startServer() {
     getBackendService,
   });
 
+  // Register App Update Settings, Guest Plan Checkout, Paid-But-Unclaimed Recovery & Account Linking routes
+  registerFeatureRoutes({
+    app,
+    firebaseConfig,
+    getBackendService,
+  });
+
   // Catch-all 404 for unknown /api routes
   app.use('/api', (_req, res) => {
     res.status(404).json({
@@ -1867,6 +1935,10 @@ async function startServer() {
         '/admin/*',
         '/login',
         '/login/*',
+        '/checkout',
+        '/checkout/*',
+        '/claim',
+        '/claim-payment',
         '/status',
         '/docs',
         '/docs/*',

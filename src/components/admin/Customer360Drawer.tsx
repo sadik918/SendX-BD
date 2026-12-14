@@ -5,6 +5,8 @@ import {
   Globe,
   KeyRound,
   LifeBuoy,
+  Link2,
+  Mail,
   MessageSquare,
   PlusCircle,
   Power,
@@ -22,6 +24,7 @@ import type {
   WebsiteRecord,
 } from '../../types/models';
 import { buildCustomer7DayUsageSeries } from '../../utils/adminTabHelpers';
+import { formatLinkedProvidersSummaryBn } from '../../utils/checkoutRecoveryRules';
 import { formatDateOnly, formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { usePreferences } from '../PreferencesContext';
 
@@ -44,6 +47,7 @@ interface Customer360DrawerProps {
   onClose: () => void;
   onOpenAdjust: (customer: UserProfile) => void;
   onOpenLimits: (customer: UserProfile) => void;
+  onOpenAssistEmail?: (customer: UserProfile) => void;
   onToggleStatus: (customer: UserProfile) => void;
 }
 
@@ -61,6 +65,7 @@ export function Customer360Drawer({
   onClose,
   onOpenAdjust,
   onOpenLimits,
+  onOpenAssistEmail,
   onToggleStatus,
 }: Customer360DrawerProps) {
   const { tr } = usePreferences();
@@ -166,6 +171,23 @@ export function Customer360Drawer({
                 </span>
               )}
             </div>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[#4E5E59] pt-0.5">
+              <span className="inline-flex items-center gap-1 font-semibold text-[#0E6B5C]">
+                <Link2 className="w-3 h-3" />
+                {tr('যুক্ত লগইন:', 'Sign-in:')}{' '}
+                <span data-no-translate="true">
+                  {formatLinkedProvidersSummaryBn(customer.linkedProviders, customer.googleEmail)}
+                </span>
+              </span>
+              {customer.pendingEmailChange && (
+                <span className="px-2 py-0.5 rounded bg-[#FFF8EB] border border-[#F3D79B] text-[#7A4F00] font-semibold">
+                  {tr('অপেক্ষমাণ ইমেইল:', 'Pending email:')}{' '}
+                  <span data-no-translate="true" className="font-mono">
+                    {customer.pendingEmailChange}
+                  </span>
+                </span>
+              )}
+            </div>
           </div>
 
           <button
@@ -199,6 +221,17 @@ export function Customer360Drawer({
               >
                 <Sliders className="w-3.5 h-3.5" />
                 {tr('লিমিট সেটিংস', 'Limits')}
+              </button>
+            )}
+            {onOpenAssistEmail && (canToggleStatus || canAdjustBalance) && (
+              <button
+                type="button"
+                onClick={() => onOpenAssistEmail(customer)}
+                data-testid="drawer-assist-email-btn"
+                className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] hover:bg-[#FAF6F0] text-xs font-semibold text-[#122622] inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Mail className="w-3.5 h-3.5 text-[#0E6B5C]" />
+                {tr('ইমেইল পরিবর্তন সহায়তা', 'Assist Email Change')}
               </button>
             )}
             {canToggleStatus && (

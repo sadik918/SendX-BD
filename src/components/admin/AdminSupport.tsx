@@ -27,7 +27,7 @@ import {
   SUPPORT_CATEGORY_LABELS_BN,
   SUPPORT_STATUS_LABELS_BN,
 } from '../../utils/prompt08Rules';
-import { auth } from '../../lib/firebase';
+import { getPortalAuth } from '../../lib/firebase';
 import { formatDateTime } from '../../utils/smsUtils';
 import { useOffline, useOfflineDraft } from '../OfflineContext';
 import { usePreferences } from '../PreferencesContext';
@@ -73,7 +73,7 @@ export function AdminSupport({ tickets, onShowToast }: AdminSupportProps) {
 
   const replyDraft = useOfflineDraft(
     `admin_support_reply_${selectedTicket?.id || 'none'}`,
-    auth.currentUser?.uid,
+    getPortalAuth('admin').currentUser?.uid,
     { replyText: '' }
   );
 

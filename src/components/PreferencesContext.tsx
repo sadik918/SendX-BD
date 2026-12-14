@@ -8,7 +8,7 @@ import React, {
   useState,
 } from 'react';
 import { doc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { getPortalDb, type AuthPortalScope } from '../lib/firebase';
 import type {
   LanguagePreference,
   TextSizePreference,
@@ -260,10 +260,11 @@ function useDomUiChromeTranslator(language: LanguagePreference) {
 
 interface PreferencesProviderProps {
   uid: string | null;
+  portal?: AuthPortalScope;
   children: React.ReactNode;
 }
 
-export function PreferencesProvider({ uid, children }: PreferencesProviderProps) {
+export function PreferencesProvider({ uid, portal, children }: PreferencesProviderProps) {
   const [prefs, setPrefs] = useState<UserPreferences>(() => loadLocalPreferences());
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() =>
     typeof window !== 'undefined' && window.matchMedia
@@ -294,7 +295,7 @@ export function PreferencesProvider({ uid, children }: PreferencesProviderProps)
   // Sync per-account preferences from Firestore userPreferences/{uid}
   useEffect(() => {
     if (!uid) return;
-    const prefRef = doc(db, 'userPreferences', uid);
+    const prefRef = doc(getPortalDb(portal), 'userPreferences', uid);
     const unsub = onSnapshot(
       prefRef,
       (snap) => {
@@ -308,7 +309,7 @@ export function PreferencesProvider({ uid, children }: PreferencesProviderProps)
       }
     );
     return unsub;
-  }, [uid]);
+  }, [uid, portal]);
 
   const effectiveTheme = resolveEffectiveTheme(prefs.theme, systemPrefersDark);
   const effectiveReduceMotion = prefs.reduceMotion || systemReduceMotion;
@@ -341,7 +342,7 @@ export function PreferencesProvider({ uid, children }: PreferencesProviderProps)
     (next: UserPreferences) => {
       if (!uid) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      const prefRef = doc(db, 'userPreferences', uid);
+      const prefRef = doc(getPortalDb(portal), 'userPreferences', uid);
       void setDoc(
         prefRef,
         {
@@ -357,7 +358,7 @@ export function PreferencesProvider({ uid, children }: PreferencesProviderProps)
         // Non-fatal: localStorage already preserved
       });
     },
-    [uid]
+    [uid, portal]
   );
 
   const updatePreferences = useCallback(

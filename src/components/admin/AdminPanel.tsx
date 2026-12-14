@@ -11,6 +11,7 @@ import {
   ClipboardList,
   Clock,
   CreditCard,
+  Download,
   HardDriveDownload,
   HeartPulse,
   LayoutDashboard,
@@ -22,6 +23,7 @@ import {
   MoreHorizontal,
   Palette,
   Radio,
+  ReceiptText,
   RefreshCw,
   Send,
   Settings,
@@ -32,6 +34,7 @@ import {
   Smartphone,
   Tag,
   TrendingUp,
+  Unlink2,
   UserCog,
   Users,
   Wallet,
@@ -42,6 +45,7 @@ import { DEFAULT_SIM_ALERT_SETTINGS } from '../../config/appConfig';
 import {
   evaluateOwnerAlertsApi,
   fetchAdminMessagesOnce,
+  fetchGatewayDevicesOnce,
   logoutAccount,
   logoutAllDevicesApi,
   savePublicContactSettings,
@@ -64,6 +68,7 @@ import {
   subscribeOwnerAlertRules,
   subscribeOwnerAlerts,
   subscribePaymentAudits,
+  subscribePaymentPublicSettings,
   subscribeSimAlertSettings,
   subscribeSimStock,
   subscribeWebhookRejections,
@@ -88,6 +93,7 @@ import type {
   OwnerAlertRuleSettings,
   OwnerAlertTargetTab,
   PaymentAuditRecord,
+  PaymentPublicSettings,
   PlanRecord,
   PublicSettings,
   PublicSiteContent,
@@ -99,7 +105,12 @@ import type {
   UserProfile,
   WebhookRejectionRecord,
 } from '../../types/models';
-import { getTodayDateKey, isDeviceOnline } from '../../utils/gatewayRules';
+import {
+  computePhoneSyncedBundleSummary,
+  getTodayDateKey,
+  isDeviceOnline,
+} from '../../utils/gatewayRules';
+import { formatRelativeLastSeenBn } from '../../utils/adminTabHelpers';
 import type { AdminTabId } from '../../utils/portalRules';
 import { getLicenceStatusLabelBn } from '../../utils/prompt04Rules';
 import {
@@ -114,7 +125,7 @@ import {
   hasPlaceholderOrMissingFooterContact,
   validateBdContactPhone,
 } from '../../utils/adminTabHelpers';
-import { computeSimStockSummary, formatDateTime, formatNumber } from '../../utils/smsUtils';
+import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { AccountSecurityPanel } from '../AccountSecurityPanel';
 import { useBrand } from '../BrandContext';
 import { BrandWordmark } from '../BrandWordmark';
@@ -143,10 +154,12 @@ import { AdminProfit } from './AdminProfit';
 import { AdminProviders } from './AdminProviders';
 import { AdminReports } from './AdminReports';
 import { AdminSecuritySettings } from './AdminSecuritySettings';
+import { AdminAppUpdate } from './AdminAppUpdate';
 import { AdminSetupGuide } from './AdminSetupGuide';
 import { AdminSimStock } from './AdminSimStock';
 import { AdminStaff } from './AdminStaff';
 import { AdminSupport } from './AdminSupport';
+import { AdminUnclaimedPayments } from './AdminUnclaimedPayments';
 
 interface AdminPanelProps {
   adminUser: UserProfile;
@@ -181,6 +194,7 @@ export function AdminPanel({
     useOffline();
   const isSingleUser = edition.mode === 'single_user';
   const effectiveTenantId = portalSession?.tenantId ?? tenantId ?? null;
+  const isPlatformOwner = Boolean(portalSession?.isOwner && !portalSession?.isTenantOwner);
 
   const actorSession: AdminActorSession = useMemo(() => {
     if (
@@ -218,6 +232,7 @@ export function AdminPanel({
         candidate === 'plans' ||
         candidate === 'coupons' ||
         candidate === 'payments' ||
+        candidate === 'unclaimed_payments' ||
         candidate === 'abuse' ||
         candidate === 'support');
     if (blockedInSingleUser || !canActorAccessTab(actorSession, candidate)) {
@@ -251,6 +266,14 @@ export function AdminPanel({
   const [allPurchases, setAllPurchases] = useState<PurchaseRecord[]>([]);
   const [paymentAudits, setPaymentAudits] = useState<PaymentAuditRecord[]>([]);
   const [webhookRejections, setWebhookRejections] = useState<WebhookRejectionRecord[]>([]);
+  const [paymentPublic, setPaymentPublic] = useState<PaymentPublicSettings>({
+    topUpRateBdt: 0.3,
+    minTopUpSms: 100,
+    payverifyConfigured: false,
+    payverifyConnected: false,
+    lastTestedAt: null,
+    updatedAt: null,
+  });
   const [licences, setLicences] = useState<LicenceRecord[]>([]);
   const [licenceAudits, setLicenceAudits] = useState<LicenceAuditRecord[]>([]);
   const [editionAudits, setEditionAudits] = useState<EditionAuditRecord[]>([]);
@@ -344,6 +367,19 @@ export function AdminPanel({
     [effectiveTenantId, isOnline, getBlockedMessage, markSynced]
   );
 
+  const handleRefreshGatewayDevices = useCallback(async () => {
+    if (!isOnline) return;
+    try {
+      const fresh = await fetchGatewayDevicesOnce(effectiveTenantId, {
+        includeUnscopedOwnerDevices: isPlatformOwner,
+      });
+      setGatewayDevices(fresh);
+      markSynced();
+    } catch {
+      // Keep previous devices intact on transient refresh errors (no-flap UI)
+    }
+  }, [effectiveTenantId, isPlatformOwner, isOnline, markSynced]);
+
   useEffect(() => {
     if (activeTab !== 'queue' || !queueAutoRefresh || !isOnline) return;
     const interval = setInterval(() => {
@@ -389,6 +425,9 @@ export function AdminPanel({
     }
 
     const unsubs: Array<() => void> = [
+      subscribePaymentPublicSettings((settings) => {
+        setPaymentPublic(settings);
+      }, effectiveTenantId),
       subscribeAllUsers((items) => {
         setAllUsers(items);
         markSynced();
@@ -405,10 +444,14 @@ export function AdminPanel({
         setSimStockEntries(items);
         markSynced();
       }, effectiveTenantId),
-      subscribeGatewayDevices((items) => {
-        setGatewayDevices(items);
-        markSynced();
-      }, effectiveTenantId),
+      subscribeGatewayDevices(
+        (items) => {
+          setGatewayDevices(items);
+          markSynced();
+        },
+        effectiveTenantId,
+        { includeUnscopedOwnerDevices: isPlatformOwner }
+      ),
       subscribeGatewayAlerts(setGatewayAlerts, effectiveTenantId),
       subscribeGatewayCommands(setGatewayCommands, effectiveTenantId),
       subscribeSimAlertSettings(setSimAlerts, effectiveTenantId),
@@ -444,7 +487,7 @@ export function AdminPanel({
         }
       }
     };
-  }, [adminUser.uid, actorSession.isOwner, effectiveTenantId, markSynced]);
+  }, [adminUser.uid, actorSession.isOwner, effectiveTenantId, isPlatformOwner, markSynced]);
 
   useEffect(() => {
     if (reconnectTick === 0 || !actorSession.isOwner) return;
@@ -467,7 +510,6 @@ export function AdminPanel({
   const customers = allUsers.filter((u) => u.role === 'customer');
   const totalSmsSold = customers.reduce((sum, c) => sum + (c.totalCreditsGiven || 0), 0);
   const totalPendingParts = pendingMessages.reduce((sum, m) => sum + (m.parts || 0), 0);
-  const simSummary = computeSimStockSummary(simStockEntries, totalSmsSold, simAlerts);
 
   const activeDevices = gatewayDevices.filter((d) => d.status === 'active');
   const onlineDevices = activeDevices.filter((d) => {
@@ -475,12 +517,16 @@ export function AdminPanel({
       d.lastSeenAt && typeof d.lastSeenAt.toMillis === 'function' ? d.lastSeenAt.toMillis() : null;
     return isDeviceOnline(d.status, ms, nowMs);
   });
-  const reportedPhoneBundle = activeDevices.reduce(
-    (sum, d) => sum + (d.sims ?? []).reduce((s, sim) => s + (sim.bundleRemaining || 0), 0),
-    0
+  const phoneBundleSummary = useMemo(
+    () => computePhoneSyncedBundleSummary(gatewayDevices, simAlerts, nowMs),
+    [gatewayDevices, simAlerts, nowMs]
   );
-  const hasReportedPhoneSims = activeDevices.some((d) => (d.sims ?? []).length > 0);
-  const effectiveSimRemaining = hasReportedPhoneSims ? reportedPhoneBundle : simSummary.remaining;
+  const effectiveSimRemaining = phoneBundleSummary.remainingSms ?? 0;
+  const soldExceedsPhoneBundle =
+    phoneBundleSummary.hasSyncedData && totalSmsSold > effectiveSimRemaining;
+  const soldPhoneBundleDeficit = soldExceedsPhoneBundle
+    ? totalSmsSold - effectiveSimRemaining
+    : 0;
   const lowBundleDevices = activeDevices.filter(
     (d) => d.lastAlertLevel && d.lastAlertLevel !== 'ok'
   );
@@ -518,6 +564,7 @@ export function AdminPanel({
     (c) => c.status === 'pending_approval' || c.status === 'reduced_pending_confirm'
   ).length;
   const unreadTicketsCount = supportTickets.filter((t) => t.unreadByAdmin).length;
+  const unclaimedPaidCount = allPurchases.filter((p) => p.status === 'paid_unclaimed').length;
 
   const queueCounts = useMemo(() => {
     let pending = 0;
@@ -574,6 +621,7 @@ export function AdminPanel({
         { id: 'branding', label: tr('ব্র্যান্ডিং ও CMS', 'Branding & CMS'), icon: Palette },
         { id: 'staff', label: tr('স্টাফ ও অনুমতি', 'Staff & Permissions'), icon: UserCog },
         { id: 'security', label: tr('নিরাপত্তা ও ডোমেইন', 'Security & Domain'), icon: Shield },
+        { id: 'app_update', label: tr('অ্যাপ আপডেট', 'App Update'), icon: Download },
         { id: 'backup', label: tr('ব্যাকআপ ও রিস্টোর', 'Backup & Restore'), icon: HardDriveDownload },
         { id: 'health', label: tr('সিস্টেম হেলথ', 'System Health'), icon: Activity },
         { id: 'audits', label: tr('অডিট লগ', 'Audit Log'), icon: ClipboardList },
@@ -590,6 +638,12 @@ export function AdminPanel({
         { id: 'gateway', label: tr('গেটওয়ে ফোন', 'Gateway Phone'), icon: Radio },
         { id: 'gateway_health', label: tr('গেটওয়ে হেলথ', 'Gateway Health'), icon: HeartPulse },
         { id: 'payments', label: tr('পেমেন্ট সেটিংস', 'Payment Settings'), icon: Wallet },
+        {
+          id: 'unclaimed_payments',
+          label: tr('অদাবিকৃত পেমেন্ট', 'Unclaimed Payments'),
+          icon: ReceiptText,
+          badgeCount: unclaimedPaidCount,
+        },
         { id: 'profit', label: tr('লাভের হিসাব', 'Profit & Cost'), icon: TrendingUp },
         { id: 'reports', label: tr('রিপোর্ট', 'Reports'), icon: BarChart3 },
         { id: 'customers', label: tr('গ্রাহক তালিকা', 'Customers'), icon: Users },
@@ -615,6 +669,7 @@ export function AdminPanel({
         { id: 'branding', label: tr('ব্র্যান্ডিং ও CMS', 'Branding & CMS'), icon: Palette },
         { id: 'staff', label: tr('স্টাফ ও অনুমতি', 'Staff & Permissions'), icon: UserCog },
         { id: 'security', label: tr('নিরাপত্তা ও ডোমেইন', 'Security & Domain'), icon: Shield },
+        { id: 'app_update', label: tr('অ্যাপ আপডেট', 'App Update'), icon: Download },
         { id: 'backup', label: tr('ব্যাকআপ ও রিস্টোর', 'Backup & Restore'), icon: HardDriveDownload },
         { id: 'health', label: tr('সিস্টেম হেলথ', 'System Health'), icon: Activity },
         { id: 'audits', label: tr('অডিট লগ', 'Audit Log'), icon: ClipboardList },
@@ -669,7 +724,7 @@ export function AdminPanel({
 
   const handleSignOut = async () => {
     clearPortalOfflineData('admin', adminUser.uid);
-    await logoutAccount();
+    await logoutAccount('admin');
     onAfterSignOut();
   };
 
@@ -705,7 +760,7 @@ export function AdminPanel({
     setSecurityBusy(true);
     try {
       clearPortalOfflineData('admin', adminUser.uid);
-      await logoutAllDevicesApi();
+      await logoutAllDevicesApi('admin');
       setSecurityModalOpen(false);
       onAfterSignOut();
     } catch (err) {
@@ -893,44 +948,66 @@ export function AdminPanel({
         </div>
       </aside>
 
-      {/* Mobile Compact Header */}
-      <header className="no-print lg:hidden sticky top-0 z-30 min-h-[56px] bg-white/95 backdrop-blur-md border-b border-[#E8E2D9] px-3 py-1.5 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            onClick={() => handleSelectTab('dashboard')}
-            aria-label="সুপার অ্যাডমিন ড্যাশবোর্ড"
-            className="cursor-pointer min-w-0"
-          >
-            <BrandWordmark size="sm" />
-          </button>
-          <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-bold text-[#0E6B5C] bg-[#EAF4F2] px-2 py-0.5 rounded-lg shrink-0">
-            <ShieldCheck className="w-3 h-3" />
-            {actorSession.isOwner ? 'মালিক' : roleBadgeLabel}
-          </span>
-        </div>
+      {/* Mobile Compact Header + Always-Visible Admin Identity */}
+      <header className="no-print lg:hidden sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E8E2D9]">
+        <div className="min-h-[54px] px-3 py-1.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => handleSelectTab('dashboard')}
+              aria-label="সুপার অ্যাডমিন ড্যাশবোর্ড"
+              className="cursor-pointer min-w-0"
+            >
+              <BrandWordmark size="sm" />
+            </button>
+          </div>
 
-        <div className="flex items-center gap-1 shrink-0">
-          <QuickThemeLangControls compact />
-          <button
-            type="button"
-            onClick={() => {
-              setSecurityNotice(null);
-              setSecurityModalOpen(true);
-            }}
-            aria-label="নিরাপত্তা ও সেশন"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#4E5E59] hover:bg-[#FAF6F0] cursor-pointer"
+          <div className="flex items-center gap-1 shrink-0">
+            <QuickThemeLangControls compact />
+            <button
+              type="button"
+              onClick={() => {
+                setSecurityNotice(null);
+                setSecurityModalOpen(true);
+              }}
+              aria-label="নিরাপত্তা ও সেশন"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#4E5E59] hover:bg-[#FAF6F0] cursor-pointer"
+            >
+              <Lock className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              aria-label="লগআউট"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+        <div
+          data-testid="admin-mobile-identity"
+          className="px-3 py-1.5 border-t border-[#F0EAE1] bg-[#FAF6F0]/90 flex items-center justify-between gap-2 text-[11px]"
+        >
+          <span
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-bold shrink-0 ${
+              actorSession.isOwner
+                ? 'bg-[#EAF4F2] text-[#0E6B5C] border-[#CBE5DF]'
+                : 'bg-[#FFF8EB] text-[#8F5B00] border-[#F2D59B]'
+            }`}
           >
-            <Lock className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleSignOut()}
-            aria-label="লগআউট"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
+            <ShieldCheck className="w-3 h-3" />
+            {actorSession.isOwner ? tr('মালিক', 'Owner') : roleBadgeLabel}
+          </span>
+          <div className="min-w-0 flex items-center gap-1.5 truncate">
+            <span data-no-translate="true" className="font-bold text-[#122622] truncate">
+              {adminUser.name}
+            </span>
+            <span className="text-[#9AA8A3] shrink-0">·</span>
+            <span data-no-translate="true" className="text-[#5A6A65] truncate">
+              {adminUser.email}
+            </span>
+          </div>
         </div>
       </header>
 
@@ -965,7 +1042,13 @@ export function AdminPanel({
               <ShieldCheck className="w-3.5 h-3.5" />
               {roleBadgeLabel}
             </span>
-            <span data-no-translate="true" className="text-[#5A6A65] truncate">{adminUser.email}</span>
+            <span data-no-translate="true" className="text-[#122622] font-bold truncate">
+              {adminUser.name}
+            </span>
+            <span className="text-[#C7BEB1] shrink-0">·</span>
+            <span data-no-translate="true" className="text-[#5A6A65] truncate">
+              {adminUser.email}
+            </span>
           </div>
           <div className="flex items-center gap-2.5 text-xs text-[#5A6A65] shrink-0">
             <span>{isSingleUser ? 'Single-User মোড' : 'Provider মোড'}</span>
@@ -1158,8 +1241,8 @@ export function AdminPanel({
                 </div>
               )}
 
-              {/* Sold Credit Exceeds SIM Stock Warning Card (Provider mode only) */}
-              {!isSingleUser && simSummary.soldExceedsStock && (
+              {/* Sold Credit Exceeds Phone-Synced SIM Bundle Warning Card (Provider mode only) */}
+              {!isSingleUser && soldExceedsPhoneBundle && (
                 <div
                   role="alert"
                   data-testid="sold-exceeds-stock-warning"
@@ -1168,11 +1251,11 @@ export function AdminPanel({
                   <AlertTriangle className="w-6 h-6 text-[#E9A426] shrink-0 mt-0.5" />
                   <div className="space-y-1">
                     <div className="text-base font-bold text-[#7A4F00]">
-                      বিক্রি করা SMS ক্রেডিট SIM স্টকের চেয়ে বেশি!
+                      বিক্রি করা SMS ক্রেডিট ফোনের SIM বান্ডেলের চেয়ে বেশি!
                     </div>
                     <p className="text-sm text-[#6B4A0D] leading-relaxed tabular-nums">
-                      গ্রাহকদের দেওয়া মোট ক্রেডিট <strong>{formatNumber(totalSmsSold)} SMS</strong>, কিন্তু অবশিষ্ট SIM স্টক আছে{' '}
-                      <strong>{formatNumber(simSummary.remaining)} SMS</strong> (ঘাটতি {formatNumber(simSummary.deficit)} SMS)।
+                      গ্রাহকদের দেওয়া মোট ক্রেডিট <strong>{formatNumber(totalSmsSold)} SMS</strong>, কিন্তু ফোনে অবশিষ্ট SIM বান্ডেল আছে{' '}
+                      <strong>{formatNumber(effectiveSimRemaining)} SMS</strong> (ঘাটতি {formatNumber(soldPhoneBundleDeficit)} SMS)।
                     </p>
                   </div>
                 </div>
@@ -1233,17 +1316,21 @@ export function AdminPanel({
                   <div
                     data-testid="admin-sim-remaining"
                     className={`text-3xl font-bold tabular-nums ${
-                      (hasReportedPhoneSims
-                        ? reportedPhoneBundle <= simAlerts.thresholdLow
-                        : !isSingleUser && simSummary.soldExceedsStock)
+                      phoneBundleSummary.hasSyncedData &&
+                      (effectiveSimRemaining <= simAlerts.thresholdLow ||
+                        (!isSingleUser && soldExceedsPhoneBundle))
                         ? 'text-[#9B1C1C]'
                         : 'brand-text'
                     }`}
                   >
-                    {formatNumber(effectiveSimRemaining)}
+                    {phoneBundleSummary.hasSyncedData ? formatNumber(effectiveSimRemaining) : '—'}
                   </div>
                   <div className="text-xs text-[#6B7A75] tabular-nums">
-                    {hasReportedPhoneSims ? 'ফোন SIM রিপোর্ট অনুযায়ী' : 'SIM স্টক তালিকা অনুযায়ী'}
+                    {phoneBundleSummary.hasSyncedData
+                      ? phoneBundleSummary.anyPhoneOnline
+                        ? 'ফোন থেকে sync করা'
+                        : `শেষ sync: ${formatRelativeLastSeenBn(phoneBundleSummary.lastSyncedMs, nowMs)}, ফোন অফলাইন`
+                      : 'ফোন থেকে sync হয়নি'}
                   </div>
                 </button>
 
@@ -1379,6 +1466,40 @@ export function AdminPanel({
                   </button>
                 )}
 
+                {!isSingleUser && canActorAccessTab(actorSession, 'payments') && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('payments')}
+                    data-testid="admin-payverify-integration-card"
+                    className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-sm font-bold text-[#122622]">PayVerify ইন্টিগ্রেশন</div>
+                      <span
+                        data-testid="admin-payverify-card-badge"
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border text-[11px] font-bold shrink-0 ${
+                          paymentPublic.payverifyConnected
+                            ? 'bg-[#EEF8F2] border-[#B6E2C8] text-[#146C3C]'
+                            : 'bg-[#FDF2F2] border-[#F5C6C6] text-[#9B1C1C]'
+                        }`}
+                      >
+                        {paymentPublic.payverifyConnected ? (
+                          <span className="w-2 h-2 rounded-full bg-[#16A34A]" aria-hidden="true" />
+                        ) : (
+                          <Unlink2 className="w-3 h-3" aria-hidden="true" />
+                        )}
+                        {paymentPublic.payverifyConnected ? 'সংযুক্ত আছে' : 'সংযোগ বিচ্ছিন্ন'}
+                      </span>
+                    </div>
+                    <div className="text-xs text-[#5A6A65] tabular-nums">
+                      সর্বশেষ পরীক্ষা:{' '}
+                      {paymentPublic.lastTestedAt
+                        ? formatDateTime(new Date(paymentPublic.lastTestedAt))
+                        : 'এখনও পরীক্ষা করা হয়নি'}
+                    </div>
+                  </button>
+                )}
+
                 {actorSession.isOwner && (
                   <button
                     type="button"
@@ -1428,6 +1549,7 @@ export function AdminPanel({
               alerts={gatewayAlerts}
               alertSettings={simAlerts}
               commands={gatewayCommands}
+              onRefreshDevices={handleRefreshGatewayDevices}
               onShowToast={showToast}
             />
           )}
@@ -1461,6 +1583,8 @@ export function AdminPanel({
               isSingleUserMode={isSingleUser}
               purchases={allPurchases}
               simStock={simStockEntries}
+              gatewayDevices={gatewayDevices}
+              nowMs={nowMs}
               messages={allMessages}
               users={customers}
               plans={plans}
@@ -1535,6 +1659,8 @@ export function AdminPanel({
               adminUid={adminUser.uid}
               actorSession={actorSession}
               entries={simStockEntries}
+              gatewayDevices={gatewayDevices}
+              nowMs={nowMs}
               alertSettings={simAlerts}
               totalCreditsSold={isSingleUser ? 0 : totalSmsSold}
               onShowToast={showToast}
@@ -1567,8 +1693,22 @@ export function AdminPanel({
             <AdminStaff onShowToast={showToast} />
           )}
 
+          {activeTab === 'unclaimed_payments' &&
+            !isSingleUser &&
+            canActorAccessTab(actorSession, 'unclaimed_payments') && (
+              <AdminUnclaimedPayments
+                actorSession={actorSession}
+                customers={customers}
+                onShowToast={showToast}
+              />
+            )}
+
           {activeTab === 'security' && actorSession.isOwner && (
             <AdminSecuritySettings customers={customers} onShowToast={showToast} />
+          )}
+
+          {activeTab === 'app_update' && actorSession.isOwner && !effectiveTenantId && (
+            <AdminAppUpdate onShowToast={showToast} />
           )}
 
           {activeTab === 'backup' && actorSession.isOwner && !effectiveTenantId && (

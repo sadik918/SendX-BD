@@ -82,6 +82,8 @@ interface LandingPageProps {
   currentUser: UserProfile | null;
   initialLegalDoc?: LegalDocType | null;
   onOpenAuth: (mode: 'login' | 'register') => void;
+  onSelectPlan?: (planId: string) => void;
+  onNavigateClaim?: () => void;
   onEnterPanel: () => void;
   onNavigateStatus?: () => void;
   onNavigateDocs?: () => void;
@@ -98,6 +100,8 @@ export function LandingPage({
   currentUser,
   initialLegalDoc = null,
   onOpenAuth,
+  onSelectPlan,
+  onNavigateClaim,
   onEnterPanel,
   onNavigateStatus,
   onNavigateDocs,
@@ -116,6 +120,7 @@ export function LandingPage({
 
   const docsHref = buildTenantPrefixedPath('/docs', tenantSlug);
   const statusHref = buildTenantPrefixedPath('/status', tenantSlug);
+  const claimHref = buildTenantPrefixedPath('/claim', tenantSlug);
   const homeHref = buildTenantPrefixedPath('/', tenantSlug);
 
   const openLegalModal = (docType: LegalDocType) => {
@@ -717,7 +722,16 @@ export function LandingPage({
 
                         <button
                           type="button"
-                          onClick={() => (currentUser ? onEnterPanel() : onOpenAuth('register'))}
+                          data-testid={`landing-select-plan-${plan.id}`}
+                          onClick={() => {
+                            if (onSelectPlan) {
+                              onSelectPlan(plan.id);
+                            } else if (currentUser) {
+                              onEnterPanel();
+                            } else {
+                              onOpenAuth('register');
+                            }
+                          }}
                           className={`mt-7 w-full min-h-[46px] px-4 py-2.5 rounded-xl font-semibold text-sm transition-colors cursor-pointer ${
                             plan.isPopular
                               ? 'brand-bg text-white'
@@ -731,6 +745,23 @@ export function LandingPage({
                   })}
                 </div>
               )}
+
+              <div className="pt-2 text-center">
+                <a
+                  href={claimHref}
+                  onClick={(e) => {
+                    if (onNavigateClaim) {
+                      e.preventDefault();
+                      onNavigateClaim();
+                    }
+                  }}
+                  data-testid="plans-claim-payment-link"
+                  className="inline-flex items-center gap-1.5 text-sm font-semibold brand-text hover:underline"
+                >
+                  {tr('পেমেন্ট করেছি, অ্যাকাউন্ট পাইনি?', 'Paid already, but did not get an account?')}
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </a>
+              </div>
             </div>
           </section>
         )}
@@ -851,6 +882,21 @@ export function LandingPage({
               >
                 {tr('API ডক্স', 'API Docs')}
               </a>
+              {!isSingleUser && (
+                <a
+                  href={claimHref}
+                  onClick={(e) => {
+                    if (onNavigateClaim) {
+                      e.preventDefault();
+                      onNavigateClaim();
+                    }
+                  }}
+                  data-testid="footer-link-claim"
+                  className="hover:underline cursor-pointer"
+                >
+                  {tr('পেমেন্ট করেছি, অ্যাকাউন্ট পাইনি', 'Claim Unclaimed Payment')}
+                </a>
+              )}
             </div>
           </div>
 

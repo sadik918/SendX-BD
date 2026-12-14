@@ -5,6 +5,8 @@ import {
   Clock,
   Eye,
   FlaskConical,
+  Link2,
+  Mail,
   PlusCircle,
   Power,
   Search,
@@ -14,6 +16,7 @@ import {
   Webhook,
   X,
 } from 'lucide-react';
+import { adminAssistEmailChangeApi } from '../../services/featureService';
 import {
   adminAdjustCustomerBalanceApi,
   adminToggleCustomerStatusApi,
@@ -41,6 +44,7 @@ import type {
   WebsiteRecord,
 } from '../../types/models';
 import { filterAndPaginateCustomers } from '../../utils/adminTabHelpers';
+import { formatLinkedProvidersSummaryBn } from '../../utils/checkoutRecoveryRules';
 import { DEFAULT_GLOBAL_ABUSE_SETTINGS } from '../../utils/prompt08Rules';
 import {
   canActorPerformPermission,
@@ -134,6 +138,13 @@ export function AdminCustomers({
   const [devControlReason, setDevControlReason] = useState('');
   const [devControlSaving, setDevControlSaving] = useState(false);
   const [devControlError, setDevControlError] = useState<string | null>(null);
+
+  // Admin-assisted email change/transfer modal
+  const [assistEmailTarget, setAssistEmailTarget] = useState<UserProfile | null>(null);
+  const [assistNewEmail, setAssistNewEmail] = useState('');
+  const [assistReason, setAssistReason] = useState('');
+  const [assistSaving, setAssistSaving] = useState(false);
+  const [assistError, setAssistError] = useState<string | null>(null);
 
   const reloadAbuseData = async () => {
     if (canManageAbuse) {
@@ -418,6 +429,54 @@ export function AdminCustomers({
     }
   };
 
+  const openAssistEmailModal = (customer: UserProfile) => {
+    if (!canToggleStatus && !canAdjustBalance) return;
+    setAssistEmailTarget(customer);
+    setAssistNewEmail('');
+    setAssistReason('');
+    setAssistError(null);
+  };
+
+  const handleConfirmAssistEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!assistEmailTarget || assistSaving) return;
+    setAssistError(null);
+    if (!isOnline) {
+      const msg = getBlockedMessage();
+      setAssistError(msg);
+      onShowToast?.(msg, 'error');
+      return;
+    }
+    const cleanNewEmail = assistNewEmail.trim().toLowerCase();
+    if (!cleanNewEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanNewEmail)) {
+      setAssistError('সঠিক নতুন ইমেইল ঠিকানা লিখুন।');
+      return;
+    }
+    if (assistReason.trim().length < 4) {
+      setAssistError('ইমেইল পরিবর্তনের কারণ লেখা বাধ্যতামূলক (কমপক্ষে ৪ অক্ষর)।');
+      return;
+    }
+    setAssistSaving(true);
+    try {
+      const res = await adminAssistEmailChangeApi(
+        assistEmailTarget.uid,
+        cleanNewEmail,
+        assistReason.trim()
+      );
+      setAssistEmailTarget(null);
+      setAssistNewEmail('');
+      setAssistReason('');
+      setActionBanner({ ok: true, text: res.message });
+      onShowToast?.(res.message, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'ইমেইল পরিবর্তন সহায়তা সম্পন্ন করা যায়নি।';
+      setAssistError(msg);
+      onShowToast?.(msg, 'error');
+    } finally {
+      setAssistSaving(false);
+    }
+  };
+
   const [searchQuery, setSearchQuery] = useState('');
   const [planFilter, setPlanFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
@@ -612,6 +671,19 @@ export function AdminCustomers({
                         <div className="text-xs text-[#5A6A65]" data-no-translate="true">
                           {cust.email}
                         </div>
+                        <div className="text-[11px] text-[#0E6B5C] font-medium inline-flex flex-wrap items-center gap-1.5 mt-0.5">
+                          <span className="inline-flex items-center gap-1">
+                            <Link2 className="w-3 h-3 shrink-0" />
+                            <span data-no-translate="true">
+                              {formatLinkedProvidersSummaryBn(cust.linkedProviders, cust.googleEmail)}
+                            </span>
+                          </span>
+                          {cust.pendingEmailChange && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#FFF8EB] text-[#7A4F00] text-[10px] font-bold">
+                              ইমেইল পরিবর্তন অপেক্ষমাণ
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-[#6B7A75] tabular-nums mt-0.5">
                           আজ: ক্যাম্পেইন {formatNumber(usage.campaignPartsToday)} · OTP{' '}
                           {formatNumber(usage.otpPartsToday)}
@@ -786,6 +858,7 @@ export function AdminCustomers({
         onClose={() => setSelectedCustomer(null)}
         onOpenAdjust={(c) => openAdjustModal(c)}
         onOpenLimits={(c) => openLimitModal(c)}
+        onOpenAssistEmail={(c) => openAssistEmailModal(c)}
         onToggleStatus={(c) => void handleToggleActiveClick(c)}
       />
 
@@ -1182,6 +1255,101 @@ export function AdminCustomers({
                 className="min-h-[42px] px-5 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
               >
                 {devControlSaving ? 'প্রক্রিয়াধীন...' : 'নিশ্চিত করুন'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Owner/Admin Email Change Assist Modal */}
+      <Modal
+        open={Boolean(assistEmailTarget)}
+        title="ইমেইল পরিবর্তন সহায়তা"
+        onClose={() => !assistSaving && setAssistEmailTarget(null)}
+      >
+        {assistEmailTarget && (
+          <form onSubmit={handleConfirmAssistEmail} className="space-y-4">
+            <div className="rounded-xl bg-[#FAF6F0] border border-[#E8E2D9] p-3.5 text-xs sm:text-sm space-y-1 text-[#122622]">
+              <div className="font-bold flex items-center gap-1.5">
+                <Mail className="w-4 h-4 text-[#0E6B5C]" />
+                <span>{assistEmailTarget.name}</span>
+              </div>
+              <div className="text-[#5A6A65]">
+                বর্তমান ইমেইল:{' '}
+                <strong data-no-translate="true" className="text-[#122622]">
+                  {assistEmailTarget.email}
+                </strong>
+              </div>
+              <div className="text-[11px] text-[#0E6B5C]">
+                লগইন পদ্ধতি:{' '}
+                <span data-no-translate="true">
+                  {formatLinkedProvidersSummaryBn(
+                    assistEmailTarget.linkedProviders,
+                    assistEmailTarget.googleEmail
+                  )}
+                </span>
+              </div>
+            </div>
+
+            <p className="text-xs text-[#4E5E59] leading-relaxed">
+              গ্রাহকের ওয়ালেট, প্ল্যান ও API Key অপরিবর্তিত রেখে নতুন ইমেইলে অ্যাকাউন্ট স্থানান্তর করা হবে। সম্পূর্ণ কার্যক্রম অডিট লগে সংরক্ষিত হবে।
+            </p>
+
+            <div className="space-y-1.5">
+              <label htmlFor="assist-new-email" className="block text-sm font-medium text-[#2A3A35]">
+                নতুন ইমেইল ঠিকানা
+              </label>
+              <input
+                id="assist-new-email"
+                type="email"
+                required
+                value={assistNewEmail}
+                onChange={(e) => setAssistNewEmail(e.target.value)}
+                placeholder="new-email@example.com"
+                className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] text-sm focus:outline-none focus:border-[#0E6B5C]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="assist-email-reason" className="block text-sm font-medium text-[#2A3A35]">
+                কারণ (বাধ্যতামূলক — অডিট লগে সংরক্ষিত হবে)
+              </label>
+              <textarea
+                id="assist-email-reason"
+                rows={3}
+                required
+                maxLength={240}
+                value={assistReason}
+                onChange={(e) => setAssistReason(e.target.value)}
+                placeholder="যেমন: গ্রাহকের সাপোর্ট টিকেট ও পরিচয় যাচাই শেষে ইমেইল আপডেট করা হলো..."
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] text-sm focus:outline-none focus:border-[#0E6B5C]"
+              />
+            </div>
+
+            {assistError && (
+              <div
+                role="alert"
+                className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3 py-2 text-xs text-[#9B1C1C]"
+              >
+                {assistError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={assistSaving}
+                onClick={() => setAssistEmailTarget(null)}
+                className="min-h-[42px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              >
+                বাতিল
+              </button>
+              <button
+                type="submit"
+                disabled={assistSaving}
+                className="min-h-[42px] px-5 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {assistSaving ? 'প্রক্রিয়াধীন...' : 'ইমেইল পরিবর্তন নিশ্চিত করুন'}
               </button>
             </div>
           </form>

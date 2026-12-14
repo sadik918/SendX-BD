@@ -1,23 +1,103 @@
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Clock, FlaskConical, Play, XCircle } from 'lucide-react';
 import type { CustomerSandboxUsageState } from '../../services/prompt12Service';
 import type { SandboxMessageRecord } from '../../types/models';
-import { SANDBOX_TEST_NUMBERS } from '../../utils/prompt12Rules';
+import {
+  resolveEffectiveSandboxStatus,
+  SANDBOX_TEST_NUMBERS,
+} from '../../utils/prompt12Rules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { usePreferences } from '../PreferencesContext';
 
 interface CustomerSandboxLogProps {
   messages: SandboxMessageRecord[];
+  loading?: boolean;
   usageState: CustomerSandboxUsageState | null;
   onOpenPlayground: () => void;
 }
 
+function parseTimestampMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as { toMillis?: () => number; seconds?: number; _seconds?: number };
+    if (typeof obj.toMillis === 'function') {
+      const ms = obj.toMillis();
+      if (Number.isFinite(ms) && ms > 0) return ms;
+    }
+    const secs = typeof obj.seconds === 'number' ? obj.seconds : obj._seconds;
+    if (typeof secs === 'number' && Number.isFinite(secs) && secs > 0) {
+      return secs * 1000;
+    }
+  }
+  return null;
+}
+
+function getSandboxCreatedMs(
+  msg: SandboxMessageRecord,
+  firstSeenMap: Map<string, number>
+): number {
+  const explicit =
+    parseTimestampMs(msg.createdAtMs) ?? parseTimestampMs(msg.createdAt);
+  if (explicit !== null) return explicit;
+  const cached = firstSeenMap.get(msg.id);
+  if (cached !== undefined) return cached;
+  const anchored = Date.now();
+  firstSeenMap.set(msg.id, anchored);
+  return anchored;
+}
+
 export function CustomerSandboxLog({
   messages,
+  loading = false,
   usageState,
   onOpenPlayground,
 }: CustomerSandboxLogProps) {
   const { language, tr } = usePreferences();
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const firstSeenAtMapRef = useRef<Map<string, number>>(new Map());
+
+  const resolvedMessages = useMemo(() => {
+    return messages.map((msg) => {
+      const createdAtMs = getSandboxCreatedMs(msg, firstSeenAtMapRef.current);
+      const effective = resolveEffectiveSandboxStatus({
+        storedStatus: msg.status,
+        testScenario: msg.testScenario,
+        recipient: msg.recipient,
+        createdAtMs,
+        nowMs,
+      });
+      const failureReason =
+        effective.status === 'failed'
+          ? language === 'en'
+            ? 'Simulated gateway failure (test number 01700000002)'
+            : msg.failureReason || effective.failureReason
+          : msg.failureReason;
+
+      return {
+        msg,
+        createdAtMs,
+        effectiveStatus: effective.status,
+        effectiveFailureReason: failureReason,
+      };
+    });
+  }, [messages, nowMs, language]);
+
+  const hasInFlight = resolvedMessages.some(
+    (row) => row.effectiveStatus === 'pending' || row.effectiveStatus === 'sent'
+  );
+
+  // Smoothly progress Pending -> Sent (~0.9s) -> Delivered / Failed (~2.2s) without reload
+  useEffect(() => {
+    if (!hasInFlight) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 450);
+    return () => window.clearInterval(timer);
+  }, [hasInFlight]);
 
   return (
     <div className="space-y-6" data-testid="customer-sandbox-log-page">
@@ -89,11 +169,30 @@ export function CustomerSandboxLog({
             {tr('স্যান্ডবক্স টেস্ট SMS ইতিহাস', 'Sandbox Test SMS History')}
           </span>
           <span className="text-xs font-semibold text-[#5A6A65] tabular-nums">
-            {formatNumber(messages.length)} {tr('টি', 'entries')}
+            {loading && messages.length === 0
+              ? tr('লোড হচ্ছে...', 'Loading...')
+              : language === 'en'
+                ? `${formatNumber(messages.length)} entries`
+                : `${formatNumber(messages.length)}টি`}
           </span>
         </div>
 
-        {messages.length === 0 ? (
+        {loading && messages.length === 0 ? (
+          <div className="p-5 space-y-3" data-testid="sandbox-log-loading-skeleton">
+            {[0, 1, 2].map((i) => (
+              <div
+                key={i}
+                className="grid grid-cols-12 gap-3 items-center py-2.5 border-b border-[#F0EAE1] last:border-b-0"
+              >
+                <div className="col-span-3 h-4 rounded bg-[#ECE5DA] animate-pulse" />
+                <div className="col-span-4 h-4 rounded bg-[#F0EAE1] animate-pulse" />
+                <div className="col-span-1 h-4 rounded bg-[#ECE5DA] animate-pulse" />
+                <div className="col-span-2 h-4 rounded bg-[#ECE5DA] animate-pulse" />
+                <div className="col-span-2 h-4 rounded bg-[#F0EAE1] animate-pulse" />
+              </div>
+            ))}
+          </div>
+        ) : resolvedMessages.length === 0 ? (
           <div className="p-8 text-center text-sm text-[#5A6A65]">
             {tr(
               'এখনও কোনো স্যান্ডবক্স টেস্ট SMS পাঠানো হয়নি।',
@@ -113,7 +212,7 @@ export function CustomerSandboxLog({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F0EAE1]">
-                {messages.map((msg) => (
+                {resolvedMessages.map(({ msg, createdAtMs, effectiveStatus, effectiveFailureReason }) => (
                   <tr key={msg.id} className="align-top">
                     <td className="px-4 py-3 whitespace-nowrap">
                       <div className="font-mono text-xs font-bold text-[#122622] tabular-nums">
@@ -125,25 +224,27 @@ export function CustomerSandboxLog({
                       <div data-no-translate="true" className="text-xs text-[#2A3A35]">
                         {msg.text}
                       </div>
-                      {msg.failureReason && (
-                        <div className="text-[11px] text-[#9B1C1C] mt-1">{msg.failureReason}</div>
+                      {effectiveFailureReason && (
+                        <div className="text-[11px] text-[#9B1C1C] mt-1">
+                          {effectiveFailureReason}
+                        </div>
                       )}
                     </td>
                     <td className="px-4 py-3 text-right font-semibold tabular-nums">
                       {formatNumber(msg.parts)}
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
-                      {msg.status === 'delivered' ? (
+                      {effectiveStatus === 'delivered' ? (
                         <span className="inline-flex items-center gap-1 text-xs font-bold text-[#0E6B5C]">
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           {tr('ডেলিভার্ড (টেস্ট)', 'Delivered (Test)')}
                         </span>
-                      ) : msg.status === 'failed' ? (
+                      ) : effectiveStatus === 'failed' ? (
                         <span className="inline-flex items-center gap-1 text-xs font-bold text-[#9B1C1C]">
                           <XCircle className="w-3.5 h-3.5" />
                           {tr('ব্যর্থ (টেস্ট)', 'Failed (Test)')}
                         </span>
-                      ) : msg.status === 'sent' ? (
+                      ) : effectiveStatus === 'sent' ? (
                         <span className="inline-flex items-center gap-1 text-xs font-bold text-[#0E6B5C]">
                           <Clock className="w-3.5 h-3.5" />
                           {tr('পাঠানো (টেস্ট)', 'Sent (Test)')}
@@ -163,7 +264,7 @@ export function CustomerSandboxLog({
                             ? new Date(msg.failedAtMs)
                             : msg.sentAtMs
                               ? new Date(msg.sentAtMs)
-                              : msg.createdAt
+                              : msg.createdAt || new Date(createdAtMs)
                       )}
                     </td>
                   </tr>

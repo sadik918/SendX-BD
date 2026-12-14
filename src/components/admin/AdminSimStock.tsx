@@ -22,10 +22,13 @@ import {
 } from '../../services/firestoreService';
 import type {
   AdminActorSession,
+  GatewayDeviceRecord,
   PendingPhoneBundleRecord,
   SimAlertSettings,
   SimStockEntry,
 } from '../../types/models';
+import { formatRelativeLastSeenBn } from '../../utils/adminTabHelpers';
+import { computePhoneSyncedBundleSummary } from '../../utils/gatewayRules';
 import { getDhakaYmd } from '../../utils/prompt09Rules';
 import { computeSimStockSummary, formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
@@ -35,6 +38,8 @@ interface AdminSimStockProps {
   adminUid: string;
   actorSession?: AdminActorSession;
   entries: SimStockEntry[];
+  gatewayDevices?: GatewayDeviceRecord[];
+  nowMs?: number;
   alertSettings: SimAlertSettings;
   totalCreditsSold: number;
   onShowToast?: (msg: string, type?: 'success' | 'error') => void;
@@ -55,6 +60,8 @@ function formatUnitCostBn(entry: SimStockEntry): string {
 export function AdminSimStock({
   actorSession,
   entries,
+  gatewayDevices = [],
+  nowMs = Date.now(),
   alertSettings,
   totalCreditsSold,
   onShowToast,
@@ -88,7 +95,6 @@ export function AdminSimStock({
   // Edit bundle & cost modal
   const [editTarget, setEditTarget] = useState<SimStockEntry | null>(null);
   const [editTotalSms, setEditTotalSms] = useState('');
-  const [editSentSms, setEditSentSms] = useState('');
   const [editExpiry, setEditExpiry] = useState('');
   const [editPrice, setEditPrice] = useState('');
   const [editBoughtDate, setEditBoughtDate] = useState('');
@@ -125,6 +131,26 @@ export function AdminSimStock({
   }, [alertSettings, editingSettings]);
 
   const summary = computeSimStockSummary(entries, totalCreditsSold, alertSettings);
+  const phoneBundle = computePhoneSyncedBundleSummary(gatewayDevices, alertSettings, nowMs);
+  const phoneRemaining = phoneBundle.remainingSms ?? 0;
+  const totalPurchaseSpendBdt = entries.reduce(
+    (sum, e) =>
+      sum + (typeof e.pricePaidBdt === 'number' && Number.isFinite(e.pricePaidBdt) ? e.pricePaidBdt : 0),
+    0
+  );
+  const totalPricedSmsBought = entries.reduce(
+    (sum, e) =>
+      sum +
+      (typeof e.pricePaidBdt === 'number' && Number.isFinite(e.pricePaidBdt) && e.pricePaidBdt > 0
+        ? e.totalSmsBought
+        : 0),
+    0
+  );
+  const avgPurchaseCostPerSms =
+    totalPricedSmsBought > 0 ? totalPurchaseSpendBdt / totalPricedSmsBought : null;
+  const soldExceedsPhoneRemaining =
+    phoneBundle.hasSyncedData && totalCreditsSold > phoneRemaining;
+  const phoneDeficit = soldExceedsPhoneRemaining ? totalCreditsSold - phoneRemaining : 0;
 
   const parseOptionalPrice = (raw: string): number | null => {
     const trimmed = raw.trim();
@@ -170,7 +196,6 @@ export function AdminSimStock({
   const openEditModal = (entry: SimStockEntry) => {
     setEditTarget(entry);
     setEditTotalSms(String(entry.totalSmsBought));
-    setEditSentSms(String(entry.sentSmsCount));
     setEditExpiry(entry.expiryDate);
     setEditPrice(
       typeof entry.pricePaidBdt === 'number' && Number.isFinite(entry.pricePaidBdt)
@@ -194,7 +219,7 @@ export function AdminSimStock({
     try {
       const res = await adminUpdateSimStockApi(editTarget.id, {
         totalSmsBought: Number(editTotalSms),
-        sentSmsCount: Number(editSentSms),
+        sentSmsCount: editTarget.sentSmsCount,
         expiryDate: editExpiry,
         pricePaidBdt: parseOptionalPrice(editPrice),
         boughtDate: editBoughtDate.trim() || null,
@@ -427,43 +452,75 @@ export function AdminSimStock({
         </div>
       )}
 
-      {/* Summary Cards */}
+      {/* Single Source of Truth Note */}
+      <div className="card-surface p-4 border border-[#CBE4DF] bg-[#EEF6F4]/60 text-xs sm:text-sm text-[#1F4A42] leading-relaxed">
+        অবশিষ্ট SMS শুধুমাত্র অ্যান্ড্রয়েড গেটওয়ে ফোনের হার্টবিট থেকে স্বয়ংক্রিয়ভাবে sync হয়। বান্ডেল যোগ বা সংশোধন করতে ফোনের <strong>SendX Gateway</strong> অ্যাপ ব্যবহার করুন — এই ট্যাবটি বান্ডেল ক্রয় ও খরচের রেকর্ড হিসেবে কাজ করে।
+      </div>
+
+      {/* Summary Cards: Phone-Synced Remaining (Single Truth) + Purchase & Cost Records */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="card-surface p-5 border border-[#ECE5DA] space-y-1">
-          <div className="text-xs font-medium text-[#5A6A65]">মোট কেনা SMS</div>
-          <div className="text-2xl font-bold text-[#122622] tabular-nums">
-            {formatNumber(summary.totalBought)}
-          </div>
-        </div>
-        <div className="card-surface p-5 border border-[#ECE5DA] space-y-1">
-          <div className="text-xs font-medium text-[#5A6A65]">মোট পাঠানো পার্ট</div>
-          <div className="text-2xl font-bold text-[#4E5E59] tabular-nums">
-            {formatNumber(summary.totalSent)}
-          </div>
-        </div>
-        <div className="card-surface p-5 border border-[#ECE5DA] space-y-1">
-          <div className="text-xs font-medium text-[#5A6A65]">অবশিষ্ট SIM স্টক</div>
+          <div className="text-xs font-medium text-[#5A6A65]">অবশিষ্ট SIM বান্ডেল</div>
           <div
             data-testid="sim-stock-remaining"
             className={`text-2xl font-bold tabular-nums ${
-              summary.alertLevel === 'ok' ? 'text-[#0E6B5C]' : 'text-[#A66E0A]'
+              !phoneBundle.hasSyncedData
+                ? 'text-[#4E5E59]'
+                : phoneBundle.alertLevel === 'ok'
+                  ? 'text-[#0E6B5C]'
+                  : 'text-[#A66E0A]'
             }`}
           >
-            {formatNumber(summary.remaining)}
+            {phoneBundle.hasSyncedData ? formatNumber(phoneRemaining) : '—'}
+            {phoneBundle.totalSms ? (
+              <span className="text-sm font-semibold text-[#5A6A65]">
+                {' '}
+                / {formatNumber(phoneBundle.totalSms)}
+              </span>
+            ) : null}
+          </div>
+          <div className="text-[11px] font-medium text-[#5A6A65]">
+            {phoneBundle.hasSyncedData
+              ? phoneBundle.anyPhoneOnline
+                ? 'ফোন থেকে sync করা'
+                : `শেষ sync: ${formatRelativeLastSeenBn(phoneBundle.lastSyncedMs, nowMs)}, ফোন অফলাইন`
+              : 'ফোন থেকে sync হয়নি'}
+          </div>
+        </div>
+        <div className="card-surface p-5 border border-[#ECE5DA] space-y-1">
+          <div className="text-xs font-medium text-[#5A6A65]">মোট কেনা SMS (ক্রয় রেকর্ড)</div>
+          <div className="text-2xl font-bold text-[#122622] tabular-nums">
+            {formatNumber(summary.totalBought)}
+          </div>
+          <div className="text-[11px] text-[#5A6A65]">
+            {phoneBundle.hasSyncedData && summary.totalBought !== phoneRemaining
+              ? 'অবশিষ্ট SMS ফোন থেকে sync করা, এটি শুধু ক্রয় রেকর্ড'
+              : `${formatNumber(entries.length)}টি ক্রয় এন্ট্রি`}
+          </div>
+        </div>
+        <div className="card-surface p-5 border border-[#ECE5DA] space-y-1">
+          <div className="text-xs font-medium text-[#5A6A65]">মোট বান্ডেল ক্রয় খরচ</div>
+          <div className="text-2xl font-bold text-[#4E5E59] tabular-nums">
+            ৳{totalPurchaseSpendBdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}
+          </div>
+          <div className="text-[11px] text-[#5A6A65] tabular-nums">
+            {avgPurchaseCostPerSms !== null
+              ? `গড় খরচ: ৳${avgPurchaseCostPerSms.toFixed(3)} / SMS`
+              : 'খরচ হিসাবের জন্য দাম যুক্ত করুন'}
           </div>
         </div>
       </div>
 
-      {summary.soldExceedsStock && (
+      {soldExceedsPhoneRemaining && (
         <div
           role="alert"
           className="rounded-[16px] bg-[#FFF8EB] border border-[#E9A426] p-4 flex items-start gap-3 text-sm text-[#7A4F00]"
         >
           <AlertTriangle className="w-5 h-5 text-[#E9A426] shrink-0 mt-0.5" />
           <p className="leading-relaxed">
-            সতর্কতা: গ্রাহকদের বিক্রি করা ক্রেডিট ({formatNumber(totalCreditsSold)} SMS) বর্তমান SIM স্টকের (
-            {formatNumber(summary.remaining)} SMS) চেয়ে{' '}
-            <strong>{formatNumber(summary.deficit)} SMS বেশি</strong>। দ্রুত নতুন SIM বান্ডেল যোগ করুন।
+            সতর্কতা: গ্রাহকদের বিক্রি করা ক্রেডিট ({formatNumber(totalCreditsSold)} SMS) ফোনে থাকা অবশিষ্ট SIM বান্ডেলের (
+            {formatNumber(phoneRemaining)} SMS, ফোন থেকে sync করা) চেয়ে{' '}
+            <strong>{formatNumber(phoneDeficit)} SMS বেশি</strong>। দ্রুত ফোনের SIM-এ নতুন বান্ডেল যুক্ত করুন।
           </p>
         </div>
       )}
@@ -629,18 +686,23 @@ export function AdminSimStock({
         </form>
       </div>
 
-      {/* SIM Stock Entries List */}
+      {/* SIM Purchase & Cost Records List */}
       <div className="space-y-3">
-        <h2 className="text-lg font-bold text-[#122622]">যুক্ত SIM বান্ডেলসমূহ</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-bold text-[#122622]">বান্ডেল ক্রয় ও খরচের রেকর্ড</h2>
+          <span className="text-xs text-[#5A6A65]">
+            শুধুমাত্র ক্রয় ইতিহাস — অবশিষ্ট ব্যালেন্স ফোন থেকে sync হয়
+          </span>
+        </div>
 
         {entries.length === 0 ? (
           <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-2">
             <div className="w-11 h-11 rounded-2xl bg-[#EEF6F4] text-[#0E6B5C] mx-auto flex items-center justify-center">
               <Smartphone className="w-5 h-5" />
             </div>
-            <p className="text-base font-semibold text-[#122622]">কোনো SIM বান্ডেল যোগ করা হয়নি</p>
+            <p className="text-base font-semibold text-[#122622]">কোনো বান্ডেল ক্রয় রেকর্ড যোগ করা হয়নি</p>
             <p className="text-sm text-[#5A6A65]">
-              আপনার গেটওয়ে SIM-এ কেনা SMS বান্ডেল ও দাম এখানে যুক্ত করুন।
+              লাভ ও খরচ ট্র্যাক করতে আপনার গেটওয়ে SIM-এ কেনা SMS বান্ডেল ও দাম এখানে নথিভুক্ত করুন।
             </p>
           </div>
         ) : (
@@ -651,7 +713,7 @@ export function AdminSimStock({
                   <tr>
                     <th className="px-4 py-3 font-semibold">SIM নম্বর</th>
                     <th className="px-4 py-3 font-semibold">অপারেটর</th>
-                    <th className="px-4 py-3 font-semibold text-right">কেনা / পাঠানো / বাকি</th>
+                    <th className="px-4 py-3 font-semibold text-right">কেনা SMS</th>
                     <th className="px-4 py-3 font-semibold">ক্রয়মূল্য ও তারিখ</th>
                     <th className="px-4 py-3 font-semibold">মেয়াদ</th>
                     <th className="px-4 py-3 font-semibold text-right">অ্যাকশন</th>
@@ -659,7 +721,6 @@ export function AdminSimStock({
                 </thead>
                 <tbody className="divide-y divide-[#F0EAE1]">
                   {entries.map((entry) => {
-                    const remaining = Math.max(0, entry.totalSmsBought - entry.sentSmsCount);
                     const hasPrice =
                       typeof entry.pricePaidBdt === 'number' && Number.isFinite(entry.pricePaidBdt);
                     return (
@@ -674,13 +735,9 @@ export function AdminSimStock({
                           )}
                         </td>
                         <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap">
-                          <span className="text-[#122622] font-medium">
-                            {formatNumber(entry.totalSmsBought)}
-                          </span>{' '}
-                          /{' '}
-                          <span className="text-[#5A6A65]">{formatNumber(entry.sentSmsCount)}</span>{' '}
-                          /{' '}
-                          <span className="font-bold text-[#0E6B5C]">{formatNumber(remaining)}</span>
+                          <span className="text-[#122622] font-semibold">
+                            {formatNumber(entry.totalSmsBought)} SMS
+                          </span>
                         </td>
                         <td className="px-4 py-3 text-xs whitespace-nowrap">
                           <div className={hasPrice ? 'font-semibold text-[#122622]' : 'text-[#8A5A00]'}>
@@ -902,20 +959,6 @@ export function AdminSimStock({
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-[#2A3A35]">পাঠানো SMS</label>
-                <input
-                  type="number"
-                  min={0}
-                  required
-                  value={editSentSms}
-                  onChange={(e) => setEditSentSms(e.target.value)}
-                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm tabular-nums"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              <div className="space-y-1.5">
                 <label className="block text-sm font-medium text-[#2A3A35]">কেনার দাম (৳)</label>
                 <input
                   type="number"
@@ -927,6 +970,9 @@ export function AdminSimStock({
                   className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] font-mono text-sm tabular-nums"
                 />
               </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div className="space-y-1.5">
                 <label className="block text-sm font-medium text-[#2A3A35]">কেনার তারিখ</label>
                 <input

@@ -36,11 +36,14 @@ import {
   calculateTopUpAmountBdt,
   canonicalizeBdPhone,
   DEFAULT_MIN_TOPUP_SMS,
+  DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL,
   DEFAULT_TOPUP_RATE_BDT,
   dispatchSignedWebhookWithRetries,
   isExactBdtAmountMatch,
+  isPayVerifyConnected,
   isPurchaseExpired,
   maskSecretValue,
+  mergePayVerifySettingsUpdate,
   prepareBulkRecipients,
   PURCHASE_EXPIRY_MS,
   resolveSmsPriority,
@@ -58,6 +61,10 @@ import {
   SANDBOX_FIXED_BALANCE,
   sanitizeWebhookBodyPreview,
 } from '../utils/prompt12Rules';
+import {
+  CLAIM_WINDOW_MS,
+  normalizeTrxId,
+} from '../utils/checkoutRecoveryRules';
 import { analyzeSmsText } from '../utils/smsUtils';
 import {
   DEFAULT_BRAND_NAME,
@@ -100,7 +107,7 @@ export interface RequestWithRawBody extends Request {
   rawBody?: string;
 }
 
-interface BackendServiceContext {
+export interface BackendServiceContext {
   app: FirebaseApp;
   auth: Auth;
   db: Firestore;
@@ -604,8 +611,9 @@ export async function dispatchCustomerDeliveryWebhook(
 // PayVerify Checkout Session Helper
 // =============================================================================
 
-async function createPayVerifyCheckout(params: {
+export async function createPayVerifyCheckout(params: {
   baseUrl: string;
+  storeId?: string;
   storeKey: string;
   reference: string;
   amountBdt: number;
@@ -616,11 +624,14 @@ async function createPayVerifyCheckout(params: {
   description: string;
 }): Promise<{ checkoutUrl: string | null; warningBn: string | null }> {
   const urlCheck = validateSafeExternalUrl(params.baseUrl);
-  if (!urlCheck.valid || !params.storeKey.trim()) {
+  const cleanStoreId = (params.storeId ?? '').trim();
+  const cleanStoreKey = params.storeKey.trim();
+
+  if (!urlCheck.valid || !cleanStoreId || !cleanStoreKey) {
     return {
       checkoutUrl: null,
       warningBn:
-        'PayVerify গেটওয়ে এখনও সম্পূর্ণভাবে কনফিগার করা হয়নি। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত হয়েছে — পেমেন্ট সম্পন্ন না হওয়া পর্যন্ত SMS ব্যালেন্স যোগ হবে না।',
+        'অনলাইন পেমেন্ট গেটওয়ে এখনও সম্পূর্ণভাবে কনফিগার করা হয়নি। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত হয়েছে — পেমেন্ট সম্পন্ন না হওয়া পর্যন্ত SMS ব্যালেন্স যোগ হবে না।',
     };
   }
 
@@ -633,10 +644,13 @@ async function createPayVerifyCheckout(params: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${params.storeKey.trim()}`,
-        'X-Store-Key': params.storeKey.trim(),
+        Authorization: `Bearer ${cleanStoreKey}`,
+        'x-store-key': cleanStoreKey,
+        'x-store-id': cleanStoreId,
       },
       body: JSON.stringify({
+        storeId: cleanStoreId,
+        store_id: cleanStoreId,
         reference: params.reference,
         amount: params.amountBdt,
         currency: 'BDT',
@@ -653,7 +667,7 @@ async function createPayVerifyCheckout(params: {
     if (!res.ok) {
       return {
         checkoutUrl: null,
-        warningBn: `PayVerify চেকআউট তৈরি করতে পারেনি (HTTP ${res.status})। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত আছে।`,
+        warningBn: `অনলাইন পেমেন্ট সেশন তৈরি করা যায়নি (HTTP ${res.status})। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত আছে — একটু পর আবার চেষ্টা করুন।`,
       };
     }
 
@@ -687,13 +701,13 @@ async function createPayVerifyCheckout(params: {
     return {
       checkoutUrl: null,
       warningBn:
-        'PayVerify থেকে চেকআউট লিংক পাওয়া যায়নি। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত আছে।',
+        'পেমেন্ট গেটওয়ে থেকে পেমেন্ট লিংক পাওয়া যায়নি। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত আছে — অনুগ্রহ করে আবার চেষ্টা করুন।',
     };
   } catch {
     return {
       checkoutUrl: null,
       warningBn:
-        'PayVerify সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত আছে — পেমেন্ট যাচাই ছাড়া SMS যোগ হবে না।',
+        'পেমেন্ট গেটওয়ে সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত আছে — পেমেন্ট যাচাই ছাড়া SMS যোগ হবে না।',
     };
   } finally {
     clearTimeout(timer);
@@ -936,19 +950,51 @@ export function registerPaymentAndApiRoutes(params: {
       const cfg = cfgData ?? {};
       const pub = pubData ?? {};
       const baseOrigin = await resolveCanonicalBaseUrlForRequest(req, getBackendService);
-      const webhookEndpointUrl = `${baseOrigin}/api/payments/payverify/webhook${
+      const isNonWorkerHost =
+        !baseOrigin ||
+        /localhost|127\.0\.0\.1|\.run\.app|\.web\.app|\.firebaseapp\.com/i.test(baseOrigin);
+      const baseWebhookUrl = isNonWorkerHost
+        ? DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL
+        : `${baseOrigin}/api/payments/payverify/webhook`;
+      const webhookEndpointUrl = `${baseWebhookUrl}${
         actor.tenantId ? `?tenant=${encodeURIComponent(actor.tenantId)}` : ''
       }`;
+
+      const baseUrl = typeof cfg.baseUrl === 'string' ? cfg.baseUrl : '';
+      const storeIdMasked = typeof cfg.storeIdMasked === 'string' ? cfg.storeIdMasked : null;
+      const storeKeyMasked = typeof cfg.storeKeyMasked === 'string' ? cfg.storeKeyMasked : null;
+      const webhookSecretMasked =
+        typeof cfg.webhookSecretMasked === 'string' ? cfg.webhookSecretMasked : null;
+      const lastTestOk = typeof cfg.lastTestOk === 'boolean' ? cfg.lastTestOk : null;
+      const lastTestedAt =
+        toIsoSafe(cfg.lastTestedAt) ||
+        toIsoSafe(cfg.lastTestVerifiedAt) ||
+        (typeof cfg.lastTestedAtIso === 'string' ? cfg.lastTestedAtIso : null);
+      const lastTestMessageBn =
+        typeof cfg.lastTestMessageBn === 'string' ? cfg.lastTestMessageBn : null;
+
+      const payverifyConnected = isPayVerifyConnected({
+        baseUrl,
+        storeIdSaved: Boolean(storeIdMasked),
+        storeKeySaved: Boolean(storeKeyMasked),
+        webhookSecretSaved: Boolean(webhookSecretMasked),
+        lastTestOk,
+      });
 
       res.json({
         ok: true,
         config: {
-          baseUrl: typeof cfg.baseUrl === 'string' ? cfg.baseUrl : '',
-          storeKeyMasked: typeof cfg.storeKeyMasked === 'string' ? cfg.storeKeyMasked : null,
+          baseUrl,
+          storeIdMasked,
+          storeIdSavedAt: toIsoSafe(cfg.storeIdSavedAt),
+          storeKeyMasked,
           storeKeySavedAt: toIsoSafe(cfg.storeKeySavedAt),
-          webhookSecretMasked:
-            typeof cfg.webhookSecretMasked === 'string' ? cfg.webhookSecretMasked : null,
+          webhookSecretMasked,
           webhookSecretSavedAt: toIsoSafe(cfg.webhookSecretSavedAt),
+          lastTestOk,
+          lastTestedAt,
+          lastTestMessageBn,
+          payverifyConnected,
           topUpRateBdt:
             typeof cfg.topUpRateBdt === 'number'
               ? cfg.topUpRateBdt
@@ -981,6 +1027,7 @@ export function registerPaymentAndApiRoutes(params: {
     if (!actor) return;
 
     const baseUrlRaw = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl.trim() : undefined;
+    const storeIdRaw = typeof req.body?.storeId === 'string' ? req.body.storeId.trim() : '';
     const storeKeyRaw = typeof req.body?.storeKey === 'string' ? req.body.storeKey.trim() : '';
     const webhookSecretRaw =
       typeof req.body?.webhookSecret === 'string' ? req.body.webhookSecret.trim() : '';
@@ -988,21 +1035,26 @@ export function registerPaymentAndApiRoutes(params: {
     const minTopUpRaw = req.body?.minTopUpSms;
 
     let validatedBaseUrl: string | undefined;
-    if (baseUrlRaw !== undefined) {
-      if (baseUrlRaw === '') {
-        validatedBaseUrl = '';
-      } else {
-        const check = validateSafeExternalUrl(baseUrlRaw);
-        if (!check.valid) {
-          res.status(400).json({
-            ok: false,
-            errorCode: 'INVALID_BASE_URL',
-            message: check.reasonBn || 'PayVerify Base URL সঠিক নয়।',
-          });
-          return;
-        }
-        validatedBaseUrl = check.normalized;
+    if (baseUrlRaw !== undefined && baseUrlRaw !== '') {
+      const check = validateSafeExternalUrl(baseUrlRaw);
+      if (!check.valid) {
+        res.status(400).json({
+          ok: false,
+          errorCode: 'INVALID_BASE_URL',
+          message: check.reasonBn || 'PayVerify Base URL সঠিক নয়।',
+        });
+        return;
       }
+      validatedBaseUrl = check.normalized;
+    }
+
+    if (storeIdRaw && storeIdRaw.length > 160) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_STORE_ID',
+        message: 'Store ID সর্বোচ্চ ১৬০ অক্ষরের মধ্যে হতে হবে।',
+      });
+      return;
     }
 
     let nextTopUpRate: number | undefined;
@@ -1046,18 +1098,26 @@ export function registerPaymentAndApiRoutes(params: {
       const prevSecret = existingSecretSnap.exists() ? existingSecretSnap.data() : {};
       const prevCfg = existingCfgData ?? {};
 
-      const finalBaseUrl =
-        validatedBaseUrl !== undefined
-          ? validatedBaseUrl
-          : typeof prevCfg.baseUrl === 'string'
-            ? prevCfg.baseUrl
-            : '';
-
-      const finalStoreKey =
-        storeKeyRaw || (typeof prevSecret.storeKey === 'string' ? prevSecret.storeKey : '');
-      const finalWebhookSecret =
-        webhookSecretRaw ||
-        (typeof prevSecret.webhookSecret === 'string' ? prevSecret.webhookSecret : '');
+      const merged = mergePayVerifySettingsUpdate({
+        existing: {
+          baseUrl:
+            typeof prevSecret.baseUrl === 'string' && prevSecret.baseUrl.trim()
+              ? prevSecret.baseUrl.trim()
+              : typeof prevCfg.baseUrl === 'string'
+                ? prevCfg.baseUrl.trim()
+                : '',
+          storeId: typeof prevSecret.storeId === 'string' ? prevSecret.storeId.trim() : '',
+          storeKey: typeof prevSecret.storeKey === 'string' ? prevSecret.storeKey.trim() : '',
+          webhookSecret:
+            typeof prevSecret.webhookSecret === 'string' ? prevSecret.webhookSecret.trim() : '',
+        },
+        incoming: {
+          baseUrl: validatedBaseUrl,
+          storeId: storeIdRaw || undefined,
+          storeKey: storeKeyRaw || undefined,
+          webhookSecret: webhookSecretRaw || undefined,
+        },
+      });
 
       const finalTopUpRate =
         nextTopUpRate !== undefined
@@ -1073,27 +1133,68 @@ export function registerPaymentAndApiRoutes(params: {
             ? prevCfg.minTopUpSms
             : DEFAULT_MIN_TOPUP_SMS;
 
+      // Reset connection verification whenever any credential changed; preserve when only rates changed
+      const prevLastTestOk = typeof prevCfg.lastTestOk === 'boolean' ? prevCfg.lastTestOk : null;
+      const nextLastTestOk = merged.credentialsChanged ? null : prevLastTestOk;
+      const nextLastTestedAt = merged.credentialsChanged
+        ? null
+        : prevCfg.lastTestedAt ?? prevCfg.lastTestVerifiedAt ?? null;
+      const nextLastTestedAtIso = merged.credentialsChanged
+        ? null
+        : toIsoSafe(prevCfg.lastTestedAt) ||
+          toIsoSafe(prevCfg.lastTestVerifiedAt) ||
+          (typeof prevCfg.lastTestedAtIso === 'string' ? prevCfg.lastTestedAtIso : null);
+      const nextLastTestMessageBn = merged.credentialsChanged
+        ? null
+        : typeof prevCfg.lastTestMessageBn === 'string'
+          ? prevCfg.lastTestMessageBn
+          : null;
+
       await setDoc(secretRef, {
         tenantId: actor.tenantId,
-        baseUrl: finalBaseUrl,
-        storeKey: finalStoreKey,
-        webhookSecret: finalWebhookSecret,
+        baseUrl: merged.baseUrl,
+        storeId: merged.storeId,
+        storeKey: merged.storeKey,
+        webhookSecret: merged.webhookSecret,
         updatedAt: serverTimestamp(),
       });
 
+      const allConfigured = Boolean(
+        merged.baseUrl && merged.storeId && merged.storeKey && merged.webhookSecret
+      );
+      const payverifyConnected = isPayVerifyConnected({
+        baseUrl: merged.baseUrl,
+        storeIdSaved: Boolean(merged.storeId),
+        storeKeySaved: Boolean(merged.storeKey),
+        webhookSecretSaved: Boolean(merged.webhookSecret),
+        lastTestOk: nextLastTestOk,
+      });
+
       const cfgPayload: Record<string, unknown> = {
-        baseUrl: finalBaseUrl,
-        storeKeyMasked: storeKeyRaw
-          ? maskSecretValue(storeKeyRaw)
-          : prevCfg.storeKeyMasked ?? (finalStoreKey ? maskSecretValue(finalStoreKey) : null),
-        storeKeySavedAt: storeKeyRaw ? serverTimestamp() : prevCfg.storeKeySavedAt ?? null,
-        webhookSecretMasked: webhookSecretRaw
-          ? maskSecretValue(webhookSecretRaw)
+        baseUrl: merged.baseUrl,
+        storeIdMasked: merged.storeIdChanged
+          ? maskSecretValue(merged.storeId)
+          : prevCfg.storeIdMasked ?? (merged.storeId ? maskSecretValue(merged.storeId) : null),
+        storeIdSavedAt: merged.storeIdChanged
+          ? serverTimestamp()
+          : prevCfg.storeIdSavedAt ?? null,
+        storeKeyMasked: merged.storeKeyChanged
+          ? maskSecretValue(merged.storeKey)
+          : prevCfg.storeKeyMasked ?? (merged.storeKey ? maskSecretValue(merged.storeKey) : null),
+        storeKeySavedAt: merged.storeKeyChanged
+          ? serverTimestamp()
+          : prevCfg.storeKeySavedAt ?? null,
+        webhookSecretMasked: merged.webhookSecretChanged
+          ? maskSecretValue(merged.webhookSecret)
           : prevCfg.webhookSecretMasked ??
-            (finalWebhookSecret ? maskSecretValue(finalWebhookSecret) : null),
-        webhookSecretSavedAt: webhookSecretRaw
+            (merged.webhookSecret ? maskSecretValue(merged.webhookSecret) : null),
+        webhookSecretSavedAt: merged.webhookSecretChanged
           ? serverTimestamp()
           : prevCfg.webhookSecretSavedAt ?? null,
+        lastTestOk: nextLastTestOk,
+        lastTestedAt: nextLastTestedAt,
+        lastTestedAtIso: nextLastTestedAtIso,
+        lastTestMessageBn: nextLastTestMessageBn,
         topUpRateBdt: finalTopUpRate,
         minTopUpSms: finalMinTopUp,
         updatedAt: serverTimestamp(),
@@ -1104,7 +1205,9 @@ export function registerPaymentAndApiRoutes(params: {
       await setTenantSettingDoc(db, actor.tenantId, 'paymentPublic', {
         topUpRateBdt: finalTopUpRate,
         minTopUpSms: finalMinTopUp,
-        payverifyConfigured: Boolean(finalBaseUrl && finalStoreKey && finalWebhookSecret),
+        payverifyConfigured: allConfigured,
+        payverifyConnected,
+        lastTestedAt: nextLastTestedAtIso,
         updatedAt: serverTimestamp(),
       });
 
@@ -1120,16 +1223,27 @@ export function registerPaymentAndApiRoutes(params: {
       });
 
       const fresh = (await getTenantSettingDoc(db, actor.tenantId, 'paymentConfig')) || {};
+      const freshLastTestedAt =
+        toIsoSafe(fresh.lastTestedAt) ||
+        toIsoSafe(fresh.lastTestVerifiedAt) ||
+        (typeof fresh.lastTestedAtIso === 'string' ? fresh.lastTestedAtIso : null);
 
       res.json({
         ok: true,
         message: 'পেমেন্ট সেটিংস নিরাপদে সংরক্ষিত হয়েছে।',
         config: {
           baseUrl: fresh.baseUrl || '',
+          storeIdMasked: fresh.storeIdMasked || null,
+          storeIdSavedAt: toIsoSafe(fresh.storeIdSavedAt),
           storeKeyMasked: fresh.storeKeyMasked || null,
           storeKeySavedAt: toIsoSafe(fresh.storeKeySavedAt),
           webhookSecretMasked: fresh.webhookSecretMasked || null,
           webhookSecretSavedAt: toIsoSafe(fresh.webhookSecretSavedAt),
+          lastTestOk: typeof fresh.lastTestOk === 'boolean' ? fresh.lastTestOk : null,
+          lastTestedAt: freshLastTestedAt,
+          lastTestMessageBn:
+            typeof fresh.lastTestMessageBn === 'string' ? fresh.lastTestMessageBn : null,
+          payverifyConnected,
           topUpRateBdt: fresh.topUpRateBdt,
           minTopUpSms: fresh.minTopUpSms,
           updatedAt: toIsoSafe(fresh.updatedAt),
@@ -1153,64 +1267,178 @@ export function registerPaymentAndApiRoutes(params: {
     try {
       const { db } = await getBackendService();
       const secretDocId = actor.tenantId ? `tenant_${actor.tenantId}_payverify` : 'payverify';
-      const secretSnap = await getDoc(doc(db, 'serverSecrets', secretDocId));
+      const [secretSnap, pubData] = await Promise.all([
+        getDoc(doc(db, 'serverSecrets', secretDocId)),
+        getTenantSettingDoc(db, actor.tenantId, 'paymentPublic'),
+      ]);
       const data = secretSnap.exists() ? secretSnap.data() : {};
 
       const baseUrl = typeof data.baseUrl === 'string' ? data.baseUrl.trim() : '';
+      const storeId = typeof data.storeId === 'string' ? data.storeId.trim() : '';
       const storeKey = typeof data.storeKey === 'string' ? data.storeKey.trim() : '';
       const webhookSecret = typeof data.webhookSecret === 'string' ? data.webhookSecret.trim() : '';
 
+      const nowIso = new Date().toISOString();
       const urlCheck = validateSafeExternalUrl(baseUrl);
       const checks = {
         baseUrlOk: urlCheck.valid,
+        storeIdSaved: storeId.length >= 2,
         storeKeySaved: storeKey.length >= 4,
         webhookSecretSaved: webhookSecret.length >= 4,
         reachable: false,
         httpStatus: null as number | null,
       };
 
-      if (!checks.baseUrlOk || !checks.storeKeySaved || !checks.webhookSecretSaved) {
+      const persistTestOutcome = async (ok: boolean, messageBn: string) => {
+        const allConfigured =
+          checks.baseUrlOk &&
+          checks.storeIdSaved &&
+          checks.storeKeySaved &&
+          checks.webhookSecretSaved;
+        const connected = isPayVerifyConnected({
+          baseUrl: urlCheck.valid ? urlCheck.normalized : '',
+          storeIdSaved: checks.storeIdSaved,
+          storeKeySaved: checks.storeKeySaved,
+          webhookSecretSaved: checks.webhookSecretSaved,
+          lastTestOk: ok,
+        });
+        await Promise.all([
+          setTenantSettingDoc(db, actor.tenantId, 'paymentConfig', {
+            lastTestOk: ok,
+            lastTestedAt: serverTimestamp(),
+            lastTestedAtIso: nowIso,
+            lastTestVerifiedAt: ok ? serverTimestamp() : null,
+            lastTestMessageBn: messageBn,
+          }).catch(() => {}),
+          setTenantSettingDoc(db, actor.tenantId, 'paymentPublic', {
+            topUpRateBdt:
+              typeof pubData?.topUpRateBdt === 'number'
+                ? pubData.topUpRateBdt
+                : DEFAULT_TOPUP_RATE_BDT,
+            minTopUpSms:
+              typeof pubData?.minTopUpSms === 'number'
+                ? pubData.minTopUpSms
+                : DEFAULT_MIN_TOPUP_SMS,
+            payverifyConfigured: allConfigured,
+            payverifyConnected: connected,
+            lastTestedAt: nowIso,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {}),
+        ]);
+        return connected;
+      };
+
+      if (
+        !checks.baseUrlOk ||
+        !checks.storeIdSaved ||
+        !checks.storeKeySaved ||
+        !checks.webhookSecretSaved
+      ) {
         const missing: string[] = [];
         if (!checks.baseUrlOk) missing.push('সঠিক Base URL');
-        if (!checks.storeKeySaved) missing.push('Store Key');
+        if (!checks.storeIdSaved) missing.push('Store ID');
+        if (!checks.storeKeySaved) missing.push('Store API Key');
         if (!checks.webhookSecretSaved) missing.push('Webhook Secret');
+        const messageBn = `সংযোগ পরীক্ষা অসম্পূর্ণ: ${missing.join(', ')} সংরক্ষণ করুন।`;
+        const connected = await persistTestOutcome(false, messageBn);
         res.json({
           ok: false,
+          lastTestOk: false,
+          lastTestedAt: nowIso,
+          payverifyConnected: connected,
           checks,
-          messageBn: `সংযোগ পরীক্ষা অসম্পূর্ণ: ${missing.join(', ')} সংরক্ষণ করুন।`,
+          messageBn,
         });
         return;
       }
 
-      // Reachability ping (does not expose or log any secret)
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 6000);
-      try {
-        const pingRes = await fetch(urlCheck.normalized, {
-          method: 'HEAD',
-          signal: controller.signal,
-        });
-        checks.httpStatus = pingRes.status;
-        checks.reachable = pingRes.status >= 200 && pingRes.status < 500;
-      } catch {
-        checks.reachable = false;
-      } finally {
-        clearTimeout(timer);
+      // Live authenticated probe (never exposes or logs any secret; never green on 401/403/404/5xx)
+      const probeHeaders: Record<string, string> = {
+        Authorization: `Bearer ${storeKey}`,
+        'x-store-key': storeKey,
+        'x-store-id': storeId,
+        Accept: 'application/json',
+      };
+      const probeUrls = [
+        `${urlCheck.normalized}/api/stores/verify`,
+        `${urlCheck.normalized}/api/health`,
+        urlCheck.normalized,
+      ];
+
+      let authFailed = false;
+      let explicitApiError: string | null = null;
+
+      for (const probeUrl of probeUrls) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 6500);
+        try {
+          const probeRes = await fetch(probeUrl, {
+            method: 'GET',
+            headers: probeHeaders,
+            signal: controller.signal,
+          });
+          checks.httpStatus = probeRes.status;
+
+          if (probeRes.status === 401 || probeRes.status === 403) {
+            authFailed = true;
+            checks.reachable = false;
+            break;
+          }
+
+          if (probeRes.status >= 200 && probeRes.status < 300) {
+            const contentType = probeRes.headers.get('content-type') || '';
+            if (contentType.includes('application/json')) {
+              const jsonBody = (await probeRes.json().catch(() => null)) as {
+                ok?: boolean;
+                error?: string;
+                message?: string;
+              } | null;
+              if (jsonBody && jsonBody.ok === false) {
+                checks.reachable = false;
+                explicitApiError =
+                  typeof jsonBody.message === 'string' && jsonBody.message.trim()
+                    ? jsonBody.message.trim()
+                    : typeof jsonBody.error === 'string' && jsonBody.error.trim()
+                      ? jsonBody.error.trim()
+                      : 'PayVerify অনুমোদন ব্যর্থ হয়েছে।';
+                break;
+              }
+            }
+            checks.reachable = true;
+            break;
+          }
+
+          // If endpoint is 404/405, try the next fallback endpoint; otherwise stop
+          if (probeRes.status !== 404 && probeRes.status !== 405) {
+            checks.reachable = false;
+            break;
+          }
+        } catch {
+          checks.reachable = false;
+        } finally {
+          clearTimeout(timer);
+        }
       }
 
-      if (checks.reachable) {
-        await setTenantSettingDoc(db, actor.tenantId, 'paymentConfig', {
-          lastTestOk: true,
-          lastTestVerifiedAt: serverTimestamp(),
-        }).catch(() => {});
-      }
+      const messageBn = checks.reachable
+        ? `সব সেটিংস যাচাই হয়েছে এবং PayVerify সার্ভারে সংযোগ সফল হয়েছে (HTTP ${checks.httpStatus})।`
+        : authFailed
+          ? `Store ID বা Store API Key সঠিক নয় (HTTP ${checks.httpStatus})। সঠিক কী দিয়ে আবার চেষ্টা করুন।`
+          : explicitApiError
+            ? `PayVerify সংযোগ ব্যর্থ: ${explicitApiError}`
+            : checks.httpStatus
+              ? `PayVerify সার্ভার সঠিক সাড়া দেয়নি (HTTP ${checks.httpStatus})। Base URL ও Store তথ্য যাচাই করুন।`
+              : 'PayVerify সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি। Base URL ও ইন্টারনেট সংযোগ যাচাই করুন।';
+
+      const connected = await persistTestOutcome(checks.reachable, messageBn);
 
       res.json({
         ok: checks.reachable,
+        lastTestOk: checks.reachable,
+        lastTestedAt: nowIso,
+        payverifyConnected: connected,
         checks,
-        messageBn: checks.reachable
-          ? `সব সেটিংস সংরক্ষিত আছে এবং PayVerify সার্ভারে সংযোগ সফল হয়েছে (HTTP ${checks.httpStatus})।`
-          : 'সেটিংস ফরম্যাট সঠিক ও সংরক্ষিত আছে, তবে PayVerify সার্ভার এই মুহূর্তে সাড়া দেয়নি। Base URL যাচাই করুন।',
+        messageBn,
       });
     } catch {
       res.status(500).json({
@@ -1512,10 +1740,12 @@ export function registerPaymentAndApiRoutes(params: {
 
       const pvSecrets = secretSnap.exists() ? secretSnap.data() : {};
       const pvBaseUrl = typeof pvSecrets.baseUrl === 'string' ? pvSecrets.baseUrl.trim() : '';
+      const pvStoreId = typeof pvSecrets.storeId === 'string' ? pvSecrets.storeId.trim() : '';
       const pvStoreKey = typeof pvSecrets.storeKey === 'string' ? pvSecrets.storeKey.trim() : '';
 
       const pvResult = await createPayVerifyCheckout({
         baseUrl: pvBaseUrl,
+        storeId: pvStoreId,
         storeKey: pvStoreKey,
         reference,
         amountBdt,
@@ -1692,27 +1922,38 @@ export function registerPaymentAndApiRoutes(params: {
       const rawTxId =
         req.body?.transaction_id || req.body?.trx_id || req.body?.txId || req.body?.transactionId;
       const transactionId = typeof rawTxId === 'string' ? rawTxId.trim().slice(0, 128) : '';
+      const normalizedTrx = normalizeTrxId(transactionId);
       const paidAmountBdt = Number(
         req.body?.amount ?? req.body?.paid_amount ?? req.body?.amount_bdt ?? NaN
       );
 
-      if (!reference || !transactionId || !Number.isFinite(paidAmountBdt) || paidAmountBdt <= 0) {
-        await logRejection('অসম্পূর্ণ পেলোড (reference, transaction_id অথবা amount অনুপস্থিত)');
+      if ((!reference && !normalizedTrx) || !transactionId || !Number.isFinite(paidAmountBdt) || paidAmountBdt <= 0) {
+        await logRejection('অসম্পূর্ণ পেলোড (reference/transaction_id অথবা amount অনুপস্থিত)');
         res.status(400).json({
           ok: false,
           errorCode: 'INVALID_PAYLOAD',
-          message: 'reference, transaction_id এবং amount প্রদান করা আবশ্যক।',
+          message: 'reference/transaction_id এবং amount প্রদান করা আবশ্যক।',
         });
         return;
       }
 
-      const purchaseSnap =
-        prePurchaseSnap ??
-        (await getDocs(
-          query(collection(db, 'purchases'), where('reference', '==', reference), limit(1))
-        ));
-      if (purchaseSnap.empty) {
-        await logRejection(`অজানা অর্ডার রেফারেন্স (${reference})`);
+      let purchaseSnap =
+        prePurchaseSnap && !prePurchaseSnap.empty
+          ? prePurchaseSnap
+          : reference
+            ? await getDocs(
+                query(collection(db, 'purchases'), where('reference', '==', reference), limit(1))
+              )
+            : null;
+
+      if ((!purchaseSnap || purchaseSnap.empty) && normalizedTrx) {
+        purchaseSnap = await getDocs(
+          query(collection(db, 'purchases'), where('submittedTrxId', '==', normalizedTrx), limit(1))
+        );
+      }
+
+      if (!purchaseSnap || purchaseSnap.empty) {
+        await logRejection(`অজানা অর্ডার রেফারেন্স (${reference || normalizedTrx})`);
         res.status(404).json({
           ok: false,
           errorCode: 'PURCHASE_NOT_FOUND',
@@ -1722,12 +1963,116 @@ export function registerPaymentAndApiRoutes(params: {
       }
 
       const purchaseDoc = purchaseSnap.docs[0];
+      const purchaseData = purchaseDoc.data();
       const purchaseRef = purchaseDoc.ref;
-      const purchaseDocTid = normalizeTenantId(purchaseDoc.data().tenantId);
-      const targetUserId = String(purchaseDoc.data().userId);
-      const userRef = doc(db, 'users', targetUserId);
-      const txKey = `tx_${sha256Hex(transactionId).slice(0, 48)}`;
+      const purchaseDocTid = normalizeTenantId(purchaseData.tenantId);
+      const resolvedRef = String(purchaseData.reference || reference);
+      const txKey = `tx_${sha256Hex(normalizedTrx || transactionId).slice(0, 48)}`;
       const processedTxRef = doc(db, 'processedTransactions', txKey);
+
+      const isGuestOrder =
+        purchaseData.source === 'guest_checkout' ||
+        !purchaseData.userId ||
+        typeof purchaseData.userId !== 'string';
+
+      if (isGuestOrder) {
+        const claimExpiresAtMs = Date.now() + CLAIM_WINDOW_MS;
+        const guestOutcome = await runTransaction(db, async (tx) => {
+          const [pSnap, processedSnap] = await Promise.all([
+            tx.get(purchaseRef),
+            tx.get(processedTxRef),
+          ]);
+          if (processedSnap.exists()) {
+            return { outcome: 'duplicate_tx' as const };
+          }
+          if (!pSnap.exists()) {
+            return { outcome: 'not_found' as const };
+          }
+          const p = pSnap.data();
+          if (p.status === 'paid' || p.status === 'paid_unclaimed') {
+            return { outcome: 'already_paid' as const, status: p.status };
+          }
+          if (p.status === 'refunded') {
+            return { outcome: 'refunded' as const };
+          }
+
+          const expectedBdt = Number(p.amountBdt || 0);
+          if (!isExactBdtAmountMatch(expectedBdt, paidAmountBdt)) {
+            tx.update(purchaseRef, {
+              status: 'amount_mismatch',
+              paidAmountBdt,
+              transactionId: normalizedTrx || transactionId,
+              updatedAt: serverTimestamp(),
+            });
+            return { outcome: 'amount_mismatch' as const, expectedBdt, paidAmountBdt };
+          }
+
+          tx.set(processedTxRef, {
+            tenantId: purchaseDocTid,
+            transactionId: normalizedTrx || transactionId,
+            purchaseId: pSnap.id,
+            reference: resolvedRef,
+            amountBdt: paidAmountBdt,
+            createdAt: serverTimestamp(),
+          });
+
+          tx.update(purchaseRef, {
+            status: 'paid_unclaimed',
+            transactionId: normalizedTrx || transactionId,
+            paidAmountBdt,
+            webhookVerified: true,
+            paidAt: serverTimestamp(),
+            claimExpiresAtMs,
+            updatedAt: serverTimestamp(),
+          });
+
+          return { outcome: 'paid_unclaimed' as const, smsCount: Number(p.smsCount || 0) };
+        });
+
+        if (guestOutcome.outcome === 'duplicate_tx' || guestOutcome.outcome === 'already_paid') {
+          res.json({ ok: true, idempotent: true, credited: false, status: 'paid_unclaimed' });
+          return;
+        }
+        if (guestOutcome.outcome === 'refunded') {
+          res.json({ ok: true, credited: false, status: 'refunded' });
+          return;
+        }
+        if (guestOutcome.outcome === 'amount_mismatch') {
+          res.json({ ok: true, credited: false, status: 'amount_mismatch' });
+          return;
+        }
+        if (guestOutcome.outcome === 'paid_unclaimed') {
+          await setDoc(doc(db, 'paymentAudits', randomDocId('aud')), {
+            tenantId: purchaseDocTid,
+            purchaseId: purchaseDoc.id,
+            reference: resolvedRef,
+            userId: null,
+            userName: String(purchaseData.buyerName || purchaseData.userName || 'Guest'),
+            smsCount: guestOutcome.smsCount,
+            amountBdt: paidAmountBdt,
+            reason: `PayVerify Webhook যাচাই সম্পন্ন (TrxID: ${normalizedTrx || transactionId}) — দাবির জন্য অপেক্ষমাণ`,
+            adminUid: svcUid,
+            adminName: 'PayVerify Webhook',
+            adminEmail: 'webhook@payverify',
+            createdAt: serverTimestamp(),
+          }).catch(() => {});
+
+          res.json({
+            ok: true,
+            credited: false,
+            unclaimed: true,
+            status: 'paid_unclaimed',
+            smsCount: guestOutcome.smsCount,
+          });
+          return;
+        }
+
+        res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'অর্ডার পাওয়া যায়নি।' });
+        return;
+      }
+
+      const targetUserId = String(purchaseData.userId);
+      const userRef = doc(db, 'users', targetUserId);
       const ledgerRef = doc(db, 'wallets', targetUserId, 'ledger', randomDocId('pv'));
 
       const outcome = await runTransaction(db, async (tx) => {
@@ -1762,7 +2107,7 @@ export function registerPaymentAndApiRoutes(params: {
           tx.update(purchaseRef, {
             status: 'amount_mismatch',
             paidAmountBdt,
-            transactionId,
+            transactionId: normalizedTrx || transactionId,
             updatedAt: serverTimestamp(),
           });
           return { outcome: 'amount_mismatch' as const, expectedBdt, paidAmountBdt };
@@ -1779,17 +2124,18 @@ export function registerPaymentAndApiRoutes(params: {
 
         tx.set(processedTxRef, {
           tenantId: purchaseDocTid,
-          transactionId,
+          transactionId: normalizedTrx || transactionId,
           purchaseId: pSnap.id,
-          reference,
+          reference: resolvedRef,
           amountBdt: paidAmountBdt,
           createdAt: serverTimestamp(),
         });
 
         tx.update(purchaseRef, {
           status: 'paid',
-          transactionId,
+          transactionId: normalizedTrx || transactionId,
           paidAmountBdt,
+          webhookVerified: true,
           paidAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -1811,7 +2157,7 @@ export function registerPaymentAndApiRoutes(params: {
           type: 'credit',
           amount: smsCount,
           balanceAfter: nextBalance,
-          reason: `PayVerify পেমেন্ট (${reference} · TrxID: ${transactionId})`.slice(0, 200),
+          reason: `PayVerify পেমেন্ট (${resolvedRef} · TrxID: ${normalizedTrx || transactionId})`.slice(0, 200),
           createdBy: svcUid,
           createdAt: serverTimestamp(),
         });
@@ -2733,7 +3079,7 @@ export function registerPaymentAndApiRoutes(params: {
         sentAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       }).catch(() => {});
-    }, 1500);
+    }, 900);
 
     setTimeout(() => {
       void (async () => {
@@ -2772,7 +3118,7 @@ export function registerPaymentAndApiRoutes(params: {
           // Non-fatal simulation update
         }
       })();
-    }, 3500);
+    }, 2200);
   }
 
   app.post('/api/v1/sms/send', async (req, res) => {

@@ -5,9 +5,44 @@ export const MAX_BULK_RECIPIENTS = 500;
 export const API_RATE_LIMIT_PER_MIN = 60;
 export const WEBHOOK_MAX_RETRIES = 3;
 
+export const DEFAULT_PAYVERIFY_BASE_URL_HINT =
+  'https://pay-verify.sadikulislam45974.workers.dev';
+export const DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL =
+  'https://sendxbd.sadikulislam45974.workers.dev/api/payments/payverify/webhook';
+export const DEFAULT_PAYMENT_METHODS = ['bkash', 'nagad', 'rocket', 'upay'] as const;
+
 export type SmsApiType = 'otp' | 'alert' | 'campaign';
 export type PurchaseType = 'plan' | 'topup';
-export type PurchaseStatusV3 = 'payment_pending' | 'paid' | 'expired' | 'amount_mismatch';
+export type PurchaseStatusV3 =
+  | 'payment_pending'
+  | 'paid'
+  | 'paid_unclaimed'
+  | 'expired'
+  | 'amount_mismatch'
+  | 'refunded';
+
+export interface PayVerifyConnectionInput {
+  baseUrl?: string | null;
+  storeIdSaved?: boolean;
+  storeKeySaved?: boolean;
+  webhookSecretSaved?: boolean;
+  lastTestOk?: boolean | null;
+}
+
+/**
+ * Returns true ONLY when all 4 PayVerify credentials (Base URL, Store ID,
+ * Store API Key, Webhook Secret) are saved AND the last connection test passed.
+ */
+export function isPayVerifyConnected(state: PayVerifyConnectionInput): boolean {
+  const hasBaseUrl = typeof state.baseUrl === 'string' && state.baseUrl.trim().length > 0;
+  return Boolean(
+    hasBaseUrl &&
+      state.storeIdSaved === true &&
+      state.storeKeySaved === true &&
+      state.webhookSecretSaved === true &&
+      state.lastTestOk === true
+  );
+}
 
 export function calculateTopUpAmountBdt(smsCount: number, rateBdt: number): number {
   const count = Math.floor(smsCount);
@@ -21,16 +56,52 @@ export function isPurchaseExpired(expiresAtMs: number, nowMs: number = Date.now(
   return nowMs >= expiresAtMs;
 }
 
+export function formatExpiryCountdown(
+  expiresAtMs: number,
+  nowMs: number = Date.now()
+): { expired: boolean; remainingSec: number; label: string } {
+  const diffMs = expiresAtMs - nowMs;
+  if (!Number.isFinite(diffMs) || diffMs <= 0) {
+    return { expired: true, remainingSec: 0, label: '00:00' };
+  }
+  const remainingSec = Math.ceil(diffMs / 1000);
+  const mins = Math.floor(remainingSec / 60);
+  const secs = remainingSec % 60;
+  const label = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  return { expired: false, remainingSec, label };
+}
+
 export function getPurchaseStatusLabelBn(status: PurchaseStatusV3): string {
   switch (status) {
     case 'payment_pending':
       return 'পেমেন্ট বাকি';
     case 'paid':
       return 'পরিশোধিত';
+    case 'paid_unclaimed':
+      return 'অদাবিকৃত (পেইড)';
     case 'expired':
       return 'মেয়াদ শেষ';
     case 'amount_mismatch':
       return 'পরিমাণ মেলেনি';
+    case 'refunded':
+      return 'রিফান্ড করা';
+  }
+}
+
+export function getPurchaseStatusLabelEn(status: PurchaseStatusV3): string {
+  switch (status) {
+    case 'payment_pending':
+      return 'Payment Pending';
+    case 'paid':
+      return 'Paid';
+    case 'paid_unclaimed':
+      return 'Paid (Unclaimed)';
+    case 'expired':
+      return 'Expired';
+    case 'amount_mismatch':
+      return 'Amount Mismatch';
+    case 'refunded':
+      return 'Refunded';
   }
 }
 

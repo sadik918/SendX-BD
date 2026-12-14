@@ -37,7 +37,20 @@ import {
   type BdOperator,
 } from '../config/appConfig';
 import { buildTenantPrefixedPath, isEmailInSuperAdminList } from '../utils/portalRules';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  buildFallbackMerchantProfile as buildFallbackMerchantProfileBase,
+  normalizeUserProfileData as normalizeUserProfileDataBase,
+} from '../utils/authFormRules';
+import {
+  getActiveAuthPortal,
+  getPortalAuth,
+  getPortalDb,
+  handleFirestoreError,
+  OperationType,
+  type AuthPortalScope,
+} from '../lib/firebase';
+import { PORTAL_TAB_STORAGE_KEYS } from '../utils/sessionIsolationRules';
+import { getStoredSessionId } from './prompt11Service';
 import type {
   AdminAuditCategory,
   AdminAuditRecord,
@@ -151,6 +164,14 @@ async function tenantFetch(input: RequestInfo | URL, init: RequestInit = {}): Pr
       Object.assign(mergedHeaders, init.headers);
     }
   }
+  const hasAuth = Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'authorization');
+  const hasSession = Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'x-sendx-session');
+  if (hasAuth && !hasSession) {
+    const sid = getStoredSessionId(getActiveAuthPortal());
+    if (sid) {
+      mergedHeaders['x-sendx-session'] = sid;
+    }
+  }
   return apiFetch(input, { ...init, headers: mergedHeaders });
 }
 
@@ -184,6 +205,28 @@ function consumePendingRegistrationProfile(
   return entry;
 }
 
+export function normalizeUserProfileData(
+  uid: string,
+  raw: Partial<UserProfile> | Record<string, unknown> | null | undefined,
+  fbUser?: Pick<User, 'email' | 'displayName'> | null
+): UserProfile {
+  return normalizeUserProfileDataBase<UserProfile>(uid, raw, fbUser);
+}
+
+export function buildFallbackMerchantProfile(
+  fbUser: Pick<User, 'uid' | 'email' | 'displayName'>,
+  fallbackName?: string,
+  optionalPhone?: string | null,
+  tenantId?: string | null
+): UserProfile {
+  return buildFallbackMerchantProfileBase<UserProfile>(
+    fbUser,
+    fallbackName,
+    optionalPhone,
+    tenantId
+  );
+}
+
 export async function ensureOrBootstrapUserProfile(
   fbUser: User,
   fallbackName?: string,
@@ -196,7 +239,7 @@ export async function ensureOrBootstrapUserProfile(
   }
 
   const runBootstrap = async (): Promise<UserProfile> => {
-    const userRef = doc(db, 'users', uid);
+    const userRef = doc(getPortalDb(), 'users', uid);
     const cleanEmail = (fbUser.email || '').trim().toLowerCase().slice(0, 160);
     const pendingReg = consumePendingRegistrationProfile(cleanEmail);
     const effectiveFallbackName = fallbackName || pendingReg?.name || '';
@@ -214,7 +257,7 @@ export async function ensureOrBootstrapUserProfile(
       if (isVerifiedOwnerExisting) {
         void seedInitialAdminDataIfEmpty().catch(() => {});
       }
-      return existingSnap.data() as UserProfile;
+      return normalizeUserProfileData(uid, existingSnap.data(), fbUser);
     }
 
     const cleanName = (
@@ -238,7 +281,7 @@ export async function ensureOrBootstrapUserProfile(
 
     if (isConfiguredOwner) {
       try {
-        const bootstrapSnap = await getDoc(doc(db, 'settings', 'bootstrap'));
+        const bootstrapSnap = await getDoc(doc(getPortalDb(), 'settings', 'bootstrap'));
         if (!bootstrapSnap.exists()) {
           assignedRole = 'super_admin';
         }
@@ -267,8 +310,8 @@ export async function ensureOrBootstrapUserProfile(
 
     try {
       if (assignedRole === 'super_admin') {
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'settings', 'bootstrap'), {
+        const batch = writeBatch(getPortalDb());
+        batch.set(doc(getPortalDb(), 'settings', 'bootstrap'), {
           ownerUid: uid,
           plansSeeded: false,
           createdAt: serverTimestamp(),
@@ -286,7 +329,7 @@ export async function ensureOrBootstrapUserProfile(
         const racedSnap = await getDoc(userRef);
         if (racedSnap.exists()) {
           pendingRegistrationProfileMap.delete(cleanEmail);
-          return racedSnap.data() as UserProfile;
+          return normalizeUserProfileData(uid, racedSnap.data(), fbUser);
         }
       } catch {
         // Ignore secondary read failure and surface original error below
@@ -307,7 +350,7 @@ export async function ensureOrBootstrapUserProfile(
     try {
       const savedSnap = await getDoc(userRef);
       if (savedSnap.exists()) {
-        return savedSnap.data() as UserProfile;
+        return normalizeUserProfileData(uid, savedSnap.data(), fbUser);
       }
     } catch {
       // Fall back to hydrated local representation below
@@ -385,7 +428,7 @@ export async function registerAccount(
     }
   } else {
     try {
-      const editionSnap = await getDoc(doc(db, 'settings', 'edition'));
+      const editionSnap = await getDoc(doc(getPortalDb(), 'settings', 'edition'));
       if (editionSnap.exists() && editionSnap.data().mode === 'single_user') {
         throw new Error('এই সিস্টেমটি Single-User মোডে চালু আছে — নতুন পাবলিক অ্যাকাউন্ট খোলা বন্ধ রয়েছে।');
       }
@@ -405,7 +448,7 @@ export async function registerAccount(
 
   let cred;
   try {
-    cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+    cred = await createUserWithEmailAndPassword(getPortalAuth('merchant'), cleanEmail, password);
   } catch (err) {
     pendingRegistrationProfileMap.delete(cleanEmail);
     throw err;
@@ -417,38 +460,66 @@ export async function registerAccount(
     // Non-fatal profile display name error
   }
 
-  return ensureOrBootstrapUserProfile(cred.user, cleanName, cleanPhone);
+  try {
+    return await ensureOrBootstrapUserProfile(cred.user, cleanName, cleanPhone);
+  } catch (bootstrapErr) {
+    const fsCode =
+      typeof bootstrapErr === 'object' && bootstrapErr && 'code' in bootstrapErr
+        ? String((bootstrapErr as { code?: unknown }).code || '')
+        : '';
+    if (
+      fsCode === 'permission-denied' ||
+      fsCode === 'PERMISSION_DENIED' ||
+      fsCode === 'unavailable'
+    ) {
+      return buildFallbackMerchantProfile(
+        cred.user,
+        cleanName,
+        cleanPhone,
+        activeTenant.tenantId
+      );
+    }
+    throw bootstrapErr;
+  }
 }
 
-export async function loginAccount(email: string, password: string): Promise<void> {
+export async function loginAccount(
+  email: string,
+  password: string,
+  portal?: AuthPortalScope
+): Promise<void> {
   const cleanEmail = email.trim().toLowerCase();
   if (!cleanEmail || !password) {
     throw new Error('ইমেইল এবং পাসওয়ার্ড লিখুন।');
   }
-  const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+  const cred = await signInWithEmailAndPassword(getPortalAuth(portal), cleanEmail, password);
   await ensureOrBootstrapUserProfile(cred.user);
 }
 
-export async function loginOnlyCredentials(email: string, password: string): Promise<User> {
+export async function loginOnlyCredentials(
+  email: string,
+  password: string,
+  portal?: AuthPortalScope
+): Promise<User> {
   const cleanEmail = email.trim().toLowerCase();
   if (!cleanEmail || !password) {
     throw new Error('ইমেইল এবং পাসওয়ার্ড লিখুন।');
   }
-  const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+  const cred = await signInWithEmailAndPassword(getPortalAuth(portal), cleanEmail, password);
   return cred.user;
 }
 
-export async function loginWithGoogle(): Promise<void> {
+export async function loginWithGoogle(portal?: AuthPortalScope): Promise<void> {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
-  const cred = await signInWithPopup(auth, provider);
+  const cred = await signInWithPopup(getPortalAuth(portal), provider);
   await ensureOrBootstrapUserProfile(cred.user);
 }
 
-export async function loginGoogleOnly(): Promise<User> {
+export async function loginGoogleOnly(portal?: AuthPortalScope): Promise<User> {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
-  const cred = await signInWithPopup(auth, provider);
+  const cred = await signInWithPopup(getPortalAuth(portal), provider);
   return cred.user;
 }
 
@@ -466,8 +537,9 @@ export async function sendPortalPasswordResetEmail(
     getActiveTenantRequestContext().tenantSlug
   );
   const continueUrl = `${window.location.origin}${returnPath}`;
+  const portalAuth = getPortalAuth(portal);
   try {
-    await sendPasswordResetEmail(auth, cleanEmail, {
+    await sendPasswordResetEmail(portalAuth, cleanEmail, {
       url: continueUrl,
       handleCodeInApp: false,
     });
@@ -480,7 +552,7 @@ export async function sendPortalPasswordResetEmail(
     if (code === 'auth/user-not-found' || code === 'auth/unauthorized-continue-uri') {
       if (code === 'auth/unauthorized-continue-uri') {
         try {
-          await sendPasswordResetEmail(auth, cleanEmail);
+          await sendPasswordResetEmail(portalAuth, cleanEmail);
         } catch {
           return;
         }
@@ -496,13 +568,14 @@ export async function updateCustomerProfileName(uid: string, name: string): Prom
   if (!cleanName) {
     throw new Error('আপনার নাম লিখুন।');
   }
-  await updateDoc(doc(db, 'users', uid), {
+  await updateDoc(doc(getPortalDb('merchant'), 'users', uid), {
     name: cleanName,
     updatedAt: serverTimestamp(),
   });
-  if (auth.currentUser && auth.currentUser.uid === uid) {
+  const merchantAuth = getPortalAuth('merchant');
+  if (merchantAuth.currentUser && merchantAuth.currentUser.uid === uid) {
     try {
-      await updateProfile(auth.currentUser, { displayName: cleanName });
+      await updateProfile(merchantAuth.currentUser, { displayName: cleanName });
     } catch {
       // Non-fatal
     }
@@ -510,19 +583,24 @@ export async function updateCustomerProfileName(uid: string, name: string): Prom
   return cleanName;
 }
 
-export async function logoutAccount(): Promise<void> {
-  sessionStorage.removeItem('sendx_customer_tab');
-  sessionStorage.removeItem('sendx_admin_tab');
-  sessionStorage.removeItem('sendx_view');
-  await signOut(auth);
+export async function logoutAccount(portal?: AuthPortalScope): Promise<void> {
+  const activePortal = portal ?? getActiveAuthPortal();
+  try {
+    for (const key of PORTAL_TAB_STORAGE_KEYS[activePortal]) {
+      sessionStorage.removeItem(key);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  await signOut(getPortalAuth(activePortal));
 }
 
 export async function ensureUserProfile(uid: string): Promise<UserProfile | null> {
   const path = `users/${uid}`;
   try {
-    const snap = await getDoc(doc(db, 'users', uid));
+    const snap = await getDoc(doc(getPortalDb(), 'users', uid));
     if (snap.exists()) {
-      return snap.data() as UserProfile;
+      return normalizeUserProfileData(uid, snap.data());
     }
     return null;
   } catch (error) {
@@ -536,11 +614,11 @@ export async function ensureUserProfile(uid: string): Promise<UserProfile | null
  */
 export async function seedInitialAdminDataIfEmpty(): Promise<void> {
   try {
-    const existingPlans = await getDocs(query(collection(db, 'plans'), limit(5)));
+    const existingPlans = await getDocs(query(collection(getPortalDb(), 'plans'), limit(5)));
     if (existingPlans.empty) {
-      const batch = writeBatch(db);
+      const batch = writeBatch(getPortalDb());
       for (const plan of INITIAL_SEED_PLANS) {
-        batch.set(doc(db, 'plans', plan.id), {
+        batch.set(doc(getPortalDb(), 'plans', plan.id), {
           ...plan,
           updatedAt: serverTimestamp(),
         });
@@ -548,23 +626,23 @@ export async function seedInitialAdminDataIfEmpty(): Promise<void> {
       await batch.commit();
     }
 
-    const publicSettingsSnap = await getDoc(doc(db, 'settings', 'public'));
+    const publicSettingsSnap = await getDoc(doc(getPortalDb(), 'settings', 'public'));
     if (!publicSettingsSnap.exists()) {
-      await setDoc(doc(db, 'settings', 'public'), {
+      await setDoc(doc(getPortalDb(), 'settings', 'public'), {
         ...DEFAULT_PUBLIC_SETTINGS,
         updatedAt: serverTimestamp(),
       });
     }
 
-    const simAlertsSnap = await getDoc(doc(db, 'settings', 'simAlerts'));
+    const simAlertsSnap = await getDoc(doc(getPortalDb(), 'settings', 'simAlerts'));
     if (!simAlertsSnap.exists()) {
-      await setDoc(doc(db, 'settings', 'simAlerts'), {
+      await setDoc(doc(getPortalDb(), 'settings', 'simAlerts'), {
         ...DEFAULT_SIM_ALERT_SETTINGS,
         updatedAt: serverTimestamp(),
       });
     }
 
-    const bootstrapRef = doc(db, 'settings', 'bootstrap');
+    const bootstrapRef = doc(getPortalDb(), 'settings', 'bootstrap');
     const bootstrapSnap = await getDoc(bootstrapRef);
     if (bootstrapSnap.exists() && bootstrapSnap.data()?.plansSeeded === false) {
       await updateDoc(bootstrapRef, { plansSeeded: true });
@@ -584,8 +662,8 @@ export function subscribePlans(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'plans'), where('tenantId', '==', tenantId), limit(30))
-    : query(collection(db, 'plans'), orderBy('sortOrder', 'asc'), limit(50));
+    ? query(collection(getPortalDb(), 'plans'), where('tenantId', '==', tenantId), limit(30))
+    : query(collection(getPortalDb(), 'plans'), orderBy('sortOrder', 'asc'), limit(50));
   return onSnapshot(
     q,
     (snap) => {
@@ -619,7 +697,7 @@ export async function fetchPublicPlansApi(): Promise<PlanRecord[]> {
 
 export async function fetchPublicSettings(): Promise<PublicSettings> {
   try {
-    const snap = await getDoc(doc(db, 'settings', 'public'));
+    const snap = await getDoc(doc(getPortalDb(), 'settings', 'public'));
     if (snap.exists()) {
       return snap.data() as PublicSettings;
     }
@@ -634,8 +712,8 @@ export function subscribePublicSettings(
   tenantId: string | null = null
 ): Unsubscribe {
   const targetRef = tenantId
-    ? doc(db, 'tenantSettings', `${tenantId}_public`)
-    : doc(db, 'settings', 'public');
+    ? doc(getPortalDb(), 'tenantSettings', `${tenantId}_public`)
+    : doc(getPortalDb(), 'settings', 'public');
   return onSnapshot(
     targetRef,
     (snap) => {
@@ -664,9 +742,9 @@ export function subscribeUserProfile(
   onError?: (error: unknown) => void
 ): Unsubscribe {
   return onSnapshot(
-    doc(db, 'users', uid),
+    doc(getPortalDb(), 'users', uid),
     (snap) => {
-      onChange(snap.exists() ? (snap.data() as UserProfile) : null);
+      onChange(snap.exists() ? normalizeUserProfileData(uid, snap.data()) : null);
     },
     (error) => {
       if (onError) {
@@ -685,12 +763,12 @@ export function subscribeCustomerApiKey(
   onChange: (record: ApiKeyRecord | null) => void
 ): Unsubscribe {
   return onSnapshot(
-    doc(db, 'apiKeys', uid),
+    doc(getPortalDb(), 'apiKeys', uid),
     (snap) => {
       onChange(snap.exists() ? (snap.data() as ApiKeyRecord) : null);
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.GET, `apiKeys/${uid}`);
+    () => {
+      onChange(null);
     }
   );
 }
@@ -703,7 +781,7 @@ export async function generateOrReplaceApiKey(uid: string): Promise<{ rawKey: st
   const rawKey = generateRawApiKey();
   const maskedKey = maskApiKey(rawKey);
   const keyHash = await sha256Hex(rawKey);
-  const ref = doc(db, 'apiKeys', uid);
+  const ref = doc(getPortalDb(), 'apiKeys', uid);
 
   try {
     await setDoc(ref, {
@@ -720,6 +798,28 @@ export async function generateOrReplaceApiKey(uid: string): Promise<{ rawKey: st
   }
 }
 
+export async function revokeApiKey(uid: string): Promise<void> {
+  const ref = doc(getPortalDb('merchant'), 'apiKeys', uid);
+  try {
+    await deleteDoc(ref);
+    return;
+  } catch (directError) {
+    try {
+      const token = await getPortalAuth('merchant').currentUser?.getIdToken();
+      if (token) {
+        const res = await tenantFetch('/api/customer/api-key', {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) return;
+      }
+    } catch {
+      // Fall through to report direct Firestore error
+    }
+    handleFirestoreError(directError, OperationType.DELETE, `apiKeys/${uid}`);
+  }
+}
+
 function sortByCreatedAtDesc<T extends { createdAt: { toMillis?: () => number } | null }>(items: T[]): T[] {
   return [...items].sort((a, b) => {
     const aMs = a.createdAt && typeof a.createdAt.toMillis === 'function' ? a.createdAt.toMillis() : Date.now();
@@ -733,7 +833,7 @@ export function subscribeCustomerWebsites(
   onChange: (websites: WebsiteRecord[]) => void
 ): Unsubscribe {
   const q = query(
-    collection(db, 'websites'),
+    collection(getPortalDb(), 'websites'),
     where('userId', '==', uid),
     limit(50)
   );
@@ -746,8 +846,8 @@ export function subscribeCustomerWebsites(
       }));
       onChange(sortByCreatedAtDesc(items));
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'websites');
+    () => {
+      onChange([]);
     }
   );
 }
@@ -783,7 +883,7 @@ export async function addCustomerWebsite(_uid: string, name: string, domain: str
 export async function rotateWebsiteRechargeToken(websiteId: string): Promise<string> {
   const nextToken = generateRechargeTokenBrowser();
   try {
-    await updateDoc(doc(db, 'websites', websiteId), {
+    await updateDoc(doc(getPortalDb(), 'websites', websiteId), {
       rechargeToken: nextToken,
       updatedAt: serverTimestamp(),
     });
@@ -795,7 +895,7 @@ export async function rotateWebsiteRechargeToken(websiteId: string): Promise<str
 
 export async function deleteCustomerWebsite(websiteId: string): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'websites', websiteId));
+    await deleteDoc(doc(getPortalDb(), 'websites', websiteId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `websites/${websiteId}`);
   }
@@ -806,7 +906,7 @@ export function subscribeCustomerPurchaseRequests(
   onChange: (requests: PurchaseRequest[]) => void
 ): Unsubscribe {
   const q = query(
-    collection(db, 'purchaseRequests'),
+    collection(getPortalDb(), 'purchaseRequests'),
     where('userId', '==', uid),
     limit(50)
   );
@@ -819,8 +919,8 @@ export function subscribeCustomerPurchaseRequests(
       }));
       onChange(sortByCreatedAtDesc(items));
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'purchaseRequests');
+    () => {
+      onChange([]);
     }
   );
 }
@@ -834,7 +934,7 @@ export async function createPlanPurchaseRequest(
   }
   const reqId = createRandomDocId('req');
   try {
-    await setDoc(doc(db, 'purchaseRequests', reqId), {
+    await setDoc(doc(getPortalDb(), 'purchaseRequests', reqId), {
       userId: user.uid,
       userName: user.name,
       userEmail: user.email,
@@ -855,7 +955,7 @@ export function subscribeCustomerMessages(
   onChange: (messages: SmsMessageRecord[]) => void
 ): Unsubscribe {
   const q = query(
-    collection(db, 'messages'),
+    collection(getPortalDb(), 'messages'),
     where('userId', '==', uid),
     limit(100)
   );
@@ -868,8 +968,8 @@ export function subscribeCustomerMessages(
       }));
       onChange(sortByCreatedAtDesc(items));
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'messages');
+    () => {
+      onChange([]);
     }
   );
 }
@@ -879,7 +979,7 @@ export function subscribeCustomerLedger(
   onChange: (entries: LedgerEntry[]) => void
 ): Unsubscribe {
   const q = query(
-    collection(db, 'wallets', uid, 'ledger'),
+    collection(getPortalDb(), 'wallets', uid, 'ledger'),
     orderBy('createdAt', 'desc'),
     limit(100)
   );
@@ -893,8 +993,8 @@ export function subscribeCustomerLedger(
         }))
       );
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, `wallets/${uid}/ledger`);
+    () => {
+      onChange([]);
     }
   );
 }
@@ -930,14 +1030,14 @@ export async function queueCustomerSms(
       : null;
   const priority: MessagePriority = options?.priority === 'high' ? 'high' : 'normal';
 
-  const userRef = doc(db, 'users', uid);
+  const userRef = doc(getPortalDb(), 'users', uid);
   const messageId = createRandomDocId('msg');
   const ledgerId = createRandomDocId('ldg');
-  const messageRef = doc(db, 'messages', messageId);
-  const ledgerRef = doc(db, 'wallets', uid, 'ledger', ledgerId);
+  const messageRef = doc(getPortalDb(), 'messages', messageId);
+  const ledgerRef = doc(getPortalDb(), 'wallets', uid, 'ledger', ledgerId);
 
   try {
-    return await runTransaction(db, async (tx) => {
+    return await runTransaction(getPortalDb(), async (tx) => {
       const userSnap = await tx.get(userRef);
       if (!userSnap.exists()) {
         throw new Error('ব্যবহারকারীর অ্যাকাউন্ট পাওয়া যায়নি।');
@@ -1003,8 +1103,8 @@ export function subscribeAllUsers(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'users'), where('tenantId', '==', tenantId), limit(300))
-    : query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(400));
+    ? query(collection(getPortalDb(), 'users'), where('tenantId', '==', tenantId), limit(300))
+    : query(collection(getPortalDb(), 'users'), orderBy('createdAt', 'desc'), limit(400));
   return onSnapshot(
     q,
     (snap) => {
@@ -1025,8 +1125,8 @@ export function subscribeAllPendingMessages(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'messages'), where('tenantId', '==', tenantId), limit(300))
-    : query(collection(db, 'messages'), where('status', '==', 'pending'), limit(300));
+    ? query(collection(getPortalDb(), 'messages'), where('tenantId', '==', tenantId), limit(300))
+    : query(collection(getPortalDb(), 'messages'), where('status', '==', 'pending'), limit(300));
   return onSnapshot(
     q,
     (snap) => {
@@ -1049,8 +1149,8 @@ export function subscribeSimStock(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'simStock'), where('tenantId', '==', tenantId), limit(150))
-    : query(collection(db, 'simStock'), orderBy('createdAt', 'desc'), limit(200));
+    ? query(collection(getPortalDb(), 'simStock'), where('tenantId', '==', tenantId), limit(150))
+    : query(collection(getPortalDb(), 'simStock'), orderBy('createdAt', 'desc'), limit(200));
   return onSnapshot(
     q,
     (snap) => {
@@ -1075,8 +1175,8 @@ export function subscribeSimAlertSettings(
 ): Unsubscribe {
   const refPath = tenantId ? `tenantSettings/${tenantId}_simAlerts` : 'settings/simAlerts';
   const targetRef = tenantId
-    ? doc(db, 'tenantSettings', `${tenantId}_simAlerts`)
-    : doc(db, 'settings', 'simAlerts');
+    ? doc(getPortalDb(), 'tenantSettings', `${tenantId}_simAlerts`)
+    : doc(getPortalDb(), 'settings', 'simAlerts');
   return onSnapshot(
     targetRef,
     (snap) => {
@@ -1097,7 +1197,7 @@ export async function toggleCustomerActiveStatus(
   nextActive: boolean
 ): Promise<void> {
   try {
-    await updateDoc(doc(db, 'users', targetUserId), {
+    await updateDoc(doc(getPortalDb(), 'users', targetUserId), {
       isActive: nextActive,
       updatedAt: serverTimestamp(),
     });
@@ -1124,12 +1224,12 @@ export async function adminAdjustCustomerBalance(params: {
     throw new Error('অ্যাডজাস্টমেন্টের কারণ লেখা বাধ্যতামূলক।');
   }
 
-  const userRef = doc(db, 'users', params.targetUserId);
+  const userRef = doc(getPortalDb(), 'users', params.targetUserId);
   const ledgerId = createRandomDocId('adj');
-  const ledgerRef = doc(db, 'wallets', params.targetUserId, 'ledger', ledgerId);
+  const ledgerRef = doc(getPortalDb(), 'wallets', params.targetUserId, 'ledger', ledgerId);
 
   try {
-    await runTransaction(db, async (tx) => {
+    await runTransaction(getPortalDb(), async (tx) => {
       const userSnap = await tx.get(userRef);
       if (!userSnap.exists()) {
         throw new Error('গ্রাহক পাওয়া যায়নি।');
@@ -1198,7 +1298,7 @@ export async function updatePlanRecord(
   }
 
   try {
-    await updateDoc(doc(db, 'plans', planId), {
+    await updateDoc(doc(getPortalDb(), 'plans', planId), {
       name: cleanName,
       smsCount,
       priceBdt,
@@ -1232,7 +1332,7 @@ export async function addSimStockEntry(params: {
 
   const stockId = createRandomDocId('sim');
   try {
-    await setDoc(doc(db, 'simStock', stockId), {
+    await setDoc(doc(getPortalDb(), 'simStock', stockId), {
       simNumber: phoneCheck.normalized,
       operator: params.operator,
       totalSmsBought: bought,
@@ -1248,7 +1348,7 @@ export async function addSimStockEntry(params: {
 
 export async function deleteSimStockEntry(stockId: string): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'simStock', stockId));
+    await deleteDoc(doc(getPortalDb(), 'simStock', stockId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `simStock/${stockId}`);
   }
@@ -1265,7 +1365,7 @@ export async function saveSimAlertSettings(settings: {
   const thresholdLow = Math.max(0, Math.floor(settings.thresholdLow));
 
   try {
-    await setDoc(doc(db, 'settings', 'simAlerts'), {
+    await setDoc(doc(getPortalDb(), 'settings', 'simAlerts'), {
       thresholdHigh,
       thresholdMedium,
       thresholdLow,
@@ -1310,7 +1410,7 @@ export async function savePublicContactSettings(settings: {
   } catch (err) {
     // Fallback to direct Firestore settings/public write when Worker returns 501/unavailable
     try {
-      await setDoc(doc(db, 'settings', 'public'), {
+      await setDoc(doc(getPortalDb(), 'settings', 'public'), {
         ...payload,
         updatedAt: serverTimestamp(),
       });
@@ -1330,23 +1430,23 @@ export async function fetchCustomerDetailsForAdmin(targetUserId: string): Promis
   try {
     const [ledgerSnap, msgSnap, webSnap, keySnap] = await Promise.all([
       getDocs(
-        query(collection(db, 'wallets', targetUserId, 'ledger'), orderBy('createdAt', 'desc'), limit(50))
+        query(collection(getPortalDb(), 'wallets', targetUserId, 'ledger'), orderBy('createdAt', 'desc'), limit(50))
       ),
       getDocs(
         query(
-          collection(db, 'messages'),
+          collection(getPortalDb(), 'messages'),
           where('userId', '==', targetUserId),
           limit(50)
         )
       ),
       getDocs(
         query(
-          collection(db, 'websites'),
+          collection(getPortalDb(), 'websites'),
           where('userId', '==', targetUserId),
           limit(20)
         )
       ),
-      getDoc(doc(db, 'apiKeys', targetUserId)),
+      getDoc(doc(getPortalDb(), 'apiKeys', targetUserId)),
     ]);
 
     return {
@@ -1373,8 +1473,8 @@ export function subscribeAllMessagesForAdmin(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'messages'), where('tenantId', '==', tenantId), limit(300))
-    : query(collection(db, 'messages'), orderBy('createdAt', 'desc'), limit(400));
+    ? query(collection(getPortalDb(), 'messages'), where('tenantId', '==', tenantId), limit(300))
+    : query(collection(getPortalDb(), 'messages'), orderBy('createdAt', 'desc'), limit(400));
   return onSnapshot(
     q,
     (snap) => {
@@ -1393,23 +1493,79 @@ export function subscribeAllMessagesForAdmin(
   );
 }
 
+function normalizeDeviceTenantId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'default' || trimmed === 'platform' || trimmed === 'null') {
+    return null;
+  }
+  return trimmed;
+}
+
+function matchesGatewayDeviceScope(
+  deviceTenantRaw: unknown,
+  effectiveTenantId: string | null,
+  includeUnscopedOwnerDevices: boolean
+): boolean {
+  const devTid = normalizeDeviceTenantId(deviceTenantRaw);
+  const scopeTid = normalizeDeviceTenantId(effectiveTenantId);
+  if (!scopeTid) {
+    return devTid === null;
+  }
+  if (devTid === scopeTid) return true;
+  // Platform owner must still see owner devices paired with tenantId: null
+  if (includeUnscopedOwnerDevices && devTid === null) return true;
+  return false;
+}
+
+function sortGatewayDevicesNewestFirst(items: GatewayDeviceRecord[]): GatewayDeviceRecord[] {
+  return [...items].sort((a, b) => {
+    const aMs = getTsMs(a.pairedAt) || getTsMs(a.lastSeenAt) || getTsMs(a.updatedAt);
+    const bMs = getTsMs(b.pairedAt) || getTsMs(b.lastSeenAt) || getTsMs(b.updatedAt);
+    return bMs - aMs;
+  });
+}
+
 export function subscribeGatewayDevices(
   onChange: (devices: GatewayDeviceRecord[]) => void,
-  tenantId: string | null = null
+  tenantId: string | null = null,
+  options?: { includeUnscopedOwnerDevices?: boolean }
 ): Unsubscribe {
-  const q = tenantId
-    ? query(collection(db, 'gatewayDevices'), where('tenantId', '==', tenantId), limit(80))
-    : query(collection(db, 'gatewayDevices'), orderBy('pairedAt', 'desc'), limit(100));
+  const includeUnscoped = Boolean(options?.includeUnscopedOwnerDevices);
+  const scopeTid = normalizeDeviceTenantId(tenantId);
+  // Avoid orderBy('pairedAt') in Firestore query because Firestore omits docs missing the orderBy field.
+  // Also query without where('tenantId') when includeUnscopedOwnerDevices is true so owner devices with tenantId null always show.
+  const q =
+    scopeTid && !includeUnscoped
+      ? query(collection(getPortalDb(), 'gatewayDevices'), where('tenantId', '==', scopeTid), limit(80))
+      : query(collection(getPortalDb(), 'gatewayDevices'), limit(100));
   return onSnapshot(
     q,
     (snap) => {
-      const items = snap.docs
-        .map((d) => ({
+      const rawItems = snap.docs.map((d) => {
+        const data = d.data() as Omit<GatewayDeviceRecord, 'id'>;
+        return {
+          ...data,
           id: d.id,
-          ...(d.data() as Omit<GatewayDeviceRecord, 'id'>),
-        }))
-        .filter((d) => (tenantId ? d.tenantId === tenantId : !d.tenantId))
-        .sort((a, b) => (getTsMs(b.pairedAt) || getTsMs(b.updatedAt)) - (getTsMs(a.pairedAt) || getTsMs(a.updatedAt)));
+          uid: data.uid || d.id,
+        };
+      });
+      const items = sortGatewayDevicesNewestFirst(
+        rawItems.filter((d) => matchesGatewayDeviceScope(d.tenantId, scopeTid, includeUnscoped))
+      );
+      if (import.meta.env.DEV) {
+        console.debug('[SendX][GatewayDevices:sub]', {
+          effectiveTenantId: scopeTid,
+          includeUnscopedOwnerDevices: includeUnscoped,
+          fetchedCount: rawItems.length,
+          visibleCount: items.length,
+          deviceTenants: rawItems.map((d) => ({
+            uid: d.uid,
+            status: d.status,
+            tenantId: d.tenantId ?? null,
+          })),
+        });
+      }
       onChange(items);
     },
     (error) => {
@@ -1418,13 +1574,46 @@ export function subscribeGatewayDevices(
   );
 }
 
+export async function fetchGatewayDevicesOnce(
+  tenantId: string | null = null,
+  options?: { includeUnscopedOwnerDevices?: boolean }
+): Promise<GatewayDeviceRecord[]> {
+  const includeUnscoped = Boolean(options?.includeUnscopedOwnerDevices);
+  const scopeTid = normalizeDeviceTenantId(tenantId);
+  const q =
+    scopeTid && !includeUnscoped
+      ? query(collection(getPortalDb(), 'gatewayDevices'), where('tenantId', '==', scopeTid), limit(80))
+      : query(collection(getPortalDb(), 'gatewayDevices'), limit(100));
+  const snap = await getDocs(q);
+  const rawItems = snap.docs.map((d) => {
+    const data = d.data() as Omit<GatewayDeviceRecord, 'id'>;
+    return {
+      ...data,
+      id: d.id,
+      uid: data.uid || d.id,
+    };
+  });
+  const items = sortGatewayDevicesNewestFirst(
+    rawItems.filter((d) => matchesGatewayDeviceScope(d.tenantId, scopeTid, includeUnscoped))
+  );
+  if (import.meta.env.DEV) {
+    console.debug('[SendX][GatewayDevices:poll]', {
+      effectiveTenantId: scopeTid,
+      includeUnscopedOwnerDevices: includeUnscoped,
+      fetchedCount: rawItems.length,
+      visibleCount: items.length,
+    });
+  }
+  return items;
+}
+
 export function subscribeGatewayAlerts(
   onChange: (alerts: GatewayAlertRecord[]) => void,
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'gatewayAlerts'), where('tenantId', '==', tenantId), limit(60))
-    : query(collection(db, 'gatewayAlerts'), orderBy('createdAt', 'desc'), limit(80));
+    ? query(collection(getPortalDb(), 'gatewayAlerts'), where('tenantId', '==', tenantId), limit(60))
+    : query(collection(getPortalDb(), 'gatewayAlerts'), orderBy('createdAt', 'desc'), limit(80));
   return onSnapshot(
     q,
     (snap) => {
@@ -1470,7 +1659,7 @@ export class PairingApiError extends Error {
  * the browser renders the QR directly from qrPayload.
  */
 export async function requestPairingCode(_adminUid?: string): Promise<GeneratedPairingCodeResult> {
-  const currentUser = auth.currentUser;
+  const currentUser = getPortalAuth('admin').currentUser;
   if (!currentUser) {
     throw new PairingApiError(
       buildPairingApiErrorPresentation({
@@ -1559,32 +1748,9 @@ export async function requestPairingCode(_adminUid?: string): Promise<GeneratedP
   };
 }
 
-export async function setGatewayDevicePaused(deviceUid: string, paused: boolean): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'gatewayDevices', deviceUid), {
-      paused,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `gatewayDevices/${deviceUid}`);
-  }
-}
-
-export async function disconnectGatewayDevice(deviceUid: string): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'gatewayDevices', deviceUid), {
-      status: 'disconnected',
-      paused: true,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `gatewayDevices/${deviceUid}`);
-  }
-}
-
 export async function dismissGatewayAlert(alertId: string): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'gatewayAlerts', alertId));
+    await deleteDoc(doc(getPortalDb(), 'gatewayAlerts', alertId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `gatewayAlerts/${alertId}`);
   }
@@ -1594,8 +1760,8 @@ export async function dismissGatewayAlert(alertId: string): Promise<void> {
 // Prompt 03: PayVerify Settings, Purchases, Audits, Customer Webhooks & Public Recharge
 // =============================================================================
 
-async function getAuthBearerToken(): Promise<string> {
-  const currentUser = auth.currentUser;
+async function getAuthBearerToken(portal?: AuthPortalScope): Promise<string> {
+  const currentUser = getPortalAuth(portal).currentUser;
   if (!currentUser) {
     throw new Error('আগে লগইন করুন।');
   }
@@ -1607,8 +1773,8 @@ export function subscribePaymentPublicSettings(
   tenantId: string | null = null
 ): Unsubscribe {
   const targetRef = tenantId
-    ? doc(db, 'tenantSettings', `${tenantId}_paymentPublic`)
-    : doc(db, 'settings', 'paymentPublic');
+    ? doc(getPortalDb(), 'tenantSettings', `${tenantId}_paymentPublic`)
+    : doc(getPortalDb(), 'settings', 'paymentPublic');
   return onSnapshot(
     targetRef,
     (snap) => {
@@ -1620,6 +1786,11 @@ export function subscribePaymentPublicSettings(
           minTopUpSms:
             typeof d.minTopUpSms === 'number' ? d.minTopUpSms : DEFAULT_MIN_TOPUP_SMS,
           payverifyConfigured: Boolean(d.payverifyConfigured),
+          payverifyConnected: Boolean(d.payverifyConnected),
+          lastTestedAt: typeof d.lastTestedAt === 'string' ? d.lastTestedAt : null,
+          paymentMethods: Array.isArray(d.paymentMethods)
+            ? d.paymentMethods.filter((m): m is string => typeof m === 'string')
+            : undefined,
           updatedAt: d.updatedAt ?? null,
         });
       } else {
@@ -1627,6 +1798,8 @@ export function subscribePaymentPublicSettings(
           topUpRateBdt: DEFAULT_TOPUP_RATE_BDT,
           minTopUpSms: DEFAULT_MIN_TOPUP_SMS,
           payverifyConfigured: false,
+          payverifyConnected: false,
+          lastTestedAt: null,
           updatedAt: null,
         });
       }
@@ -1636,6 +1809,8 @@ export function subscribePaymentPublicSettings(
         topUpRateBdt: DEFAULT_TOPUP_RATE_BDT,
         minTopUpSms: DEFAULT_MIN_TOPUP_SMS,
         payverifyConfigured: false,
+        payverifyConnected: false,
+        lastTestedAt: null,
         updatedAt: null,
       });
     }
@@ -1646,7 +1821,7 @@ export function subscribeCustomerPurchases(
   uid: string,
   onChange: (purchases: PurchaseRecord[]) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'purchases'), where('userId', '==', uid), limit(100));
+  const q = query(collection(getPortalDb(), 'purchases'), where('userId', '==', uid), limit(100));
   return onSnapshot(
     q,
     (snap) => {
@@ -1656,8 +1831,8 @@ export function subscribeCustomerPurchases(
       }));
       onChange(sortByCreatedAtDesc(items));
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'purchases');
+    () => {
+      onChange([]);
     }
   );
 }
@@ -1667,8 +1842,8 @@ export function subscribeAllPurchasesForAdmin(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'purchases'), where('tenantId', '==', tenantId), limit(250))
-    : query(collection(db, 'purchases'), orderBy('createdAt', 'desc'), limit(300));
+    ? query(collection(getPortalDb(), 'purchases'), where('tenantId', '==', tenantId), limit(250))
+    : query(collection(getPortalDb(), 'purchases'), orderBy('createdAt', 'desc'), limit(300));
   return onSnapshot(
     q,
     (snap) => {
@@ -1692,8 +1867,8 @@ export function subscribePaymentAudits(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'paymentAudits'), where('tenantId', '==', tenantId), limit(150))
-    : query(collection(db, 'paymentAudits'), orderBy('createdAt', 'desc'), limit(150));
+    ? query(collection(getPortalDb(), 'paymentAudits'), where('tenantId', '==', tenantId), limit(150))
+    : query(collection(getPortalDb(), 'paymentAudits'), orderBy('createdAt', 'desc'), limit(150));
   return onSnapshot(
     q,
     (snap) => {
@@ -1717,8 +1892,8 @@ export function subscribeWebhookRejections(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'webhookRejections'), where('tenantId', '==', tenantId), limit(80))
-    : query(collection(db, 'webhookRejections'), orderBy('createdAt', 'desc'), limit(80));
+    ? query(collection(getPortalDb(), 'webhookRejections'), where('tenantId', '==', tenantId), limit(80))
+    : query(collection(getPortalDb(), 'webhookRejections'), orderBy('createdAt', 'desc'), limit(80));
   return onSnapshot(
     q,
     (snap) => {
@@ -1742,7 +1917,7 @@ export function subscribeCustomerWebhookConfig(
   onChange: (config: CustomerWebhookConfig | null) => void
 ): Unsubscribe {
   return onSnapshot(
-    doc(db, 'customerWebhooks', uid),
+    doc(getPortalDb(), 'customerWebhooks', uid),
     (snap) => {
       onChange(snap.exists() ? (snap.data() as CustomerWebhookConfig) : null);
     },
@@ -1757,7 +1932,7 @@ export function subscribeCustomerWebhookLogs(
   onChange: (logs: CustomerWebhookLog[]) => void
 ): Unsubscribe {
   const q = query(
-    collection(db, 'customerWebhookLogs'),
+    collection(getPortalDb(), 'customerWebhookLogs'),
     where('userId', '==', uid),
     limit(60)
   );
@@ -1778,10 +1953,16 @@ export function subscribeCustomerWebhookLogs(
 
 export interface AdminPaymentSettingsDto {
   baseUrl: string;
+  storeIdMasked: string | null;
+  storeIdSavedAt: string | null;
   storeKeyMasked: string | null;
   storeKeySavedAt: string | null;
   webhookSecretMasked: string | null;
   webhookSecretSavedAt: string | null;
+  lastTestOk: boolean | null;
+  lastTestedAt: string | null;
+  lastTestMessageBn: string | null;
+  payverifyConnected: boolean;
   topUpRateBdt: number;
   minTopUpSms: number;
   updatedAt: string | null;
@@ -1812,6 +1993,7 @@ export async function fetchAdminPaymentSettings(): Promise<{
 
 export async function saveAdminPaymentSettings(payload: {
   baseUrl?: string;
+  storeId?: string;
   storeKey?: string;
   webhookSecret?: string;
   topUpRateBdt?: number;
@@ -1842,9 +2024,13 @@ export async function saveAdminPaymentSettings(payload: {
 
 export async function testAdminPayVerifyConnection(): Promise<{
   ok: boolean;
+  lastTestOk: boolean;
+  lastTestedAt: string | null;
+  payverifyConnected: boolean;
   messageBn: string;
   checks?: {
     baseUrlOk: boolean;
+    storeIdSaved: boolean;
     storeKeySaved: boolean;
     webhookSecretSaved: boolean;
     reachable: boolean;
@@ -1862,10 +2048,14 @@ export async function testAdminPayVerifyConnection(): Promise<{
   });
   const data = (await res.json()) as {
     ok?: boolean;
+    lastTestOk?: boolean;
+    lastTestedAt?: string | null;
+    payverifyConnected?: boolean;
     messageBn?: string;
     message?: string;
     checks?: {
       baseUrlOk: boolean;
+      storeIdSaved: boolean;
       storeKeySaved: boolean;
       webhookSecretSaved: boolean;
       reachable: boolean;
@@ -1875,8 +2065,12 @@ export async function testAdminPayVerifyConnection(): Promise<{
   if (!res.ok) {
     throw new Error(data.messageBn || data.message || 'সংযোগ পরীক্ষা ব্যর্থ হয়েছে।');
   }
+  const ok = Boolean(data.ok);
   return {
-    ok: Boolean(data.ok),
+    ok,
+    lastTestOk: typeof data.lastTestOk === 'boolean' ? data.lastTestOk : ok,
+    lastTestedAt: typeof data.lastTestedAt === 'string' ? data.lastTestedAt : null,
+    payverifyConnected: typeof data.payverifyConnected === 'boolean' ? data.payverifyConnected : ok,
     messageBn: data.messageBn || 'সংযোগ পরীক্ষা সম্পন্ন হয়েছে।',
     checks: data.checks,
   };
@@ -2123,8 +2317,8 @@ export function subscribeBrandingSettings(
   };
 
   const targetRef = tenantId
-    ? doc(db, 'tenantSettings', `${tenantId}_branding`)
-    : doc(db, 'settings', 'branding');
+    ? doc(getPortalDb(), 'tenantSettings', `${tenantId}_branding`)
+    : doc(getPortalDb(), 'settings', 'branding');
 
   return onSnapshot(
     targetRef,
@@ -2179,8 +2373,8 @@ export function subscribeEditionSettings(
   };
 
   const targetRef = tenantId
-    ? doc(db, 'tenantSettings', `${tenantId}_edition`)
-    : doc(db, 'settings', 'edition');
+    ? doc(getPortalDb(), 'tenantSettings', `${tenantId}_edition`)
+    : doc(getPortalDb(), 'settings', 'edition');
 
   return onSnapshot(
     targetRef,
@@ -2208,8 +2402,8 @@ export function subscribeEditionAudits(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'editionAudits'), where('tenantId', '==', tenantId), limit(60))
-    : query(collection(db, 'editionAudits'), orderBy('createdAt', 'desc'), limit(60));
+    ? query(collection(getPortalDb(), 'editionAudits'), where('tenantId', '==', tenantId), limit(60))
+    : query(collection(getPortalDb(), 'editionAudits'), orderBy('createdAt', 'desc'), limit(60));
   return onSnapshot(
     q,
     (snap) => {
@@ -2231,7 +2425,7 @@ export function subscribeEditionAudits(
 export function subscribeLicences(
   onChange: (licences: LicenceRecord[]) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'licences'), orderBy('createdAt', 'desc'), limit(200));
+  const q = query(collection(getPortalDb(), 'licences'), orderBy('createdAt', 'desc'), limit(200));
   return onSnapshot(
     q,
     (snap) => {
@@ -2251,7 +2445,7 @@ export function subscribeLicences(
 export function subscribeLicenceAudits(
   onChange: (audits: LicenceAuditRecord[]) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'licenceAudits'), orderBy('createdAt', 'desc'), limit(200));
+  const q = query(collection(getPortalDb(), 'licenceAudits'), orderBy('createdAt', 'desc'), limit(200));
   return onSnapshot(
     q,
     (snap) => {
@@ -2273,8 +2467,8 @@ export function subscribeGatewayCommands(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'gatewayCommands'), where('tenantId', '==', tenantId), limit(150))
-    : query(collection(db, 'gatewayCommands'), orderBy('createdAt', 'desc'), limit(200));
+    ? query(collection(getPortalDb(), 'gatewayCommands'), where('tenantId', '==', tenantId), limit(150))
+    : query(collection(getPortalDb(), 'gatewayCommands'), orderBy('createdAt', 'desc'), limit(200));
   return onSnapshot(
     q,
     (snap) => {
@@ -2590,7 +2784,7 @@ export function subscribeContactGroups(
   uid: string,
   onChange: (groups: ContactGroupRecord[]) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'contactGroups'), where('userId', '==', uid), limit(100));
+  const q = query(collection(getPortalDb(), 'contactGroups'), where('userId', '==', uid), limit(100));
   return onSnapshot(
     q,
     (snap) => {
@@ -2608,7 +2802,7 @@ export async function createContactGroup(uid: string, name: string): Promise<str
   const trimmed = name.trim().slice(0, 60);
   if (!trimmed) throw new Error('গ্রুপের নাম লিখুন।');
   const id = createRandomDocId('grp');
-  await setDoc(doc(db, 'contactGroups', id), {
+  await setDoc(doc(getPortalDb(), 'contactGroups', id), {
     userId: uid,
     name: trimmed,
     createdAt: serverTimestamp(),
@@ -2620,21 +2814,21 @@ export async function createContactGroup(uid: string, name: string): Promise<str
 export async function renameContactGroup(groupId: string, name: string): Promise<void> {
   const trimmed = name.trim().slice(0, 60);
   if (!trimmed) throw new Error('গ্রুপের নাম লিখুন।');
-  await updateDoc(doc(db, 'contactGroups', groupId), {
+  await updateDoc(doc(getPortalDb(), 'contactGroups', groupId), {
     name: trimmed,
     updatedAt: serverTimestamp(),
   });
 }
 
 export async function deleteContactGroup(groupId: string): Promise<void> {
-  await deleteDoc(doc(db, 'contactGroups', groupId));
+  await deleteDoc(doc(getPortalDb(), 'contactGroups', groupId));
 }
 
 export function subscribeContacts(
   uid: string,
   onChange: (contacts: ContactRecord[]) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'contacts'), where('userId', '==', uid), limit(1000));
+  const q = query(collection(getPortalDb(), 'contacts'), where('userId', '==', uid), limit(1000));
   return onSnapshot(
     q,
     (snap) => {
@@ -2658,7 +2852,7 @@ export async function createContact(
   if (!check.valid) throw new Error('সঠিক বাংলাদেশী মোবাইল নম্বর লিখুন।');
 
   const id = createRandomDocId('cnt');
-  await setDoc(doc(db, 'contacts', id), {
+  await setDoc(doc(getPortalDb(), 'contacts', id), {
     userId: uid,
     name,
     phone: check.normalized,
@@ -2679,7 +2873,7 @@ export async function updateContact(
   const check = validateBdPhone(payload.phone);
   if (!check.valid) throw new Error('সঠিক বাংলাদেশী মোবাইল নম্বর লিখুন।');
 
-  await updateDoc(doc(db, 'contacts', contactId), {
+  await updateDoc(doc(getPortalDb(), 'contacts', contactId), {
     name,
     phone: check.normalized,
     groupIds: Array.from(new Set(payload.groupIds)).slice(0, 30),
@@ -2689,14 +2883,14 @@ export async function updateContact(
 }
 
 export async function toggleContactOptOut(contactId: string, optedOut: boolean): Promise<void> {
-  await updateDoc(doc(db, 'contacts', contactId), {
+  await updateDoc(doc(getPortalDb(), 'contacts', contactId), {
     optedOut,
     updatedAt: serverTimestamp(),
   });
 }
 
 export async function deleteContact(contactId: string): Promise<void> {
-  await deleteDoc(doc(db, 'contacts', contactId));
+  await deleteDoc(doc(getPortalDb(), 'contacts', contactId));
 }
 
 export async function batchImportContacts(
@@ -2708,10 +2902,10 @@ export async function batchImportContacts(
   const chunkSize = 400;
   for (let i = 0; i < rows.length; i += chunkSize) {
     const slice = rows.slice(i, i + chunkSize);
-    const batch = writeBatch(db);
+    const batch = writeBatch(getPortalDb());
     for (const r of slice) {
       const id = createRandomDocId('cnt');
-      batch.set(doc(db, 'contacts', id), {
+      batch.set(doc(getPortalDb(), 'contacts', id), {
         userId: uid,
         name: r.name.trim().slice(0, 80) || r.phone,
         phone: r.phone,
@@ -2731,7 +2925,7 @@ export function subscribeTemplates(
   uid: string,
   onChange: (templates: SmsTemplateRecord[]) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'templates'), where('userId', '==', uid), limit(150));
+  const q = query(collection(getPortalDb(), 'templates'), where('userId', '==', uid), limit(150));
   return onSnapshot(
     q,
     (snap) => {
@@ -2755,7 +2949,7 @@ export async function createTemplate(
   if (!body) throw new Error('টেমপ্লেটের বার্তা লিখুন।');
 
   const id = createRandomDocId('tpl');
-  await setDoc(doc(db, 'templates', id), {
+  await setDoc(doc(getPortalDb(), 'templates', id), {
     userId: uid,
     title,
     body,
@@ -2774,7 +2968,7 @@ export async function updateTemplate(
   if (!title) throw new Error('টেমপ্লেটের নাম লিখুন।');
   if (!body) throw new Error('টেমপ্লেটের বার্তা লিখুন।');
 
-  await updateDoc(doc(db, 'templates', templateId), {
+  await updateDoc(doc(getPortalDb(), 'templates', templateId), {
     title,
     body,
     updatedAt: serverTimestamp(),
@@ -2782,14 +2976,14 @@ export async function updateTemplate(
 }
 
 export async function deleteTemplate(templateId: string): Promise<void> {
-  await deleteDoc(doc(db, 'templates', templateId));
+  await deleteDoc(doc(getPortalDb(), 'templates', templateId));
 }
 
 export function subscribeUserCampaigns(
   uid: string,
   onChange: (campaigns: CampaignRecord[]) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'campaigns'), where('userId', '==', uid), limit(100));
+  const q = query(collection(getPortalDb(), 'campaigns'), where('userId', '==', uid), limit(100));
   return onSnapshot(
     q,
     (snap) => {
@@ -2808,8 +3002,8 @@ export function subscribeAllCampaignsForAdmin(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'campaigns'), where('tenantId', '==', tenantId), limit(150))
-    : query(collection(db, 'campaigns'), orderBy('createdAt', 'desc'), limit(200));
+    ? query(collection(getPortalDb(), 'campaigns'), where('tenantId', '==', tenantId), limit(150))
+    : query(collection(getPortalDb(), 'campaigns'), orderBy('createdAt', 'desc'), limit(200));
   return onSnapshot(
     q,
     (snap) => {
@@ -2925,8 +3119,8 @@ export function subscribeOwnerAlerts(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'ownerAlerts'), where('tenantId', '==', tenantId), limit(120))
-    : query(collection(db, 'ownerAlerts'), orderBy('updatedAt', 'desc'), limit(150));
+    ? query(collection(getPortalDb(), 'ownerAlerts'), where('tenantId', '==', tenantId), limit(120))
+    : query(collection(getPortalDb(), 'ownerAlerts'), orderBy('updatedAt', 'desc'), limit(150));
   return onSnapshot(
     q,
     (snap) => {
@@ -2954,8 +3148,8 @@ export function subscribeOwnerAlertRules(
     updatedAt: null,
   };
   const targetRef = tenantId
-    ? doc(db, 'tenantSettings', `${tenantId}_ownerAlertRules`)
-    : doc(db, 'settings', 'ownerAlertRules');
+    ? doc(getPortalDb(), 'tenantSettings', `${tenantId}_ownerAlertRules`)
+    : doc(getPortalDb(), 'settings', 'ownerAlertRules');
   return onSnapshot(
     targetRef,
     (snap) => {
@@ -3042,8 +3236,8 @@ export function subscribeAdminAudits(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'adminAudits'), where('tenantId', '==', tenantId), limit(200))
-    : query(collection(db, 'adminAudits'), orderBy('createdAt', 'desc'), limit(250));
+    ? query(collection(getPortalDb(), 'adminAudits'), where('tenantId', '==', tenantId), limit(200))
+    : query(collection(getPortalDb(), 'adminAudits'), orderBy('createdAt', 'desc'), limit(250));
   return onSnapshot(
     q,
     (snap) => {
@@ -3087,8 +3281,8 @@ export function subscribePublicSiteContent(
   tenantId: string | null = null
 ): Unsubscribe {
   const targetRef = tenantId
-    ? doc(db, 'tenantSettings', `${tenantId}_publicSite`)
-    : doc(db, 'settings', 'publicSite');
+    ? doc(getPortalDb(), 'tenantSettings', `${tenantId}_publicSite`)
+    : doc(getPortalDb(), 'settings', 'publicSite');
   return onSnapshot(
     targetRef,
     (snap) => {
@@ -3184,9 +3378,11 @@ export interface PortalSessionStatus {
 }
 
 export async function fetchPortalSessionStatus(
-  forceRefresh: boolean = false
+  forceRefresh: boolean = false,
+  portal?: AuthPortalScope
 ): Promise<PortalSessionStatus> {
-  const user = auth.currentUser;
+  const activePortal = portal ?? getActiveAuthPortal();
+  const user = getPortalAuth(activePortal).currentUser;
   if (!user) {
     throw new Error('সেশন পাওয়া যায়নি।');
   }
@@ -3194,12 +3390,8 @@ export async function fetchPortalSessionStatus(
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
   };
-  try {
-    const sid = localStorage.getItem('sendx_session_id') || sessionStorage.getItem('sendx_session_id');
-    if (sid) headers['x-sendx-session'] = sid;
-  } catch {
-    // ignore storage access issues
-  }
+  const sid = getStoredSessionId(activePortal);
+  if (sid) headers['x-sendx-session'] = sid;
   const res = await tenantFetch('/api/auth/portal-session', {
     method: 'GET',
     headers,
@@ -3225,8 +3417,9 @@ export async function fetchPortalSessionStatus(
   return data;
 }
 
-export async function logoutAllDevicesApi(): Promise<{ message: string }> {
-  const token = await getAuthBearerToken();
+export async function logoutAllDevicesApi(portal?: AuthPortalScope): Promise<{ message: string }> {
+  const activePortal = portal ?? getActiveAuthPortal();
+  const token = await getAuthBearerToken(activePortal);
   const res = await tenantFetch('/api/auth/logout-all', {
     method: 'POST',
     headers: {
@@ -3237,12 +3430,14 @@ export async function logoutAllDevicesApi(): Promise<{ message: string }> {
   if (!res.ok || !data.ok) {
     throw new Error(data.message || 'সব ডিভাইস থেকে লগআউট করা যায়নি।');
   }
-  sessionStorage.removeItem('sendx_customer_tab');
-  sessionStorage.removeItem('sendx_admin_tab');
-  sessionStorage.removeItem('sendx_view');
-  sessionStorage.removeItem('sendx_merchant_next');
-  sessionStorage.removeItem('sendx_admin_next');
-  await signOut(auth);
+  try {
+    for (const key of PORTAL_TAB_STORAGE_KEYS[activePortal]) {
+      sessionStorage.removeItem(key);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  await signOut(getPortalAuth(activePortal));
   return { message: data.message || 'সব ডিভাইস থেকে লগআউট সম্পন্ন হয়েছে।' };
 }
 
@@ -3331,7 +3526,7 @@ export function subscribeCustomerNotifications(
   onChange: (items: CustomerNotificationRecord[]) => void
 ): Unsubscribe {
   const q = query(
-    collection(db, 'customerNotifications'),
+    collection(getPortalDb(), 'customerNotifications'),
     where('userId', '==', userId),
     limit(60)
   );
@@ -3405,7 +3600,7 @@ export function subscribeCustomerSupportTickets(
   onChange: (tickets: SupportTicketRecord[]) => void
 ): Unsubscribe {
   const q = query(
-    collection(db, 'supportTickets'),
+    collection(getPortalDb(), 'supportTickets'),
     where('userId', '==', userId),
     limit(150)
   );
@@ -3430,8 +3625,8 @@ export function subscribeAdminSupportTickets(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'supportTickets'), where('tenantId', '==', tenantId), limit(200))
-    : query(collection(db, 'supportTickets'), orderBy('updatedAt', 'desc'), limit(250));
+    ? query(collection(getPortalDb(), 'supportTickets'), where('tenantId', '==', tenantId), limit(200))
+    : query(collection(getPortalDb(), 'supportTickets'), orderBy('updatedAt', 'desc'), limit(250));
   return onSnapshot(
     q,
     (snap) => {
@@ -3453,7 +3648,7 @@ export function subscribeTicketMessages(
   onChange: (messages: SupportTicketMessageRecord[]) => void
 ): Unsubscribe {
   const q = query(
-    collection(db, 'supportTickets', ticketId, 'messages'),
+    collection(getPortalDb(), 'supportTickets', ticketId, 'messages'),
     orderBy('createdAt', 'asc'),
     limit(250)
   );
@@ -3476,7 +3671,7 @@ export function subscribeTicketInternalNotes(
   onChange: (notes: SupportInternalNoteRecord[]) => void
 ): Unsubscribe {
   const q = query(
-    collection(db, 'supportInternalNotes'),
+    collection(getPortalDb(), 'supportInternalNotes'),
     where('ticketId', '==', ticketId),
     limit(100)
   );
@@ -3875,8 +4070,9 @@ export async function logAdminPortalAuthAttempt(payload: {
 }): Promise<void> {
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (auth.currentUser) {
-      const token = await auth.currentUser.getIdToken();
+    const adminUser = getPortalAuth('admin').currentUser;
+    if (adminUser) {
+      const token = await adminUser.getIdToken();
       headers.Authorization = `Bearer ${token}`;
     }
     await tenantFetch('/api/auth/admin-login-audit', {
@@ -4035,7 +4231,7 @@ export async function revokeAdminStaffInviteApi(staffId: string): Promise<{ mess
 
   // Fallback when Worker does not yet expose DELETE /api/admin/staff/:id/invite
   try {
-    await deleteDoc(doc(db, 'adminStaff', staffId));
+    await deleteDoc(doc(getPortalDb(), 'adminStaff', staffId));
     return { message: 'আমন্ত্রণ বাতিল করা হয়েছে এবং লিংকটি নিষ্ক্রিয় হয়েছে।' };
   } catch (err) {
     throw new Error(
@@ -4211,14 +4407,14 @@ export async function adminSavePlanApi(
     updateBody.isActive = payload.isActive;
   }
   try {
-    await updateDoc(doc(db, 'plans', planId), updateBody);
+    await updateDoc(doc(getPortalDb(), 'plans', planId), updateBody);
     return { message: `"${cleanName}" প্ল্যান সংরক্ষিত হয়েছে।` };
   } catch (err) {
     // If existing deployed rules reject isActive field on update, retry core fields
     if (typeof payload.isActive === 'boolean') {
       delete updateBody.isActive;
       try {
-        await updateDoc(doc(db, 'plans', planId), updateBody);
+        await updateDoc(doc(getPortalDb(), 'plans', planId), updateBody);
         return { message: `"${cleanName}" প্ল্যান সংরক্ষিত হয়েছে।` };
       } catch {
         // fall through to throw clean error
@@ -4282,7 +4478,7 @@ export async function adminCreatePlanApi(payload: {
 
   // Fallback: direct Firestore create (matches firestore.rules isValidPlan)
   try {
-    await setDoc(doc(db, 'plans', planId), {
+    await setDoc(doc(getPortalDb(), 'plans', planId), {
       id: planId,
       name: cleanName,
       smsCount,
@@ -4341,7 +4537,7 @@ export async function adminTogglePlanActiveApi(
   }
 
   try {
-    await updateDoc(doc(db, 'plans', plan.id), {
+    await updateDoc(doc(getPortalDb(), 'plans', plan.id), {
       isActive: nextActive,
       updatedAt: serverTimestamp(),
     });
@@ -4382,7 +4578,7 @@ export async function adminDeletePlanApi(plan: PlanRecord): Promise<{ message: s
   }
 
   try {
-    await deleteDoc(doc(db, 'plans', plan.id));
+    await deleteDoc(doc(getPortalDb(), 'plans', plan.id));
     return { message: `"${plan.name}" প্ল্যান মুছে ফেলা হয়েছে।` };
   } catch (err) {
     throw new Error(
@@ -4403,8 +4599,8 @@ export function subscribeCoupons(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'coupons'), where('tenantId', '==', tenantId), limit(200))
-    : query(collection(db, 'coupons'), orderBy('createdAt', 'desc'), limit(200));
+    ? query(collection(getPortalDb(), 'coupons'), where('tenantId', '==', tenantId), limit(200))
+    : query(collection(getPortalDb(), 'coupons'), orderBy('createdAt', 'desc'), limit(200));
 
   return onSnapshot(
     q,
@@ -4476,13 +4672,13 @@ export async function adminCreateCouponApi(payload: {
 
   // Fallback to direct Firestore SDK create
   const couponId = `cpn_${normalizedCode.toLowerCase()}`;
-  const existing = await getDoc(doc(db, 'coupons', couponId)).catch(() => null);
+  const existing = await getDoc(doc(getPortalDb(), 'coupons', couponId)).catch(() => null);
   if (existing && existing.exists()) {
     throw new Error(`"${normalizedCode}" কোডটি আগেই তৈরি করা আছে। অন্য কোড দিন।`);
   }
 
   try {
-    await setDoc(doc(db, 'coupons', couponId), {
+    await setDoc(doc(getPortalDb(), 'coupons', couponId), {
       id: couponId,
       code: normalizedCode,
       discountType: payload.discountType,
@@ -4492,7 +4688,7 @@ export async function adminCreateCouponApi(payload: {
       expiresAt: payload.expiresAt || null,
       isActive: Boolean(payload.isActive),
       note: cleanNote,
-      createdBy: auth.currentUser?.uid || null,
+      createdBy: getPortalAuth('admin').currentUser?.uid || null,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -4538,7 +4734,7 @@ export async function adminToggleCouponApi(
   }
 
   try {
-    await updateDoc(doc(db, 'coupons', coupon.id), {
+    await updateDoc(doc(getPortalDb(), 'coupons', coupon.id), {
       isActive: nextActive,
       updatedAt: serverTimestamp(),
     });
@@ -4575,7 +4771,7 @@ export async function adminDeleteCouponApi(coupon: CouponRecord): Promise<{ mess
   }
 
   try {
-    await deleteDoc(doc(db, 'coupons', coupon.id));
+    await deleteDoc(doc(getPortalDb(), 'coupons', coupon.id));
     return { message: `"${coupon.code}" কুপন মুছে ফেলা হয়েছে।` };
   } catch (err) {
     throw new Error(
@@ -4588,13 +4784,14 @@ export async function adminDeleteCouponApi(coupon: CouponRecord): Promise<{ mess
 
 export async function checkPaymentConfiguredFromFirestore(): Promise<boolean | null> {
   try {
-    const snap = await getDoc(doc(db, 'settings', 'paymentConfig'));
+    const snap = await getDoc(doc(getPortalDb(), 'settings', 'paymentConfig'));
     if (!snap.exists()) return false;
     const d = snap.data() as Record<string, unknown>;
     const hasBaseUrl = typeof d.baseUrl === 'string' && d.baseUrl.trim().length > 0;
+    const hasStoreId = Boolean(d.storeIdEnc || d.storeIdMasked);
     const hasStoreKey = Boolean(d.storeKeyEnc || d.storeKeyMasked);
     const hasWebhookSecret = Boolean(d.webhookSecretEnc || d.webhookSecretMasked);
-    return hasBaseUrl && hasStoreKey && hasWebhookSecret;
+    return hasBaseUrl && hasStoreId && hasStoreKey && hasWebhookSecret && d.lastTestOk === true;
   } catch {
     return null;
   }
@@ -4604,8 +4801,8 @@ export async function fetchAdminMessagesOnce(
   tenantId: string | null = null
 ): Promise<SmsMessageRecord[]> {
   const q = tenantId
-    ? query(collection(db, 'messages'), where('tenantId', '==', tenantId), limit(300))
-    : query(collection(db, 'messages'), orderBy('createdAt', 'desc'), limit(300));
+    ? query(collection(getPortalDb(), 'messages'), where('tenantId', '==', tenantId), limit(300))
+    : query(collection(getPortalDb(), 'messages'), orderBy('createdAt', 'desc'), limit(300));
   const snap = await getDocs(q);
   const items = snap.docs
     .map((d) => ({ ...(d.data() as SmsMessageRecord), id: d.id }))
@@ -4688,8 +4885,8 @@ export function subscribePendingPhoneBundles(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'pendingPhoneBundles'), where('tenantId', '==', tenantId), limit(80))
-    : query(collection(db, 'pendingPhoneBundles'), where('status', '==', 'pending'), limit(80));
+    ? query(collection(getPortalDb(), 'pendingPhoneBundles'), where('tenantId', '==', tenantId), limit(80))
+    : query(collection(getPortalDb(), 'pendingPhoneBundles'), where('status', '==', 'pending'), limit(80));
   return onSnapshot(
     q,
     (snap) => {
@@ -4799,7 +4996,7 @@ export async function adminSaveSimAlertsApi(
 
   // Fallback directly to Firestore settings/simAlerts (allowed by firestore.rules for isAdmin)
   try {
-    await setDoc(doc(db, 'settings', 'simAlerts'), {
+    await setDoc(doc(getPortalDb(), 'settings', 'simAlerts'), {
       thresholdHigh: normalized.thresholdHigh,
       thresholdMedium: normalized.thresholdMedium,
       thresholdLow: normalized.thresholdLow,
@@ -4819,7 +5016,7 @@ export async function adminSaveSimAlertsApi(
 export async function adminSetGatewayPausedApi(
   deviceUid: string,
   paused: boolean
-): Promise<{ message: string }> {
+): Promise<{ message: string; paused?: boolean; status?: string }> {
   const token = await getAuthBearerToken();
   const res = await tenantFetch(`/api/admin/gateway/${encodeURIComponent(deviceUid)}/pause`, {
     method: 'POST',
@@ -4829,11 +5026,20 @@ export async function adminSetGatewayPausedApi(
     },
     body: JSON.stringify({ paused }),
   });
-  const data = (await res.json()) as { ok?: boolean; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'ফোন অবস্থা পরিবর্তন করা যায়নি।');
+  let data: { ok?: boolean; message?: string; paused?: boolean; status?: string } = {};
+  try {
+    data = (await res.json()) as typeof data;
+  } catch {
+    data = {};
   }
-  return { message: data.message || 'আপডেট হয়েছে।' };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'ফোনের অবস্থা পরিবর্তন করা যায়নি।');
+  }
+  return {
+    message: data.message || (paused ? 'ফোন সাময়িকভাবে বন্ধ করা হয়েছে।' : 'ফোন আবার চালু করা হয়েছে'),
+    paused: data.paused,
+    status: data.status,
+  };
 }
 
 export async function adminDisconnectGatewayApi(
@@ -4848,11 +5054,46 @@ export async function adminDisconnectGatewayApi(
     },
     body: JSON.stringify({}),
   });
-  const data = (await res.json()) as { ok?: boolean; message?: string };
+  let data: { ok?: boolean; message?: string } = {};
+  try {
+    data = (await res.json()) as typeof data;
+  } catch {
+    data = {};
+  }
   if (!res.ok || !data.ok) {
     throw new Error(data.message || 'ফোন সংযোগ বিচ্ছিন্ন করা যায়নি।');
   }
-  return { message: data.message || 'ফোন সংযোগ বিচ্ছিন্ন হয়েছে।' };
+  return { message: data.message || 'ফোন স্থায়ীভাবে বিচ্ছিন্ন করা হয়েছে।' };
+}
+
+export async function adminBlockGatewayApi(
+  deviceUid: string,
+  blocked: boolean
+): Promise<{ message: string; blocked?: boolean }> {
+  const token = await getAuthBearerToken();
+  const res = await tenantFetch(`/api/admin/gateway/${encodeURIComponent(deviceUid)}/block`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ blocked }),
+  });
+  let data: { ok?: boolean; message?: string; blocked?: boolean } = {};
+  try {
+    data = (await res.json()) as typeof data;
+  } catch {
+    data = {};
+  }
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || (blocked ? 'ফোন ব্লক করা যায়নি।' : 'ফোন আনব্লক করা যায়নি।'));
+  }
+  return {
+    message:
+      data.message ||
+      (blocked ? 'ফোন ব্লক করা হয়েছে।' : 'ফোন আনব্লক করা হয়েছে।'),
+    blocked: data.blocked,
+  };
 }
 
 export async function adminDismissGatewayAlertApi(alertId: string): Promise<{ message: string }> {
@@ -4947,8 +5188,8 @@ export function subscribeAnnouncements(
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(db, 'announcements'), where('tenantId', '==', tenantId), limit(50))
-    : query(collection(db, 'announcements'), limit(50));
+    ? query(collection(getPortalDb(), 'announcements'), where('tenantId', '==', tenantId), limit(50))
+    : query(collection(getPortalDb(), 'announcements'), limit(50));
 
   return onSnapshot(
     q,
@@ -5003,7 +5244,7 @@ export async function adminCreateAnnouncement(params: {
   }
 
   try {
-    await setDoc(doc(db, 'announcements', id), docData);
+    await setDoc(doc(getPortalDb(), 'announcements', id), docData);
     return id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `announcements/${id}`);
@@ -5015,7 +5256,7 @@ export async function adminToggleAnnouncement(
   isActive: boolean
 ): Promise<void> {
   try {
-    await updateDoc(doc(db, 'announcements', announcementId), {
+    await updateDoc(doc(getPortalDb(), 'announcements', announcementId), {
       isActive: Boolean(isActive),
       updatedAt: serverTimestamp(),
     });
@@ -5026,7 +5267,7 @@ export async function adminToggleAnnouncement(
 
 export async function adminDeleteAnnouncement(announcementId: string): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'announcements', announcementId));
+    await deleteDoc(doc(getPortalDb(), 'announcements', announcementId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `announcements/${announcementId}`);
   }

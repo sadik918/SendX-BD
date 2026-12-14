@@ -6,9 +6,7 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
-  Clock,
   CreditCard,
-  Download,
   ExternalLink,
   FileText,
   FlaskConical,
@@ -94,12 +92,14 @@ import {
   DEFAULT_TOPUP_RATE_BDT,
 } from '../../utils/paymentClientUtils';
 import type { MerchantTabId } from '../../utils/portalRules';
-import { formatDateTime, formatNumber } from '../../utils/smsUtils';
-import { getStatusLabelBn, getTodayDateKey } from '../../utils/gatewayRules';
-import { exportLedgerToCsv, exportMessagesToCsv } from '../../utils/prompt05Rules';
-import { computeDeliveryIntelligence, type DeliveryRange } from '../../utils/prompt08Rules';
+import { formatNumber } from '../../utils/smsUtils';
+import { computeDeliveryIntelligence, type DeliveryRange, type FailureCategory } from '../../utils/prompt08Rules';
 import { evaluateMerchantGoingLiveChecklist } from '../../utils/prompt12Rules';
 import { isAnnouncementCurrentlyVisible } from '../../utils/adminTabHelpers';
+import {
+  buildMerchantNotifications,
+  type MerchantNotificationItem,
+} from '../../utils/merchantFeatureRules';
 import { AccountSecurityPanel } from '../AccountSecurityPanel';
 import { useBrand } from '../BrandContext';
 import { BrandWordmark } from '../BrandWordmark';
@@ -110,6 +110,9 @@ import { PWAInstallBanner } from '../PWAInstallBanner';
 import { CustomerApiKey } from './CustomerApiKey';
 import { CustomerCampaigns } from './CustomerCampaigns';
 import { CustomerContacts } from './CustomerContacts';
+import { CustomerHistoryReports } from './CustomerHistoryReports';
+import { CustomerLedger } from './CustomerLedger';
+import { CustomerNotifications } from './CustomerNotifications';
 import { CustomerPlans } from './CustomerPlans';
 import { CustomerPlayground } from './CustomerPlayground';
 import { CustomerSandboxLog } from './CustomerSandboxLog';
@@ -119,16 +122,35 @@ import { CustomerTemplates } from './CustomerTemplates';
 import { CustomerWebhookLogs } from './CustomerWebhookLogs';
 import { CustomerWebsites } from './CustomerWebsites';
 
-function downloadCsvFile(filename: string, content: string) {
-  const blob = new Blob([content], { type: 'text/csv;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+const FAILURE_CATEGORY_LABELS_EN: Record<FailureCategory, string> = {
+  network_radio: 'Network / Signal Error',
+  invalid_number: 'Invalid Number',
+  bundle_finished: 'SIM Bundle Empty',
+  cap_reached: 'Daily / Gateway Cap Reached',
+  roaming: 'Roaming / Operator Block',
+  duplicate_otp_guard: 'Duplicate OTP Guard',
+  opt_out_blocked: 'Opt-Out Blocked',
+  server_other: 'Server / Timeout Error',
+  unknown: 'Unknown Reason',
+};
+
+function getMessageTypeLabelEn(key: string, fallback: string): string {
+  switch (key) {
+    case 'otp':
+      return 'OTP';
+    case 'alert':
+      return 'Alert';
+    case 'campaign':
+      return 'Campaign';
+    case 'transactional':
+      return 'Transactional';
+    case 'promotional':
+      return 'Promotional';
+    case 'general':
+      return 'General';
+    default:
+      return fallback;
+  }
 }
 
 interface CustomerPanelProps {
@@ -190,8 +212,18 @@ export function CustomerPanel({
   const [sandboxKey, setSandboxKey] = useState<SandboxKeyRecord | null>(null);
   const [sandboxKeyLoading, setSandboxKeyLoading] = useState(true);
   const [sandboxMessages, setSandboxMessages] = useState<SandboxMessageRecord[]>([]);
+  const [sandboxMessagesLoading, setSandboxMessagesLoading] = useState(true);
   const [playgroundHistory, setPlaygroundHistory] = useState<PlaygroundHistoryRecord[]>([]);
   const [sandboxUsage, setSandboxUsage] = useState<CustomerSandboxUsageState | null>(null);
+  const [readDerivedNotifIds, setReadDerivedNotifIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(`sendx_merchant_notif_read_${user.uid}`);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
   const [apiSubTabOverride, setApiSubTabOverride] = useState<'key' | 'webhook' | 'docs' | null>(
     initialApiSubTab
   );
@@ -250,6 +282,24 @@ export function CustomerPanel({
   }, [user.name]);
 
   useEffect(() => {
+    try {
+      const raw = localStorage.getItem(`sendx_merchant_notif_read_${user.uid}`);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      setReadDerivedNotifIds(
+        Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
+      );
+    } catch {
+      setReadDerivedNotifIds([]);
+    }
+  }, [user.uid]);
+
+  useEffect(() => {
+    if (!settingsMsg?.ok) return;
+    const timer = window.setTimeout(() => setSettingsMsg(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [settingsMsg]);
+
+  useEffect(() => {
     const safe = sanitizeTab(initialTab);
     setActiveTab(safe);
   }, [initialTab, isSingleUser]);
@@ -267,6 +317,7 @@ export function CustomerPanel({
   useEffect(() => {
     setApiKeyLoading(true);
     setSandboxKeyLoading(true);
+    setSandboxMessagesLoading(true);
     const unsubKey = subscribeCustomerApiKey(user.uid, (rec) => {
       setApiKey(rec);
       setApiKeyLoading(false);
@@ -277,6 +328,7 @@ export function CustomerPanel({
     });
     const unsubSandboxMsgs = subscribeSandboxMessages(user.uid, (items) => {
       setSandboxMessages(items);
+      setSandboxMessagesLoading(false);
       markSynced();
     });
     const unsubPlaygroundHist = subscribePlaygroundHistory(user.uid, setPlaygroundHistory);
@@ -376,12 +428,94 @@ export function CustomerPanel({
   const unreadTicketCount = supportTickets.filter((t) => t.unreadByCustomer).length;
   const unreadNotifs = notifications.filter((n) => !n.isRead);
 
-  const visibleAnnouncements = useMemo(() => {
+  const activeAnnouncements = useMemo(() => {
     const now = Date.now();
-    return announcements.filter(
-      (a) => isAnnouncementCurrentlyVisible(a, now) && !dismissedAnnouncementIds.includes(a.id)
+    return announcements.filter((a) => isAnnouncementCurrentlyVisible(a, now));
+  }, [announcements]);
+
+  const visibleAnnouncements = useMemo(() => {
+    return activeAnnouncements.filter((a) => !dismissedAnnouncementIds.includes(a.id));
+  }, [activeAnnouncements, dismissedAnnouncementIds]);
+
+  const readDerivedSet = useMemo(() => new Set(readDerivedNotifIds), [readDerivedNotifIds]);
+
+  const allNotifications = useMemo(
+    () =>
+      buildMerchantNotifications({
+        user,
+        singleUserOwnerMode: isSingleUser,
+        persistedNotifications: notifications,
+        purchases,
+        campaigns,
+        messages,
+        supportTickets,
+        announcements: activeAnnouncements.map((a) => ({
+          id: a.id,
+          titleBn: a.title,
+          titleEn: a.title,
+          bodyBn: a.message,
+          bodyEn: a.message,
+          type: a.tone,
+          createdAt: a.createdAt,
+        })),
+        readDerivedIds: readDerivedSet,
+      }),
+    [
+      user,
+      isSingleUser,
+      notifications,
+      purchases,
+      campaigns,
+      messages,
+      supportTickets,
+      activeAnnouncements,
+      readDerivedSet,
+    ]
+  );
+
+  const unreadNotificationCount = useMemo(
+    () => allNotifications.filter((n) => !n.isRead).length,
+    [allNotifications]
+  );
+
+  const persistReadDerivedIds = (ids: string[]) => {
+    setReadDerivedNotifIds(ids);
+    try {
+      localStorage.setItem(`sendx_merchant_notif_read_${user.uid}`, JSON.stringify(ids));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleMarkNotificationRead = async (item: MerchantNotificationItem) => {
+    if (item.source === 'persisted' && item.persistedId) {
+      await markCustomerNotificationReadApi(item.persistedId).catch(() => {});
+      return;
+    }
+    if (!readDerivedSet.has(item.id)) {
+      persistReadDerivedIds([...readDerivedNotifIds, item.id]);
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    const unreadPersisted = allNotifications.filter(
+      (n) => !n.isRead && n.source === 'persisted' && n.persistedId
     );
-  }, [announcements, dismissedAnnouncementIds]);
+    const unreadDerivedIds = allNotifications
+      .filter((n) => !n.isRead && n.source === 'derived')
+      .map((n) => n.id);
+
+    if (unreadDerivedIds.length > 0) {
+      const merged = Array.from(new Set([...readDerivedNotifIds, ...unreadDerivedIds]));
+      persistReadDerivedIds(merged);
+    }
+
+    if (unreadPersisted.length > 0) {
+      await Promise.allSettled(
+        unreadPersisted.map((n) => markCustomerNotificationReadApi(n.persistedId as string))
+      );
+    }
+  };
 
   const handleDismissAnnouncement = (id: string) => {
     setDismissedAnnouncementIds((prev) => {
@@ -459,47 +593,53 @@ export function CustomerPanel({
       providerOnly?: boolean;
       badgeCount?: number;
     }[] = [
-      { id: 'dashboard', label: 'ড্যাশবোর্ড', icon: LayoutDashboard },
-      { id: 'send', label: 'SMS পাঠান', icon: Send },
-      { id: 'campaigns', label: 'ক্যাম্পেইন', icon: Rocket },
-      { id: 'contacts', label: 'কনট্যাক্ট', icon: Users },
-      { id: 'templates', label: 'টেমপ্লেট', icon: FileText },
-      { id: 'plans', label: 'প্ল্যান ও রিচার্জ', icon: CreditCard, providerOnly: true },
-      { id: 'apikey', label: 'API Key', icon: KeyRound },
+      { id: 'dashboard', label: tr('ড্যাশবোর্ড', 'Dashboard'), icon: LayoutDashboard },
+      { id: 'send', label: tr('SMS পাঠান', 'Send SMS'), icon: Send },
+      { id: 'campaigns', label: tr('ক্যাম্পেইন', 'Campaigns'), icon: Rocket },
+      { id: 'contacts', label: tr('কনট্যাক্ট', 'Contacts'), icon: Users },
+      { id: 'templates', label: tr('টেমপ্লেট', 'Templates'), icon: FileText },
+      { id: 'plans', label: tr('প্ল্যান ও রিচার্জ', 'Plans & Recharge'), icon: CreditCard, providerOnly: true },
+      { id: 'apikey', label: tr('API Key', 'API Keys'), icon: KeyRound },
       { id: 'playground', label: tr('API টেস্ট করুন', 'API Playground'), icon: Play },
       { id: 'sandbox', label: tr('স্যান্ডবক্স লগ', 'Sandbox Logs'), icon: FlaskConical },
       { id: 'webhooks', label: tr('Webhook লগ', 'Webhook Logs'), icon: Webhook },
-      { id: 'websites', label: 'ওয়েবসাইট', icon: Globe },
-      { id: 'history', label: 'ইতিহাস', icon: History },
-      { id: 'ledger', label: 'লেনদেন', icon: ReceiptText, providerOnly: true },
+      { id: 'websites', label: tr('ওয়েবসাইট', 'Websites'), icon: Globe },
+      { id: 'history', label: tr('হিস্ট্রি ও রিপোর্ট', 'History & Reports'), icon: History },
+      { id: 'ledger', label: tr('লেনদেন', 'Ledger'), icon: ReceiptText, providerOnly: true },
+      {
+        id: 'notifications',
+        label: tr('নোটিফিকেশন', 'Notifications'),
+        icon: Bell,
+        badgeCount: unreadNotificationCount,
+      },
       {
         id: 'support',
-        label: 'সাপোর্ট',
+        label: tr('সাপোর্ট', 'Support'),
         icon: LifeBuoy,
         providerOnly: true,
         badgeCount: unreadTicketCount,
       },
-      { id: 'settings', label: 'সেটিংস', icon: Settings },
+      { id: 'settings', label: tr('সেটিংস', 'Settings'), icon: Settings },
     ];
     return isSingleUser ? all.filter((i) => !i.providerOnly) : all;
-  }, [isSingleUser, unreadTicketCount, tr]);
+  }, [isSingleUser, unreadTicketCount, unreadNotificationCount, tr]);
 
   const mobilePrimaryTabs = useMemo(() => {
     if (isSingleUser) {
       return [
-        { id: 'dashboard' as const, label: 'ড্যাশবোর্ড', icon: LayoutDashboard },
-        { id: 'send' as const, label: 'পাঠান', icon: Send },
-        { id: 'campaigns' as const, label: 'ক্যাম্পেইন', icon: Rocket },
-        { id: 'apikey' as const, label: 'API Key', icon: KeyRound },
+        { id: 'dashboard' as const, label: tr('ড্যাশবোর্ড', 'Home'), icon: LayoutDashboard },
+        { id: 'send' as const, label: tr('পাঠান', 'Send'), icon: Send },
+        { id: 'campaigns' as const, label: tr('ক্যাম্পেইন', 'Campaigns'), icon: Rocket },
+        { id: 'apikey' as const, label: tr('API Key', 'API Keys'), icon: KeyRound },
       ];
     }
     return [
-      { id: 'dashboard' as const, label: 'ড্যাশবোর্ড', icon: LayoutDashboard },
-      { id: 'send' as const, label: 'পাঠান', icon: Send },
-      { id: 'campaigns' as const, label: 'ক্যাম্পেইন', icon: Rocket },
-      { id: 'plans' as const, label: 'প্ল্যান', icon: CreditCard },
+      { id: 'dashboard' as const, label: tr('ড্যাশবোর্ড', 'Home'), icon: LayoutDashboard },
+      { id: 'send' as const, label: tr('পাঠান', 'Send'), icon: Send },
+      { id: 'campaigns' as const, label: tr('ক্যাম্পেইন', 'Campaigns'), icon: Rocket },
+      { id: 'plans' as const, label: tr('প্ল্যান', 'Plans'), icon: CreditCard },
     ];
-  }, [isSingleUser]);
+  }, [isSingleUser, tr]);
 
   const mobileMoreTabs = navItems.filter(
     (item) => !mobilePrimaryTabs.some((p) => p.id === item.id)
@@ -510,6 +650,7 @@ export function CustomerPanel({
     if (safe !== 'apikey') {
       setDocsAnchor(null);
     }
+    setSettingsMsg(null);
     setActiveTab(safe);
     setMoreSheetOpen(false);
     onNavigateTab?.(safe);
@@ -518,6 +659,7 @@ export function CustomerPanel({
   const openApiKeySection = (subTab: 'key' | 'webhook' | 'docs', anchor?: string | null) => {
     setApiSubTabOverride(subTab);
     setDocsAnchor(anchor ?? null);
+    setSettingsMsg(null);
     setActiveTab('apikey');
     setMoreSheetOpen(false);
     onNavigateTab?.('apikey');
@@ -525,7 +667,7 @@ export function CustomerPanel({
 
   const handleSignOut = async () => {
     clearPortalOfflineData('merchant', user.uid);
-    await logoutAccount();
+    await logoutAccount('merchant');
     onAfterSignOut();
   };
 
@@ -539,11 +681,17 @@ export function CustomerPanel({
     setNameSaving(true);
     try {
       await updateCustomerProfileName(user.uid, profileName);
-      setSettingsMsg({ ok: true, text: 'প্রোফাইলের নাম আপডেট হয়েছে।' });
+      setSettingsMsg({
+        ok: true,
+        text: tr('প্রোফাইলের নাম আপডেট হয়েছে।', 'Profile name updated.'),
+      });
     } catch (err) {
       setSettingsMsg({
         ok: false,
-        text: err instanceof Error ? err.message : 'নাম সংরক্ষণ করা যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('নাম সংরক্ষণ করা যায়নি।', 'Failed to save profile name.'),
       });
     } finally {
       setNameSaving(false);
@@ -561,12 +709,18 @@ export function CustomerPanel({
       await sendPortalPasswordResetEmail(user.email, 'merchant');
       setSettingsMsg({
         ok: true,
-        text: 'পাসওয়ার্ড রিসেট লিংক আপনার ইমেইলে পাঠানো হয়েছে। রিসেটের পর /login পেজে ফিরে আসুন।',
+        text: tr(
+          'পাসওয়ার্ড রিসেট লিংক আপনার ইমেইলে পাঠানো হয়েছে। রিসেটের পর /login পেজে ফিরে আসুন।',
+          'Password reset link sent to your email. Return to /login after resetting.'
+        ),
       });
     } catch (err) {
       setSettingsMsg({
         ok: false,
-        text: err instanceof Error ? err.message : 'পাসওয়ার্ড রিসেট ইমেইল পাঠানো যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('পাসওয়ার্ড রিসেট ইমেইল পাঠানো যায়নি।', 'Failed to send password reset email.'),
       });
     } finally {
       setResetSending(false);
@@ -582,49 +736,18 @@ export function CustomerPanel({
     setLoggingOutAll(true);
     try {
       clearPortalOfflineData('merchant', user.uid);
-      await logoutAllDevicesApi();
+      await logoutAllDevicesApi('merchant');
       onAfterSignOut();
     } catch (err) {
       setSettingsMsg({
         ok: false,
-        text: err instanceof Error ? err.message : 'সব ডিভাইস থেকে লগআউট করা যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('সব ডিভাইস থেকে লগআউট করা যায়নি।', 'Failed to sign out from all devices.'),
       });
       setLoggingOutAll(false);
     }
-  };
-
-  const handleExportMessagesCsv = () => {
-    const csv = exportMessagesToCsv(
-      messages.map((m) => ({
-        createdAtIso:
-          m.createdAt && typeof m.createdAt.toDate === 'function'
-            ? m.createdAt.toDate().toISOString()
-            : '',
-        recipient: m.recipient,
-        text: m.text,
-        parts: m.parts,
-        status: m.status,
-        websiteName: m.websiteName || null,
-        failureReason: m.failureReason || null,
-      }))
-    );
-    downloadCsvFile(`sendx-sms-history-${getTodayDateKey()}.csv`, csv);
-  };
-
-  const handleExportLedgerCsv = () => {
-    const csv = exportLedgerToCsv(
-      ledger.map((l) => ({
-        createdAtIso:
-          l.createdAt && typeof l.createdAt.toDate === 'function'
-            ? l.createdAt.toDate().toISOString()
-            : '',
-        type: l.type,
-        amount: l.amount,
-        balanceAfter: l.balanceAfter,
-        reason: l.reason,
-      }))
-    );
-    downloadCsvFile(`sendx-wallet-ledger-${getTodayDateKey()}.csv`, csv);
   };
 
   return (
@@ -642,14 +765,19 @@ export function CustomerPanel({
             type="button"
             onClick={() => handleSelectTab('dashboard')}
             className="cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] rounded-lg"
-            aria-label="মার্চেন্ট ড্যাশবোর্ড"
+            aria-label={tr('মার্চেন্ট ড্যাশবোর্ড', 'Merchant Dashboard')}
           >
             <BrandWordmark size="md" />
           </button>
-          <span className="text-[11px] font-bold brand-text shrink-0">মার্চেন্ট</span>
+          <span className="text-[11px] font-bold brand-text shrink-0">
+            {tr('মার্চেন্ট', 'Merchant')}
+          </span>
         </div>
 
-        <nav aria-label="মার্চেন্ট প্যানেল নেভিগেশন" className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+        <nav
+          aria-label={tr('মার্চেন্ট প্যানেল নেভিগেশন', 'Merchant Panel Navigation')}
+          className="flex-1 px-3 py-4 space-y-1 overflow-y-auto"
+        >
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -657,6 +785,9 @@ export function CustomerPanel({
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
+                data-active={active ? 'true' : 'false'}
+                data-testid={`merchant-nav-${item.id}`}
                 onClick={() => handleSelectTab(item.id)}
                 className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-semibold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
                   active
@@ -680,18 +811,22 @@ export function CustomerPanel({
 
         <div className="p-4 border-t border-[#F0EAE1] space-y-2.5">
           <div className="min-w-0">
-            <div data-no-translate="true" className="text-sm font-bold text-[#122622] truncate">{user.name}</div>
-            <div data-no-translate="true" className="text-xs text-[#5A6A65] truncate">{user.email}</div>
+            <div data-no-translate="true" className="text-sm font-bold text-[#122622] truncate">
+              {user.name}
+            </div>
+            <div data-no-translate="true" className="text-xs text-[#5A6A65] truncate">
+              {user.email}
+            </div>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onBackHome}
               className="min-h-[40px] px-3 py-2 rounded-xl border border-[#E5DED3] text-xs font-semibold text-[#44544F] hover:bg-[#FAF6F0] flex items-center justify-center gap-1.5 cursor-pointer"
-              aria-label="হোমে ফিরুন"
+              aria-label={tr('হোমে ফিরুন', 'Return Home')}
             >
               <Home className="w-3.5 h-3.5" />
-              হোম
+              {tr('হোম', 'Home')}
             </button>
             <button
               type="button"
@@ -700,64 +835,142 @@ export function CustomerPanel({
               className="flex-1 min-h-[40px] px-3 py-2 rounded-xl border border-[#E5DED3] text-xs font-semibold text-[#5A6A65] hover:text-[#9B1C1C] hover:border-[#F0C8C8] hover:bg-[#FDF2F2] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" />
-              লগআউট
+              {tr('লগআউট', 'Log out')}
             </button>
           </div>
         </div>
       </aside>
 
-      {/* Mobile Compact Top Bar */}
-      <header className="lg:hidden sticky top-0 z-30 min-h-[56px] bg-white/95 backdrop-blur-md border-b border-[#E8E2D9] px-3 py-1.5 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => handleSelectTab('dashboard')}
-          aria-label="মার্চেন্ট ড্যাশবোর্ড"
-          className="cursor-pointer min-w-0"
-        >
-          <BrandWordmark size="sm" />
-        </button>
+      {/* Mobile Compact Top Bar + Always-Visible Tab Account Identity */}
+      <header className="lg:hidden sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E8E2D9]">
+        <div className="min-h-[54px] px-3 py-1.5 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => handleSelectTab('dashboard')}
+            aria-label={tr('মার্চেন্ট ড্যাশবোর্ড', 'Merchant Dashboard')}
+            className="cursor-pointer min-w-0"
+          >
+            <BrandWordmark size="sm" />
+          </button>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleSelectTab('notifications')}
+              data-testid="merchant-notifications-bell-mobile"
+              aria-label={
+                unreadNotificationCount > 0
+                  ? tr(
+                      `নোটিফিকেশন (${formatNumber(unreadNotificationCount)} অপঠিত)`,
+                      `Notifications (${formatNumber(unreadNotificationCount)} unread)`
+                    )
+                  : tr('নোটিফিকেশন', 'Notifications')
+              }
+              className={`relative min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
+                activeTab === 'notifications'
+                  ? 'brand-soft-bg brand-text'
+                  : 'text-[#5A6A65] hover:bg-[#FAF6F0]'
+              }`}
+            >
+              <Bell className="w-4 h-4" />
+              {unreadNotificationCount > 0 && (
+                <span className="absolute top-1.5 right-1.5 min-w-[17px] h-[17px] px-1 rounded-full bg-[#E9A426] text-[#122622] text-[10px] font-bold tabular-nums flex items-center justify-center">
+                  {unreadNotificationCount > 99 ? '99+' : formatNumber(unreadNotificationCount)}
+                </span>
+              )}
+            </button>
+            <QuickThemeLangControls compact />
+            <button
+              type="button"
+              onClick={() => handleSelectTab('settings')}
+              aria-label={tr('সেটিংস', 'Settings')}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              aria-label={tr('লগআউট', 'Log out')}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+        <div
+          data-testid="merchant-mobile-identity"
+          className="px-3 py-1.5 border-t border-[#F0EAE1] bg-[#FAF6F0]/90 flex items-center justify-between gap-2 text-[11px]"
+        >
+          <div className="min-w-0 flex items-center gap-1.5 truncate">
+            <span data-no-translate="true" className="font-bold text-[#122622] truncate">
+              {user.name}
+            </span>
+            <span className="text-[#9AA8A3] shrink-0">·</span>
+            <span data-no-translate="true" className="text-[#5A6A65] truncate">
+              {user.email}
+            </span>
+          </div>
           {!isSingleUser && (
-            <span className="hidden sm:inline text-xs font-bold brand-text tabular-nums">
+            <span className="px-2 py-0.5 rounded-md bg-[#EAF4F2] brand-text font-bold tabular-nums shrink-0">
               {formatNumber(user.smsBalance)} SMS
             </span>
           )}
-          <QuickThemeLangControls compact />
-          <button
-            type="button"
-            onClick={() => handleSelectTab('settings')}
-            aria-label="সেটিংস"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
-          >
-            <Settings className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleSignOut()}
-            aria-label="লগআউট"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
         </div>
       </header>
 
       {/* Main Content Area */}
       <main id="main-content" className="flex-1 lg:pl-64 pb-24 lg:pb-10">
         {/* Desktop Merchant Header Strip */}
-        <div className="no-print hidden lg:flex h-14 bg-white/90 backdrop-blur-sm border-b border-[#E8E2D9] px-8 items-center justify-between gap-4">
-          <div className="flex items-center gap-3 text-xs font-semibold text-[#5A6A65] min-w-0">
+        <div
+          data-testid="merchant-header-identity"
+          className="no-print hidden lg:flex h-14 bg-white/90 backdrop-blur-sm border-b border-[#E8E2D9] px-8 items-center justify-between gap-4"
+        >
+          <div className="flex items-center gap-2.5 text-xs font-semibold text-[#5A6A65] min-w-0">
             <span data-no-translate="true" className="text-[#122622] font-bold truncate">
               {user.name}
             </span>
+            <span className="text-[#C7BEB1] shrink-0">·</span>
+            <span data-no-translate="true" className="text-[#5A6A65] truncate">
+              {user.email}
+            </span>
             {!isSingleUser && (
-              <span className="brand-text font-bold tabular-nums shrink-0">
+              <span className="px-2.5 py-0.5 rounded-lg bg-[#EAF4F2] border border-[#CBE5DF] brand-text font-bold tabular-nums shrink-0">
                 {formatNumber(user.smsBalance)} SMS
               </span>
             )}
           </div>
-          <QuickThemeLangControls />
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleSelectTab('notifications')}
+              data-testid="merchant-notifications-bell"
+              aria-label={
+                unreadNotificationCount > 0
+                  ? tr(
+                      `নোটিফিকেশন (${formatNumber(unreadNotificationCount)} অপঠিত)`,
+                      `Notifications (${formatNumber(unreadNotificationCount)} unread)`
+                    )
+                  : tr('নোটিফিকেশন', 'Notifications')
+              }
+              className={`relative min-h-[38px] min-w-[38px] px-2.5 rounded-xl border transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                activeTab === 'notifications'
+                  ? 'brand-soft-bg brand-text border-[#C6E2DC]'
+                  : 'bg-white border-[#E5DED3] text-[#44544F] hover:bg-[#FAF6F0] hover:text-[#122622]'
+              }`}
+            >
+              <Bell className="w-4 h-4" />
+              {unreadNotificationCount > 0 && (
+                <span
+                  data-testid="merchant-notifications-unread-badge"
+                  className="px-1.5 py-0.5 rounded-full bg-[#E9A426] text-[#122622] text-[10px] font-bold tabular-nums leading-none"
+                >
+                  {unreadNotificationCount > 99 ? '99+' : formatNumber(unreadNotificationCount)}
+                </span>
+              )}
+            </button>
+            <QuickThemeLangControls />
+          </div>
         </div>
 
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-5">
@@ -770,7 +983,9 @@ export function CustomerPanel({
             >
               <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-[#C27803]" />
               <div className="space-y-0.5">
-                <div className="font-bold">সিস্টেম রক্ষণাবেক্ষণ চলছে</div>
+                <div className="font-bold">
+                  {tr('সিস্টেম রক্ষণাবেক্ষণ চলছে', 'System Maintenance in Progress')}
+                </div>
                 <p className="text-xs sm:text-sm">
                   {language === 'en' ? maintenance.messageEn : maintenance.messageBn}
                 </p>
@@ -792,7 +1007,7 @@ export function CustomerPanel({
                 onClick={onDismissLoginSecurityNotice}
                 className="text-xs font-bold underline shrink-0 cursor-pointer"
               >
-                ঠিক আছে
+                {tr('ঠিক আছে', 'Got it')}
               </button>
             </div>
           )}
@@ -855,14 +1070,16 @@ export function CustomerPanel({
           {activeTab === 'dashboard' && (
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">ড্যাশবোর্ড</h1>
+                <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
+                  {tr('ড্যাশবোর্ড', 'Dashboard')}
+                </h1>
                 <button
                   type="button"
                   onClick={() => handleSelectTab('send')}
                   className="min-h-[44px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
                 >
                   <Send className="w-4 h-4" />
-                  SMS পাঠান
+                  {tr('SMS পাঠান', 'Send SMS')}
                 </button>
               </div>
 
@@ -871,7 +1088,10 @@ export function CustomerPanel({
                   role="alert"
                   className="rounded-[16px] bg-[#FDF2F2] border border-[#F5C6C6] p-4 text-sm text-[#9B1C1C]"
                 >
-                  আপনার অ্যাকাউন্টটি নিষ্ক্রিয় রয়েছে। পুনরায় চালু করতে সাপোর্টে যোগাযোগ করুন।
+                  {tr(
+                    'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় রয়েছে। পুনরায় চালু করতে সাপোর্টে যোগাযোগ করুন।',
+                    'Your account is currently inactive. Contact support to reactivate it.'
+                  )}
                 </div>
               )}
 
@@ -885,11 +1105,17 @@ export function CustomerPanel({
                     <AlertTriangle className="w-5 h-5 text-[#9B1C1C] shrink-0 mt-0.5" />
                     <div className="space-y-1">
                       <div className="text-sm font-bold text-[#9B1C1C]">
-                        আপনার অ্যাকাউন্ট থেকে SMS পাঠানো সাময়িকভাবে স্থগিত করা হয়েছে
+                        {tr(
+                          'আপনার অ্যাকাউন্ট থেকে SMS পাঠানো সাময়িকভাবে স্থগিত করা হয়েছে',
+                          'SMS sending from your account is temporarily suspended'
+                        )}
                       </div>
                       <p className="text-xs text-[#7F1D1D]">
                         {abuseStatus.sendingSuspendedReasonBn ||
-                          'অতিরিক্ত ভুল নম্বর বা নীতিমালা যাচাইয়ের জন্য প্রেরণ সাময়িকভাবে বন্ধ আছে। আপনার ব্যালেন্স ও ইতিহাস সুরক্ষিত রয়েছে।'}
+                          tr(
+                            'অতিরিক্ত ভুল নম্বর বা নীতিমালা যাচাইয়ের জন্য প্রেরণ সাময়িকভাবে বন্ধ আছে। আপনার ব্যালেন্স ও ইতিহাস সুরক্ষিত রয়েছে।',
+                            'Sending is paused pending review of invalid numbers or policy checks. Your balance and history remain safe.'
+                          )}
                       </p>
                     </div>
                   </div>
@@ -898,54 +1124,67 @@ export function CustomerPanel({
                     onClick={() => handleSelectTab('support')}
                     className="min-h-[40px] px-4 py-2 rounded-xl bg-[#9B1C1C] text-white text-xs font-semibold cursor-pointer shrink-0"
                   >
-                    সাপোর্ট টিকিট খুলুন
+                    {tr('সাপোর্ট টিকিট খুলুন', 'Open Support Ticket')}
                   </button>
                 </div>
               )}
 
               {!isSingleUser && unreadNotifs.length > 0 && (
                 <div className="space-y-2">
-                  {unreadNotifs.slice(0, 3).map((notif) => (
-                    <div
-                      key={notif.id}
-                      className={`card-surface p-4 border flex flex-wrap items-start justify-between gap-3 ${
-                        notif.type === 'abuse_warning'
-                          ? 'bg-[#FDF2F2] border-[#F5C6C6]'
-                          : notif.type === 'campaign_review' || notif.type === 'account_status'
-                            ? 'bg-[#FFFDF8] border-[#F3D79B]'
-                            : 'bg-[#EEF6F4] border-[#C8DFDA]'
-                      }`}
-                    >
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        <Bell className="w-4 h-4 text-[#8A5A00] shrink-0 mt-0.5" />
-                        <div className="space-y-0.5">
-                          <div className="text-sm font-bold text-[#122622]">{notif.titleBn}</div>
-                          <p className="text-xs text-[#3B4B46] leading-relaxed">{notif.messageBn}</p>
+                  {unreadNotifs.slice(0, 3).map((notif) => {
+                    const matchedLocalized = allNotifications.find(
+                      (item) => item.source === 'persisted' && item.persistedId === notif.id
+                    );
+                    const displayTitle =
+                      language === 'en'
+                        ? matchedLocalized?.titleEn || notif.titleBn
+                        : notif.titleBn;
+                    const displayBody =
+                      language === 'en'
+                        ? matchedLocalized?.bodyEn || notif.messageBn
+                        : notif.messageBn;
+                    return (
+                      <div
+                        key={notif.id}
+                        className={`card-surface p-4 border flex flex-wrap items-start justify-between gap-3 ${
+                          notif.type === 'abuse_warning'
+                            ? 'bg-[#FDF2F2] border-[#F5C6C6]'
+                            : notif.type === 'campaign_review' || notif.type === 'account_status'
+                              ? 'bg-[#FFFDF8] border-[#F3D79B]'
+                              : 'bg-[#EEF6F4] border-[#C8DFDA]'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <Bell className="w-4 h-4 text-[#8A5A00] shrink-0 mt-0.5" />
+                          <div className="space-y-0.5">
+                            <div className="text-sm font-bold text-[#122622]">{displayTitle}</div>
+                            <p className="text-xs text-[#3B4B46] leading-relaxed">{displayBody}</p>
+                          </div>
                         </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {notif.targetTab && (
+                        <div className="flex items-center gap-2 shrink-0">
+                          {notif.targetTab && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void markCustomerNotificationReadApi(notif.id).catch(() => {});
+                                handleSelectTab(notif.targetTab as MerchantTabId);
+                              }}
+                              className="min-h-[34px] px-3 rounded-lg bg-[#0E6B5C] text-white text-xs font-semibold cursor-pointer"
+                            >
+                              {tr('দেখুন', 'View')}
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => {
-                              void markCustomerNotificationReadApi(notif.id).catch(() => {});
-                              handleSelectTab(notif.targetTab as MerchantTabId);
-                            }}
-                            className="min-h-[34px] px-3 rounded-lg bg-[#0E6B5C] text-white text-xs font-semibold cursor-pointer"
+                            onClick={() => void markCustomerNotificationReadApi(notif.id).catch(() => {})}
+                            className="min-h-[34px] px-2.5 rounded-lg border border-[#D8D1C5] bg-white text-xs font-semibold text-[#4E5E59] cursor-pointer"
                           >
-                            দেখুন
+                            {tr('পঠিত', 'Mark read')}
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => void markCustomerNotificationReadApi(notif.id).catch(() => {})}
-                          className="min-h-[34px] px-2.5 rounded-lg border border-[#D8D1C5] bg-white text-xs font-semibold text-[#4E5E59] cursor-pointer"
-                        >
-                          পঠিত
-                        </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -1040,14 +1279,18 @@ export function CustomerPanel({
               {isSingleUser ? (
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                   <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                    <div className="text-xs font-medium text-[#5A6A65]">মোট পাঠানো</div>
+                    <div className="text-xs font-medium text-[#5A6A65]">
+                      {tr('মোট পাঠানো', 'Total Sent')}
+                    </div>
                     <div className="text-2xl sm:text-3xl font-bold text-[#122622] tabular-nums">
                       {formatNumber(sentCount)}
                     </div>
                   </div>
                   <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
                     <div className="flex items-center justify-between gap-1">
-                      <div className="text-xs font-medium text-[#5A6A65]">কিউতে অপেক্ষমাণ</div>
+                      <div className="text-xs font-medium text-[#5A6A65]">
+                        {tr('কিউতে অপেক্ষমাণ', 'Queued')}
+                      </div>
                       <LastKnownBadge />
                     </div>
                     <div
@@ -1058,15 +1301,33 @@ export function CustomerPanel({
                     </div>
                   </div>
                   <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                    <div className="text-xs font-medium text-[#5A6A65]">যুক্ত ওয়েবসাইট</div>
+                    <div className="text-xs font-medium text-[#5A6A65]">
+                      {tr('যুক্ত ওয়েবসাইট', 'Connected Websites')}
+                    </div>
                     <div className="text-2xl sm:text-3xl font-bold brand-text tabular-nums">
                       {formatNumber(websites.length)}
                     </div>
                   </div>
-                  <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                    <div className="text-xs font-medium text-[#5A6A65]">API Key</div>
-                    <div className="text-sm font-bold text-[#122622] truncate">
-                      {apiKey ? apiKey.maskedKey : 'তৈরি করা হয়নি'}
+                  <div
+                    data-testid="dashboard-api-key-status"
+                    className="card-surface p-5 border border-[#ECE5DA] space-y-1.5"
+                  >
+                    <div className="text-xs font-medium text-[#5A6A65]">
+                      {tr('API Key অবস্থা', 'API Keys')}
+                    </div>
+                    <div className="space-y-1 text-xs">
+                      <div className="font-semibold text-[#122622] truncate">
+                        {tr('লাইভ:', 'Live:')}{' '}
+                        <span className={apiKey ? 'font-mono text-[#0E6B5C]' : 'text-[#5A6A65]'}>
+                          {apiKey ? apiKey.maskedKey : tr('তৈরি হয়নি', 'Not created')}
+                        </span>
+                      </div>
+                      <div className="font-semibold text-[#122622] truncate">
+                        {tr('স্যান্ডবক্স:', 'Sandbox:')}{' '}
+                        <span className={sandboxKey ? 'font-mono text-[#8A5A00]' : 'text-[#5A6A65]'}>
+                          {sandboxKey ? sandboxKey.maskedKey : tr('তৈরি হয়নি', 'Not created')}
+                        </span>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1074,7 +1335,9 @@ export function CustomerPanel({
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                   <div className="card-surface p-5 border border-[#ECE5DA] col-span-2 lg:col-span-1 space-y-1.5">
                     <div className="flex items-center justify-between gap-1">
-                      <div className="text-xs font-medium text-[#5A6A65]">SMS ব্যালেন্স</div>
+                      <div className="text-xs font-medium text-[#5A6A65]">
+                        {tr('SMS ব্যালেন্স', 'SMS Balance')}
+                      </div>
                       <LastKnownBadge />
                     </div>
                     <div
@@ -1086,17 +1349,21 @@ export function CustomerPanel({
                   </div>
 
                   <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                    <div className="text-xs font-medium text-[#5A6A65]">বর্তমান প্ল্যান</div>
+                    <div className="text-xs font-medium text-[#5A6A65]">
+                      {tr('বর্তমান প্ল্যান', 'Current Plan')}
+                    </div>
                     <div
                       data-no-translate={user.planName ? 'true' : undefined}
                       className="text-lg sm:text-xl font-bold text-[#122622] truncate"
                     >
-                      {user.planName ?? 'কোনো প্ল্যান নেই'}
+                      {user.planName ?? tr('কোনো প্ল্যান নেই', 'No active plan')}
                     </div>
                   </div>
 
                   <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
-                    <div className="text-xs font-medium text-[#5A6A65]">মোট পাঠানো</div>
+                    <div className="text-xs font-medium text-[#5A6A65]">
+                      {tr('মোট পাঠানো', 'Total Sent')}
+                    </div>
                     <div className="text-2xl sm:text-3xl font-bold text-[#122622] tabular-nums">
                       {formatNumber(sentCount)}
                     </div>
@@ -1104,7 +1371,9 @@ export function CustomerPanel({
 
                   <div className="card-surface p-5 border border-[#ECE5DA] space-y-1.5">
                     <div className="flex items-center justify-between gap-1">
-                      <div className="text-xs font-medium text-[#5A6A65]">কিউতে অপেক্ষমাণ</div>
+                      <div className="text-xs font-medium text-[#5A6A65]">
+                        {tr('কিউতে অপেক্ষমাণ', 'Queued')}
+                      </div>
                       <LastKnownBadge />
                     </div>
                     <div
@@ -1121,30 +1390,36 @@ export function CustomerPanel({
               {!isSingleUser && abuseStatus && (
                 <div className="card-surface p-5 border border-[#ECE5DA] space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="text-sm font-bold text-[#122622]">আজকের প্রেরণ ব্যবহার ও সীমা</h2>
+                    <h2 className="text-sm font-bold text-[#122622]">
+                      {tr('আজকের প্রেরণ ব্যবহার ও সীমা', "Today's Sending Usage & Limits")}
+                    </h2>
                     {abuseStatus.unlimited && (
                       <span className="px-2.5 py-0.5 rounded-full bg-[#FFF3DC] text-[#8A5A00] text-xs font-bold">
-                        সীমাহীন সীমা সক্রিয়
+                        {tr('সীমাহীন সীমা সক্রিয়', 'Unlimited Quota Active')}
                       </span>
                     )}
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs tabular-nums">
                     <div className="rounded-xl bg-[#FAF6F0] p-3 border border-[#E8E2D9] flex items-center justify-between">
-                      <span className="text-[#4E5E59]">সাধারণ ও ক্যাম্পেইন (আজ)</span>
+                      <span className="text-[#4E5E59]">
+                        {tr('সাধারণ ও ক্যাম্পেইন (আজ)', 'General & Campaigns (Today)')}
+                      </span>
                       <strong className="text-[#122622]">
                         {formatNumber(abuseStatus.usage.usedCampaignPartsToday)} /{' '}
                         {abuseStatus.limits.maxCampaignPartsPerDay !== null
                           ? formatNumber(abuseStatus.limits.maxCampaignPartsPerDay)
-                          : 'সীমাহীন'}
+                          : tr('সীমাহীন', 'Unlimited')}
                       </strong>
                     </div>
                     <div className="rounded-xl bg-[#FAF6F0] p-3 border border-[#E8E2D9] flex items-center justify-between">
-                      <span className="text-[#4E5E59]">OTP ও জরুরি অ্যালার্ট (আজ)</span>
+                      <span className="text-[#4E5E59]">
+                        {tr('OTP ও জরুরি অ্যালার্ট (আজ)', 'OTP & Urgent Alerts (Today)')}
+                      </span>
                       <strong className="text-[#0E6B5C]">
                         {formatNumber(abuseStatus.usage.usedOtpPartsToday)} /{' '}
                         {abuseStatus.limits.maxOtpPartsPerDay !== null
                           ? formatNumber(abuseStatus.limits.maxOtpPartsPerDay)
-                          : 'সীমাহীন'}
+                          : tr('সীমাহীন', 'Unlimited')}
                       </strong>
                     </div>
                   </div>
@@ -1159,14 +1434,16 @@ export function CustomerPanel({
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <Activity className="w-5 h-5 brand-text" />
-                    <h2 className="text-base font-bold text-[#122622]">নিজস্ব ডেলিভারি বিশ্লেষণ</h2>
+                    <h2 className="text-base font-bold text-[#122622]">
+                      {tr('নিজস্ব ডেলিভারি বিশ্লেষণ', 'Delivery Intelligence')}
+                    </h2>
                   </div>
                   <div className="inline-flex rounded-xl bg-[#FAF6F0] p-1 border border-[#E8E2D9]">
                     {(
                       [
-                        { id: 'today', label: 'আজ' },
-                        { id: '7d', label: '৭ দিন' },
-                        { id: '30d', label: '৩০ দিন' },
+                        { id: 'today', label: tr('আজ', 'Today') },
+                        { id: '7d', label: tr('৭ দিন', '7 Days') },
+                        { id: '30d', label: tr('৩০ দিন', '30 Days') },
                       ] as const
                     ).map((opt) => (
                       <button
@@ -1187,28 +1464,38 @@ export function CustomerPanel({
 
                 {ownDeliveryIntel.totalMessages === 0 ? (
                   <p className="text-xs text-[#5A6A65]">
-                    নির্বাচিত সময়কালে কোনো SMS ইতিহাস নেই।
+                    {tr(
+                      'নির্বাচিত সময়কালে কোনো SMS ইতিহাস নেই।',
+                      'No SMS history recorded in the selected period.'
+                    )}
                   </p>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
                     <div className="rounded-xl bg-[#FAF6F0] p-3.5 border border-[#E8E2D9] space-y-1 tabular-nums">
-                      <div className="text-[#5A6A65]">ডেলিভারি সাফল্যের হার</div>
+                      <div className="text-[#5A6A65]">
+                        {tr('ডেলিভারি সাফল্যের হার', 'Delivery Success Rate')}
+                      </div>
                       <div className="text-xl font-bold brand-text">
                         {ownDeliveryIntel.lowData || ownDeliveryIntel.deliveryRatePct === null
-                          ? 'তথ্য কম (< ২০)'
+                          ? tr('তথ্য কম (< ২০)', 'Low data (< 20)')
                           : `${formatNumber(ownDeliveryIntel.deliveryRatePct)}%`}
                       </div>
                       <div className="text-[#4E5E59]">
-                        সফল: {formatNumber(ownDeliveryIntel.sentAndDeliveredCount)} · ব্যর্থ:{' '}
-                        {formatNumber(ownDeliveryIntel.failedCount)}
+                        {tr('সফল:', 'Succeeded:')}{' '}
+                        {formatNumber(ownDeliveryIntel.sentAndDeliveredCount)} ·{' '}
+                        {tr('ব্যর্থ:', 'Failed:')} {formatNumber(ownDeliveryIntel.failedCount)}
                       </div>
                     </div>
 
                     <div className="rounded-xl bg-[#FAF6F0] p-3.5 border border-[#E8E2D9] space-y-1.5">
-                      <div className="text-[#5A6A65]">বার্তার ধরন অনুযায়ী</div>
+                      <div className="text-[#5A6A65]">
+                        {tr('বার্তার ধরন অনুযায়ী', 'By Message Type')}
+                      </div>
                       {ownDeliveryIntel.byMessageType.map((t) => (
                         <div key={t.key} className="flex justify-between tabular-nums">
-                          <span className="font-semibold text-[#122622]">{t.label}</span>
+                          <span className="font-semibold text-[#122622]">
+                            {language === 'en' ? getMessageTypeLabelEn(t.key, t.label) : t.label}
+                          </span>
                           <span className="text-[#4E5E59]">
                             {formatNumber(t.sentAndDelivered)}/{formatNumber(t.total)}
                           </span>
@@ -1217,13 +1504,21 @@ export function CustomerPanel({
                     </div>
 
                     <div className="rounded-xl bg-[#FAF6F0] p-3.5 border border-[#E8E2D9] space-y-1.5">
-                      <div className="text-[#5A6A65]">প্রধান ব্যর্থতার কারণ</div>
+                      <div className="text-[#5A6A65]">
+                        {tr('প্রধান ব্যর্থতার কারণ', 'Top Failure Reasons')}
+                      </div>
                       {ownDeliveryIntel.failureBreakdown.length === 0 ? (
-                        <div className="text-[#0E6B5C] font-semibold">কোনো ব্যর্থতা নেই</div>
+                        <div className="text-[#0E6B5C] font-semibold">
+                          {tr('কোনো ব্যর্থতা নেই', 'No failures')}
+                        </div>
                       ) : (
                         ownDeliveryIntel.failureBreakdown.slice(0, 3).map((f) => (
                           <div key={f.category} className="flex justify-between tabular-nums">
-                            <span className="text-[#122622] truncate">{f.labelBn}</span>
+                            <span className="text-[#122622] truncate">
+                              {language === 'en'
+                                ? FAILURE_CATEGORY_LABELS_EN[f.category]
+                                : f.labelBn}
+                            </span>
                             <span className="font-bold text-[#9B1C1C] shrink-0">
                               {formatNumber(f.count)}
                             </span>
@@ -1243,8 +1538,12 @@ export function CustomerPanel({
                     onClick={() => handleSelectTab('plans')}
                     className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
                   >
-                    <div className="text-sm font-bold text-[#122622]">প্ল্যান ও রিচার্জ</div>
-                    <div className="text-xs text-[#5A6A65]">SMS প্যাকেজ দেখুন ও অনুরোধ করুন</div>
+                    <div className="text-sm font-bold text-[#122622]">
+                      {tr('প্ল্যান ও রিচার্জ', 'Plans & Recharge')}
+                    </div>
+                    <div className="text-xs text-[#5A6A65]">
+                      {tr('SMS প্যাকেজ দেখুন ও অনুরোধ করুন', 'Browse SMS packages and recharge')}
+                    </div>
                   </button>
                 ) : (
                   <button
@@ -1252,19 +1551,40 @@ export function CustomerPanel({
                     onClick={() => handleSelectTab('campaigns')}
                     className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
                   >
-                    <div className="text-sm font-bold text-[#122622]">বাল্ক ক্যাম্পেইন</div>
-                    <div className="text-xs text-[#5A6A65]">একাধিক গ্রাহককে একসাথে SMS পাঠান</div>
+                    <div className="text-sm font-bold text-[#122622]">
+                      {tr('বাল্ক ক্যাম্পেইন', 'Bulk Campaigns')}
+                    </div>
+                    <div className="text-xs text-[#5A6A65]">
+                      {tr(
+                        'একাধিক গ্রাহককে একসাথে SMS পাঠান',
+                        'Send SMS campaigns to multiple recipients'
+                      )}
+                    </div>
                   </button>
                 )}
 
                 <button
                   type="button"
                   onClick={() => handleSelectTab('apikey')}
+                  data-testid="dashboard-apikey-card"
                   className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
                 >
-                  <div className="text-sm font-bold text-[#122622]">API Key</div>
-                  <div className="text-xs text-[#5A6A65]">
-                    {apiKey ? `সংরক্ষিত · ${apiKey.maskedKey}` : 'এখনও তৈরি করা হয়নি'}
+                  <div className="text-sm font-bold text-[#122622]">
+                    {tr('API Key ও স্যান্ডবক্স', 'API Keys & Sandbox')}
+                  </div>
+                  <div className="text-xs text-[#5A6A65] space-y-0.5">
+                    <div className="truncate">
+                      {tr('লাইভ Key:', 'Live Key:')}{' '}
+                      <span className={apiKey ? 'font-mono font-semibold text-[#0E6B5C]' : ''}>
+                        {apiKey ? apiKey.maskedKey : tr('তৈরি হয়নি', 'Not created')}
+                      </span>
+                    </div>
+                    <div className="truncate">
+                      {tr('স্যান্ডবক্স Key:', 'Sandbox Key:')}{' '}
+                      <span className={sandboxKey ? 'font-mono font-semibold text-[#8A5A00]' : ''}>
+                        {sandboxKey ? sandboxKey.maskedKey : tr('তৈরি হয়নি', 'Not created')}
+                      </span>
+                    </div>
                   </div>
                 </button>
                 <button
@@ -1272,9 +1592,14 @@ export function CustomerPanel({
                   onClick={() => handleSelectTab('websites')}
                   className="card-surface p-5 border border-[#ECE5DA] text-left hover:border-[var(--brand-primary)]/40 transition-colors cursor-pointer space-y-1"
                 >
-                  <div className="text-sm font-bold text-[#122622]">ওয়েবসাইট</div>
+                  <div className="text-sm font-bold text-[#122622]">
+                    {tr('ওয়েবসাইট', 'Websites')}
+                  </div>
                   <div className="text-xs text-[#5A6A65] tabular-nums">
-                    যুক্ত ওয়েবসাইট: {websites.length}টি
+                    {tr(
+                      `যুক্ত ওয়েবসাইট: ${formatNumber(websites.length)}টি`,
+                      `Connected Websites: ${formatNumber(websites.length)}`
+                    )}
                   </div>
                 </button>
               </div>
@@ -1338,6 +1663,7 @@ export function CustomerPanel({
           {activeTab === 'sandbox' && (
             <CustomerSandboxLog
               messages={sandboxMessages}
+              loading={sandboxMessagesLoading}
               usageState={sandboxUsage}
               onOpenPlayground={() => handleSelectTab('playground')}
             />
@@ -1389,243 +1715,28 @@ export function CustomerPanel({
           )}
 
           {activeTab === 'history' && (
-            <div className="space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">ইতিহাস</h1>
-                <div className="flex items-center gap-2.5">
-                  <span className="text-xs font-medium text-[#5A6A65] tabular-nums">
-                    মোট বার্তা: {formatNumber(messages.length)}টি
-                  </span>
-                  {messages.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleExportMessagesCsv}
-                      data-testid="customer-history-csv-export"
-                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5 brand-text" />
-                      CSV ডাউনলোড
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {messages.length === 0 ? (
-                <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-2">
-                  <p className="text-base font-semibold text-[#122622]">এখনও কোনো SMS পাঠানো হয়নি</p>
-                  <p className="text-sm text-[#5A6A65]">
-                    আপনি SMS কিউ করলে এখানে তার তালিকা ও লাইভ ডেলিভারি অবস্থা দেখা যাবে।
-                  </p>
-                </div>
-              ) : (
-                <>
-                  {/* Mobile Cards */}
-                  <div className="space-y-3 md:hidden">
-                    {messages.map((msg) => {
-                      const statusColor =
-                        msg.status === 'delivered' || msg.status === 'sent'
-                          ? 'brand-text'
-                          : msg.status === 'failed'
-                            ? 'text-[#9B1C1C]'
-                            : 'text-[#A66E0A]';
-                      return (
-                        <div
-                          key={msg.id}
-                          className="card-surface p-4 border border-[#ECE5DA] space-y-2.5"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <div className="font-mono text-sm font-bold text-[#122622] tabular-nums">
-                                {msg.recipient}
-                              </div>
-                              {msg.websiteName && (
-                                <div data-no-translate="true" className="text-xs text-[#5A6A65]">{msg.websiteName}</div>
-                              )}
-                            </div>
-                            <span className={`text-xs font-bold ${statusColor} shrink-0`}>
-                              {getStatusLabelBn(msg.status)}
-                            </span>
-                          </div>
-
-                          <p data-no-translate="true" className="text-sm text-[#2A3A35] break-words leading-relaxed">
-                            {msg.text}
-                          </p>
-
-                          {msg.status === 'failed' && msg.failureReason && (
-                            <div className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-3 py-2 text-xs text-[#9B1C1C]">
-                              কারণ: {msg.failureReason}
-                            </div>
-                          )}
-
-                          {msg.lastStuckNote && msg.status !== 'failed' && (
-                            <div className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] px-3 py-2 text-xs text-[#8A5A00]">
-                              {msg.lastStuckNote}
-                            </div>
-                          )}
-
-                          {msg.refunded && !isSingleUser && (
-                            <div className="text-xs font-semibold brand-text">
-                              ব্যর্থ SMS ফেরত — {msg.parts} SMS আপনার ব্যালেন্সে ফেরত দেওয়া হয়েছে
-                            </div>
-                          )}
-
-                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F0EAE1] text-xs text-[#5A6A65] tabular-nums">
-                            <span>পার্ট: {msg.parts}</span>
-                            <span>{formatDateTime(msg.deliveredAt || msg.sentAt || msg.failedAt || msg.createdAt)}</span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Desktop Table */}
-                  <div className="hidden md:block card-surface border border-[#ECE5DA] overflow-hidden">
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-sm">
-                        <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
-                          <tr>
-                            <th className="px-4 py-3 font-semibold">নম্বর</th>
-                            <th className="px-4 py-3 font-semibold">বার্তা</th>
-                            <th className="px-4 py-3 font-semibold text-right">পার্ট</th>
-                            <th className="px-4 py-3 font-semibold">অবস্থা</th>
-                            <th className="px-4 py-3 font-semibold">সময়</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#F0EAE1]">
-                          {messages.map((msg) => {
-                            const statusColor =
-                              msg.status === 'delivered' || msg.status === 'sent'
-                                ? 'brand-text'
-                                : msg.status === 'failed'
-                                  ? 'text-[#9B1C1C]'
-                                  : 'text-[#A66E0A]';
-                            return (
-                              <tr key={msg.id} className="hover:bg-[#FAF6F0]/50 align-top">
-                                <td className="px-4 py-3 whitespace-nowrap">
-                                  <div className="font-mono text-sm text-[#122622] tabular-nums">
-                                    {msg.recipient}
-                                  </div>
-                                  {msg.websiteName && (
-                                    <div data-no-translate="true" className="text-xs text-[#5A6A65] mt-0.5">{msg.websiteName}</div>
-                                  )}
-                                </td>
-                                <td className="px-4 py-3 text-[#2A3A35] max-w-xs break-words">
-                                  <div data-no-translate="true">{msg.text}</div>
-                                  {msg.status === 'failed' && msg.failureReason && (
-                                    <div className="text-xs text-[#9B1C1C] mt-1">
-                                      কারণ: {msg.failureReason}
-                                    </div>
-                                  )}
-                                  {msg.lastStuckNote && msg.status !== 'failed' && (
-                                    <div className="text-xs text-[#8A5A00] mt-1">{msg.lastStuckNote}</div>
-                                  )}
-                                </td>
-                                <td className="px-4 py-3 text-right font-semibold tabular-nums">
-                                  {msg.parts}
-                                </td>
-                                <td className="px-4 py-3 whitespace-nowrap">
-                                  <span className={`inline-flex items-center gap-1 text-xs font-semibold ${statusColor}`}>
-                                    {(msg.status === 'pending' || msg.status === 'claimed') && (
-                                      <Clock className="w-3.5 h-3.5" />
-                                    )}
-                                    {getStatusLabelBn(msg.status)}
-                                  </span>
-                                  {msg.refunded && !isSingleUser && (
-                                    <div className="text-[11px] font-semibold brand-text mt-0.5">
-                                      ব্যর্থ SMS ফেরত হয়েছে
-                                    </div>
-                                  )}
-                                </td>
-                                <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
-                                  <div>তৈরি: {formatDateTime(msg.createdAt)}</div>
-                                  {msg.deliveredAt && (
-                                    <div className="brand-text mt-0.5">
-                                      ডেলিভারি: {formatDateTime(msg.deliveredAt)}
-                                    </div>
-                                  )}
-                                  {!msg.deliveredAt && msg.sentAt && (
-                                    <div className="brand-text mt-0.5">
-                                      পাঠানো: {formatDateTime(msg.sentAt)}
-                                    </div>
-                                  )}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
+            <CustomerHistoryReports
+              messages={messages}
+              onGoToSendSms={() => handleSelectTab('send')}
+            />
           )}
 
           {activeTab === 'ledger' && !isSingleUser && (
-            <div className="space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">লেনদেন</h1>
-                <div className="flex items-center gap-2.5">
-                  <span className="text-xs font-medium text-[#5A6A65]">শুধুমাত্র দেখার জন্য (লক করা)</span>
-                  {ledger.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleExportLedgerCsv}
-                      data-testid="customer-ledger-csv-export"
-                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5 brand-text" />
-                      CSV ডাউনলোড
-                    </button>
-                  )}
-                </div>
-              </div>
+            <CustomerLedger
+              currentBalance={user.smsBalance}
+              ledger={ledger}
+              purchases={purchases}
+              onGoToPlans={() => handleSelectTab('plans')}
+            />
+          )}
 
-              {ledger.length === 0 ? (
-                <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-2">
-                  <p className="text-base font-semibold text-[#122622]">কোনো লেনদেন নেই</p>
-                  <p className="text-sm text-[#5A6A65]">
-                    আপনার অ্যাকাউন্টে SMS যোগ বা খরচ হলে এখানে তার হিসাব থাকবে।
-                  </p>
-                </div>
-              ) : (
-                <div className="card-surface border border-[#ECE5DA] overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-sm">
-                      <thead className="bg-[#FAF6F0] text-[#4E5E59] border-b border-[#ECE5DA]">
-                        <tr>
-                          <th className="px-4 py-3 font-semibold">তারিখ</th>
-                          <th className="px-4 py-3 font-semibold">কারণ</th>
-                          <th className="px-4 py-3 font-semibold text-right">পরিমাণ</th>
-                          <th className="px-4 py-3 font-semibold text-right">পরবর্তী ব্যালেন্স</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#F0EAE1]">
-                        {ledger.map((entry) => (
-                          <tr key={entry.id} className="hover:bg-[#FAF6F0]/50">
-                            <td className="px-4 py-3 text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
-                              {formatDateTime(entry.createdAt)}
-                            </td>
-                            <td data-no-translate="true" className="px-4 py-3 text-[#1A2421]">{entry.reason}</td>
-                            <td
-                              className={`px-4 py-3 text-right font-bold tabular-nums whitespace-nowrap ${
-                                entry.type === 'credit' ? 'brand-text' : 'text-[#9B1C1C]'
-                              }`}
-                            >
-                              {entry.type === 'credit' ? '+' : '-'}
-                              {formatNumber(entry.amount)} SMS
-                            </td>
-                            <td className="px-4 py-3 text-right font-semibold text-[#122622] tabular-nums whitespace-nowrap">
-                              {formatNumber(entry.balanceAfter)} SMS
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-            </div>
+          {activeTab === 'notifications' && (
+            <CustomerNotifications
+              notifications={allNotifications}
+              onMarkRead={handleMarkNotificationRead}
+              onMarkAllRead={handleMarkAllNotificationsRead}
+              onNavigateTab={handleSelectTab}
+            />
           )}
 
           {activeTab === 'support' && !isSingleUser && (
@@ -1637,7 +1748,9 @@ export function CustomerPanel({
 
           {activeTab === 'settings' && (
             <div className="space-y-6 max-w-2xl">
-              <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">অ্যাকাউন্ট সেটিংস</h1>
+              <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
+                {tr('অ্যাকাউন্ট সেটিংস', 'Account Settings')}
+              </h1>
 
               {settingsMsg && (
                 <div
@@ -1661,23 +1774,30 @@ export function CustomerPanel({
                 onSubmit={handleSaveName}
                 className="card-surface p-5 sm:p-6 border border-[#ECE5DA] space-y-4"
               >
-                <h2 className="text-base font-bold text-[#122622]">প্রোফাইল তথ্য</h2>
+                <h2 className="text-base font-bold text-[#122622]">
+                  {tr('প্রোফাইল তথ্য', 'Profile Information')}
+                </h2>
                 <div className="space-y-1.5">
                   <label htmlFor="settings-name" className="block text-sm font-medium text-[#2A3A35]">
-                    আপনার নাম
+                    {tr('আপনার নাম', 'Your Name')}
                   </label>
                   <input
                     id="settings-name"
                     type="text"
                     value={profileName}
-                    onChange={(e) => setProfileName(e.target.value)}
+                    onChange={(e) => {
+                      setProfileName(e.target.value);
+                      setSettingsMsg(null);
+                    }}
                     maxLength={100}
                     required
                     className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-white border border-[#D8D1C5] text-sm text-[#1A2421] focus:outline-none focus:border-[var(--brand-primary)]"
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="block text-sm font-medium text-[#2A3A35]">ইমেইল</label>
+                  <label className="block text-sm font-medium text-[#2A3A35]">
+                    {tr('ইমেইল', 'Email')}
+                  </label>
                   <input
                     type="email"
                     value={user.email}
@@ -1690,7 +1810,9 @@ export function CustomerPanel({
                   disabled={nameSaving}
                   className="min-h-[44px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
                 >
-                  {nameSaving ? 'সংরক্ষণ হচ্ছে...' : 'নাম সংরক্ষণ করুন'}
+                  {nameSaving
+                    ? tr('সংরক্ষণ হচ্ছে...', 'Saving...')
+                    : tr('নাম সংরক্ষণ করুন', 'Save Name')}
                 </button>
               </form>
 
@@ -1704,6 +1826,7 @@ export function CustomerPanel({
               <AccountSecurityPanel
                 portal="merchant"
                 userEmail={user.email}
+                pendingEmailChange={user.pendingEmailChange ?? null}
                 isSingleUser={isSingleUser}
                 onSendPasswordReset={handleSendPasswordReset}
                 onLogoutAllDevices={handleLogoutAllDevices}
@@ -1715,7 +1838,7 @@ export function CustomerPanel({
 
       {/* Mobile Bottom Navigation */}
       <nav
-        aria-label="মোবাইল নেভিগেশন"
+        aria-label={tr('মোবাইল নেভিগেশন', 'Mobile Navigation')}
         className="lg:hidden fixed bottom-0 left-0 right-0 z-30 min-h-[60px] py-1 bg-white/95 backdrop-blur-md border-t border-[#E8E2D9] grid grid-cols-5 items-center"
       >
         {mobilePrimaryTabs.map((item) => {
@@ -1725,6 +1848,8 @@ export function CustomerPanel({
             <button
               key={item.id}
               type="button"
+              aria-current={active ? 'page' : undefined}
+              data-active={active ? 'true' : 'false'}
               onClick={() => handleSelectTab(item.id)}
               className={`min-h-[52px] px-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
                 active ? 'brand-text' : 'text-[#5A6A65]'
@@ -1739,12 +1864,21 @@ export function CustomerPanel({
         <button
           type="button"
           onClick={() => setMoreSheetOpen(true)}
+          data-active={
+            !mobilePrimaryTabs.some((p) => p.id === activeTab) &&
+            mobileMoreTabs.some((t) => t.id === activeTab)
+              ? 'true'
+              : 'false'
+          }
           className={`min-h-[52px] px-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-            mobileMoreTabs.some((t) => t.id === activeTab) ? 'brand-text' : 'text-[#5A6A65]'
+            !mobilePrimaryTabs.some((p) => p.id === activeTab) &&
+            mobileMoreTabs.some((t) => t.id === activeTab)
+              ? 'brand-text'
+              : 'text-[#5A6A65]'
           }`}
         >
           <MoreHorizontal className="w-5 h-5 shrink-0" />
-          <span className="mobile-nav-label">আরও</span>
+          <span className="mobile-nav-label">{tr('আরও', 'More')}</span>
         </button>
       </nav>
 
@@ -1754,18 +1888,20 @@ export function CustomerPanel({
           className="lg:hidden fixed inset-0 z-50 bg-[#10231F]/45 flex items-end"
           role="dialog"
           aria-modal="true"
-          aria-label="অতিরিক্ত মেনু"
+          aria-label={tr('অতিরিক্ত মেনু', 'More Menu')}
           onClick={(e) => {
             if (e.target === e.currentTarget) setMoreSheetOpen(false);
           }}
         >
           <div className="w-full max-h-[82vh] overflow-y-auto bg-white rounded-t-[20px] p-4 pb-6 space-y-2">
             <div className="flex items-center justify-between pb-2 border-b border-[#F0EAE1]">
-              <span className="font-bold text-base text-[#122622]">আরও অপশন</span>
+              <span className="font-bold text-base text-[#122622]">
+                {tr('আরও অপশন', 'More Options')}
+              </span>
               <button
                 type="button"
                 onClick={() => setMoreSheetOpen(false)}
-                aria-label="বন্ধ করুন"
+                aria-label={tr('বন্ধ করুন', 'Close')}
                 className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#5A6A65] cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -1773,15 +1909,16 @@ export function CustomerPanel({
             </div>
             {mobileMoreTabs.map((item) => {
               const Icon = item.icon;
+              const active = activeTab === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
+                  aria-current={active ? 'page' : undefined}
+                  data-active={active ? 'true' : 'false'}
                   onClick={() => handleSelectTab(item.id)}
                   className={`w-full min-h-[48px] px-4 py-3 rounded-xl flex items-center justify-between gap-3 text-sm font-semibold cursor-pointer ${
-                    activeTab === item.id
-                      ? 'brand-soft-bg brand-text'
-                      : 'text-[#1A2421] hover:bg-[#FAF6F0]'
+                    active ? 'brand-soft-bg brand-text' : 'text-[#1A2421] hover:bg-[#FAF6F0]'
                   }`}
                 >
                   <span className="flex items-center gap-3">
@@ -1805,7 +1942,7 @@ export function CustomerPanel({
               className="w-full min-h-[48px] px-4 py-3 rounded-xl flex items-center gap-3 text-sm font-semibold text-[#1A2421] hover:bg-[#FAF6F0] cursor-pointer"
             >
               <Home className="w-5 h-5 shrink-0" />
-              <span>হোম পেজে ফিরুন</span>
+              <span>{tr('হোম পেজে ফিরুন', 'Back to Home')}</span>
             </button>
           </div>
         </div>

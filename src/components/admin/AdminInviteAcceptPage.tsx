@@ -5,7 +5,7 @@ import {
   updateProfile,
 } from 'firebase/auth';
 import { AlertCircle, CheckCircle2, Eye, EyeOff, ShieldCheck } from 'lucide-react';
-import { auth } from '../../lib/firebase';
+import { getPortalAuth } from '../../lib/firebase';
 import { BrandWordmark } from '../BrandWordmark';
 import { mapPortalAuthError } from '../MerchantAuthPage';
 import { QuickThemeLangControls } from '../PreferenceControls';
@@ -79,18 +79,19 @@ export const AdminInviteAcceptPage: React.FC<AdminInviteAcceptPageProps> = ({
     setSubmitting(true);
     try {
       const cleanEmail = lookup.email.trim().toLowerCase();
+      const adminAuth = getPortalAuth('admin');
 
       if (existingAccountMode) {
-        await signInWithEmailAndPassword(auth, cleanEmail, password);
+        await signInWithEmailAndPassword(adminAuth, cleanEmail, password);
       } else {
         try {
-          const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+          const cred = await createUserWithEmailAndPassword(adminAuth, cleanEmail, password);
           await updateProfile(cred.user, { displayName: lookup.name });
         } catch (err: unknown) {
           const code = (err as { code?: string })?.code ?? '';
           if (code === 'auth/email-already-in-use') {
             try {
-              await signInWithEmailAndPassword(auth, cleanEmail, password);
+              await signInWithEmailAndPassword(adminAuth, cleanEmail, password);
             } catch {
               setExistingAccountMode(true);
               setErrorMsg(

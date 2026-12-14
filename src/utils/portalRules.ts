@@ -7,6 +7,8 @@ export type PortalContext =
   | 'merchant'
   | 'admin'
   | 'recharge'
+  | 'checkout'
+  | 'claim'
   | 'status'
   | 'docs'
   | 'setup'
@@ -26,6 +28,7 @@ export const MERCHANT_TABS = [
   'websites',
   'history',
   'ledger',
+  'notifications',
   'support',
   'settings',
 ] as const;
@@ -38,6 +41,7 @@ export const ADMIN_TABS = [
   'gateway',
   'gateway_health',
   'payments',
+  'unclaimed_payments',
   'profit',
   'reports',
   'customers',
@@ -51,6 +55,7 @@ export const ADMIN_TABS = [
   'providers',
   'licences',
   'branding',
+  'app_update',
   'staff',
   'security',
   'backup',
@@ -73,6 +78,7 @@ export interface ResolvedPortalRoute {
   adminInviteToken: string | null;
   legalDoc: LegalDocRoute | null;
   rechargeToken: string | null;
+  checkoutPlanId: string | null;
   authMode: 'login' | 'register' | 'reset';
   paymentReturnRef: string | null;
 }
@@ -88,6 +94,33 @@ export function buildTenantPrefixedPath(path: string, tenantSlug?: string | null
   if (!tenantSlug) return cleanPath;
   const prefix = `/t/${encodeURIComponent(tenantSlug)}`;
   return cleanPath === '/' ? prefix : `${prefix}${cleanPath}`;
+}
+
+const PLATFORM_MAIN_HOSTNAMES = new Set([
+  'sendxbd.web.app',
+  'sendxbd.firebaseapp.com',
+  'localhost',
+  '127.0.0.1',
+]);
+
+export function isPlatformMainHostname(hostname: string | null | undefined): boolean {
+  if (!hostname || typeof hostname !== 'string') return false;
+  const clean = hostname.trim().toLowerCase().replace(/:\d+$/, '');
+  if (!clean) return false;
+  if (PLATFORM_MAIN_HOSTNAMES.has(clean)) return true;
+  if (clean.endsWith('.web.app') || clean.endsWith('.firebaseapp.com') || clean.endsWith('.run.app')) {
+    return true;
+  }
+  return false;
+}
+
+export function shouldBlockOnTenantContext(
+  hostname: string | null | undefined,
+  urlTenantSlug: string | null | undefined
+): boolean {
+  if (urlTenantSlug && urlTenantSlug.trim().length > 0) return true;
+  if (!hostname || typeof hostname !== 'string' || !hostname.trim()) return false;
+  return !isPlatformMainHostname(hostname);
 }
 
 export function isAdminPortalPath(pathname: string): boolean {
@@ -147,7 +180,14 @@ export function parseAdminTabFromPath(pathname: string): AdminTabId {
   if (p === '/admin' || p === '/admin/dashboard') return 'dashboard';
   if (p.startsWith('/admin/')) {
     const rawSeg = p.slice('/admin/'.length).split('/')[0];
-    const seg = rawSeg === 'gateway-health' ? 'gateway_health' : rawSeg;
+    const seg =
+      rawSeg === 'gateway-health'
+        ? 'gateway_health'
+        : rawSeg === 'unclaimed-payments'
+          ? 'unclaimed_payments'
+          : rawSeg === 'app-update'
+            ? 'app_update'
+            : rawSeg;
     if ((ADMIN_TABS as readonly string[]).includes(seg)) {
       return seg as AdminTabId;
     }
@@ -161,7 +201,14 @@ export function buildMerchantTabPath(tab: MerchantTabId, tenantSlug?: string | n
 }
 
 export function buildAdminTabPath(tab: AdminTabId, tenantSlug?: string | null): string {
-  const slug = tab === 'gateway_health' ? 'gateway-health' : tab;
+  const slug =
+    tab === 'gateway_health'
+      ? 'gateway-health'
+      : tab === 'unclaimed_payments'
+        ? 'unclaimed-payments'
+        : tab === 'app_update'
+          ? 'app-update'
+          : tab;
   const base = tab === 'dashboard' ? '/admin' : `/admin/${slug}`;
   return buildTenantPrefixedPath(base, tenantSlug);
 }
@@ -211,8 +258,44 @@ export function resolvePortalFromLocation(
       adminInviteToken: null,
       legalDoc: null,
       rechargeToken: null,
+      checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef: null,
+    };
+  }
+
+  const checkoutMatch = /^\/checkout\/([^/?#]+)$/i.exec(norm);
+  if (checkoutMatch) {
+    return {
+      portal: 'checkout',
+      tenantSlug,
+      setupToken: null,
+      merchantTab: 'dashboard',
+      merchantApiSubTab: null,
+      adminTab: 'dashboard',
+      adminInviteToken: null,
+      legalDoc: null,
+      rechargeToken: null,
+      checkoutPlanId: decodeURIComponent(checkoutMatch[1]),
+      authMode: 'login',
+      paymentReturnRef,
+    };
+  }
+
+  if (lower === '/claim' || lower === '/claim-payment') {
+    return {
+      portal: 'claim',
+      tenantSlug,
+      setupToken: null,
+      merchantTab: 'dashboard',
+      merchantApiSubTab: null,
+      adminTab: 'dashboard',
+      adminInviteToken: null,
+      legalDoc: null,
+      rechargeToken: null,
+      checkoutPlanId: null,
+      authMode: 'login',
+      paymentReturnRef,
     };
   }
 
@@ -228,6 +311,7 @@ export function resolvePortalFromLocation(
       adminInviteToken: null,
       legalDoc: null,
       rechargeToken: decodeURIComponent(rechargeMatch[1]),
+      checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef,
     };
@@ -244,6 +328,7 @@ export function resolvePortalFromLocation(
       adminInviteToken: null,
       legalDoc: null,
       rechargeToken: null,
+      checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef: null,
     };
@@ -260,6 +345,7 @@ export function resolvePortalFromLocation(
       adminInviteToken: null,
       legalDoc: null,
       rechargeToken: null,
+      checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef: null,
     };
@@ -277,6 +363,7 @@ export function resolvePortalFromLocation(
       adminInviteToken: decodeURIComponent(adminInviteMatch[1]),
       legalDoc: null,
       rechargeToken: null,
+      checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef: null,
     };
@@ -293,6 +380,7 @@ export function resolvePortalFromLocation(
       adminInviteToken: null,
       legalDoc: null,
       rechargeToken: null,
+      checkoutPlanId: null,
       authMode: authMode === 'reset' ? 'reset' : 'login',
       paymentReturnRef: null,
     };
@@ -310,6 +398,7 @@ export function resolvePortalFromLocation(
       adminInviteToken: null,
       legalDoc: null,
       rechargeToken: null,
+      checkoutPlanId: null,
       authMode,
       paymentReturnRef,
     };
@@ -327,6 +416,7 @@ export function resolvePortalFromLocation(
       adminInviteToken: null,
       legalDoc: null,
       rechargeToken: null,
+      checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef,
     };
@@ -353,6 +443,7 @@ export function resolvePortalFromLocation(
     adminInviteToken: null,
     legalDoc,
     rechargeToken: null,
+    checkoutPlanId: null,
     authMode: 'login',
     paymentReturnRef: null,
   };

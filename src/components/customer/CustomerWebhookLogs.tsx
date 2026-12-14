@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -48,6 +48,12 @@ export function CustomerWebhookLogs({
   const [resendingId, setResendingId] = useState<string | null>(null);
   const [resumingTest, setResumingTest] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!feedback?.ok) return;
+    const t = window.setTimeout(() => setFeedback(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [feedback]);
 
   const extConfig = webhookConfig as ExtendedCustomerWebhookConfig | null;
   const isPaused = Boolean(usageState?.webhooksPaused || extConfig?.webhooksPaused);
@@ -104,7 +110,10 @@ export function CustomerWebhookLogs({
     } catch (err) {
       setFeedback({
         ok: false,
-        text: err instanceof Error ? err.message : 'Webhook পুনরায় পাঠানো যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('Webhook পুনরায় পাঠানো যায়নি।', 'Could not resend webhook.'),
       });
     } finally {
       setResendingId(null);
@@ -124,7 +133,10 @@ export function CustomerWebhookLogs({
     } catch (err) {
       setFeedback({
         ok: false,
-        text: err instanceof Error ? err.message : 'টেস্ট Webhook পাঠানো যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('টেস্ট Webhook পাঠানো যায়নি।', 'Could not send test webhook.'),
       });
     } finally {
       setResumingTest(false);

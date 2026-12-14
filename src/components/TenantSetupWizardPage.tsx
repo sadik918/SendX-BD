@@ -17,7 +17,7 @@ import {
   Smartphone,
   Sparkles,
 } from 'lucide-react';
-import { auth } from '../lib/firebase';
+import { getPortalAuth } from '../lib/firebase';
 import {
   fetchTenantSetupInfoApi,
   submitTenantSetupStepApi,
@@ -34,7 +34,8 @@ interface TenantSetupWizardPageProps {
 
 export function TenantSetupWizardPage({ token }: TenantSetupWizardPageProps) {
   const { tr } = usePreferences();
-  const [authUser, setAuthUser] = useState<User | null>(auth.currentUser);
+  const adminAuth = getPortalAuth('admin');
+  const [authUser, setAuthUser] = useState<User | null>(adminAuth.currentUser);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [info, setInfo] = useState<TenantSetupInfo | null>(null);
@@ -71,11 +72,11 @@ export function TenantSetupWizardPage({ token }: TenantSetupWizardPageProps) {
   const [planPrice, setPlanPrice] = useState('250');
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (u) => {
+    const unsub = onAuthStateChanged(adminAuth, (u) => {
       setAuthUser(u);
     });
     return unsub;
-  }, []);
+  }, [adminAuth]);
 
   const loadInfo = useCallback(async () => {
     setLoading(true);
@@ -119,9 +120,9 @@ export function TenantSetupWizardPage({ token }: TenantSetupWizardPageProps) {
     try {
       if (!authUser) {
         if (authMode === 'register') {
-          await createUserWithEmailAndPassword(auth, email.trim(), password);
+          await createUserWithEmailAndPassword(adminAuth, email.trim(), password);
         } else {
-          await signInWithEmailAndPassword(auth, email.trim(), password);
+          await signInWithEmailAndPassword(adminAuth, email.trim(), password);
         }
       }
       const res = await submitTenantSetupStepApi(token, {

@@ -159,6 +159,44 @@ export function registerPrompt12Routes(params: {
     }
   });
 
+  app.delete('/api/customer/sandbox-key', async (req, res) => {
+    const user = await verifyCustomerBearerToken(firebaseConfig, extractBearer(req), getBackendService);
+    if (!user) {
+      res.status(401).json({ ok: false, errorCode: 'UNAUTHORIZED', message: 'আগে লগইন করুন।' });
+      return;
+    }
+    try {
+      const { db } = await getBackendService();
+      await deleteDoc(doc(db, 'sandboxKeys', user.uid));
+      res.json({ ok: true, message: 'স্যান্ডবক্স টেস্ট কী বাতিল ও মুছে ফেলা হয়েছে।' });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'SANDBOX_KEY_REVOKE_ERROR',
+        message: 'স্যান্ডবক্স টেস্ট কী বাতিল করা সম্ভব হয়নি।',
+      });
+    }
+  });
+
+  app.delete('/api/customer/api-key', async (req, res) => {
+    const user = await verifyCustomerBearerToken(firebaseConfig, extractBearer(req), getBackendService);
+    if (!user) {
+      res.status(401).json({ ok: false, errorCode: 'UNAUTHORIZED', message: 'আগে লগইন করুন।' });
+      return;
+    }
+    try {
+      const { db } = await getBackendService();
+      await deleteDoc(doc(db, 'apiKeys', user.uid));
+      res.json({ ok: true, message: 'লাইভ API Key বাতিল ও মুছে ফেলা হয়েছে।' });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'API_KEY_REVOKE_ERROR',
+        message: 'লাইভ API Key বাতিল করা সম্ভব হয়নি।',
+      });
+    }
+  });
+
   // ---------------------------------------------------------------------------
   // 2. WEBHOOK SAFE MANUAL RESEND (Same eventId, NEVER re-sends SMS or charges)
   // ---------------------------------------------------------------------------

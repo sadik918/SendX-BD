@@ -1,13 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computePhoneSyncedBundleSummary,
+  DEVICE_ONLINE_WINDOW_MS,
   evaluateBundleAlertLevel,
   evaluateGatewayReport,
   evaluateStuckJob,
+  getGatewayDisplayStatusLabelBn,
   isDeviceOnline,
+  isGatewayDeviceBlocked,
   isPairingCodeExpired,
   maskDeviceKey,
+  maskSimPhoneNumber,
   PAIRING_CODE_TTL_MS,
+  resolveGatewayDisplayStatus,
+  sanitizeGatewaySims,
   shouldEmitBundleAlert,
   sortPendingJobsForClaim,
   STUCK_JOB_TIMEOUT_MS,
@@ -135,15 +142,59 @@ test('Stuck-job recovery: returns to pending max 2 times, then fails and refunds
   assert.equal(thirdTimeout.action, 'fail_and_refund');
 });
 
-test('Pairing code 10-minute expiration and device online window', () => {
+test('Pairing code 10-minute expiration and 6-minute device online window', () => {
   const start = 1_000_000;
   const expiresAt = start + PAIRING_CODE_TTL_MS;
   assert.equal(isPairingCodeExpired(expiresAt, start + 9 * 60 * 1000), false);
   assert.equal(isPairingCodeExpired(expiresAt, start + 10 * 60 * 1000), true);
 
+  assert.equal(DEVICE_ONLINE_WINDOW_MS, 6 * 60 * 1000);
   assert.equal(isDeviceOnline('active', start, start + 90_000), true);
-  assert.equal(isDeviceOnline('active', start, start + 4 * 60 * 1000), false);
+  assert.equal(isDeviceOnline('active', start, start + 5 * 60 * 1000 + 59_000), true);
+  assert.equal(isDeviceOnline('active', start, start + 6 * 60 * 1000 + 1_000), false);
   assert.equal(isDeviceOnline('disconnected', start, start + 10_000), false);
+  assert.equal(isDeviceOnline('blocked', start, start + 10_000), false);
+});
+
+test('Honest gateway display statuses (online, paused, offline, disconnected, blocked) and SIM masking', () => {
+  const now = 5_000_000;
+  assert.equal(
+    resolveGatewayDisplayStatus({ status: 'active', paused: false }, now - 2 * 60_000, now),
+    'online'
+  );
+  assert.equal(
+    resolveGatewayDisplayStatus({ status: 'active', paused: true }, now - 2 * 60_000, now),
+    'paused'
+  );
+  assert.equal(
+    resolveGatewayDisplayStatus({ status: 'active', paused: false }, now - 7 * 60_000, now),
+    'offline'
+  );
+  assert.equal(
+    resolveGatewayDisplayStatus({ status: 'disconnected', paused: true }, now - 30_000, now),
+    'disconnected'
+  );
+  assert.equal(
+    resolveGatewayDisplayStatus({ status: 'blocked', paused: true, blocked: true }, now - 10_000, now),
+    'blocked'
+  );
+  assert.equal(
+    resolveGatewayDisplayStatus({ status: 'active', paused: false, blocked: true }, now - 10_000, now),
+    'blocked'
+  );
+
+  assert.equal(isGatewayDeviceBlocked({ status: 'blocked' }), true);
+  assert.equal(isGatewayDeviceBlocked({ status: 'active', blocked: true }), true);
+  assert.equal(isGatewayDeviceBlocked({ status: 'disconnected', blocked: false }), false);
+
+  assert.equal(getGatewayDisplayStatusLabelBn('online'), 'অনলাইন');
+  assert.equal(getGatewayDisplayStatusLabelBn('paused'), 'সাময়িক বন্ধ');
+  assert.equal(getGatewayDisplayStatusLabelBn('offline'), 'অফলাইন');
+  assert.equal(getGatewayDisplayStatusLabelBn('disconnected'), 'বিচ্ছিন্ন');
+  assert.equal(getGatewayDisplayStatusLabelBn('blocked'), 'ব্লক করা');
+
+  assert.equal(maskSimPhoneNumber('01712345678'), '017••••5678');
+  assert.equal(maskSimPhoneNumber(''), 'নম্বর অজানা');
 });
 
 test('Bundle alert threshold crossing and device key masking', () => {
@@ -164,3 +215,69 @@ test('Bundle alert threshold crossing and device key masking', () => {
   assert.equal(masked.endsWith('9z8y'), true);
   assert.equal(masked.includes('secret'), false);
 });
+
+test('Phone-heartbeat bundle single source of truth (online, offline last-sync, blocked excluded, no invented fallback)', () => {
+  const now = 20_000_000;
+  const thresholds = { thresholdHigh: 200, thresholdMedium: 100, thresholdLow: 50 };
+
+  // sanitizeGatewaySims preserves bundleTotal when valid
+  const cleaned = sanitizeGatewaySims([
+    { slot: 1, operator: 'Robi', number: '01812345678', bundleRemaining: 99, bundleTotal: 100 },
+  ]);
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0].bundleRemaining, 99);
+  assert.equal(cleaned[0].bundleTotal, 100);
+
+  // Online phone reports 99/100 -> dashboard derives 99 (never a separate web simStock value)
+  const onlineSummary = computePhoneSyncedBundleSummary(
+    [
+      {
+        status: 'active',
+        lastSeenAt: { toMillis: () => now - 60_000 },
+        sims: [{ bundleRemaining: 99, bundleTotal: 100 }],
+      },
+    ],
+    thresholds,
+    now
+  );
+  assert.equal(onlineSummary.hasSyncedData, true);
+  assert.equal(onlineSummary.anyPhoneOnline, true);
+  assert.equal(onlineSummary.remainingSms, 99);
+  assert.equal(onlineSummary.totalSms, 100);
+  assert.equal(onlineSummary.alertLevel, 'medium');
+
+  // Offline phone (> 6m stale) -> keeps last synced 99 with anyPhoneOnline: false and lastSyncedMs
+  const offlineSummary = computePhoneSyncedBundleSummary(
+    [
+      {
+        status: 'active',
+        lastSeenAt: { toMillis: () => now - 12 * 60_000 },
+        sims: [{ bundleRemaining: 99, bundleTotal: 100 }],
+      },
+    ],
+    thresholds,
+    now
+  );
+  assert.equal(offlineSummary.hasSyncedData, true);
+  assert.equal(offlineSummary.anyPhoneOnline, false);
+  assert.equal(offlineSummary.remainingSms, 99);
+  assert.equal(offlineSummary.lastSyncedMs, now - 12 * 60_000);
+
+  // Blocked device is ignored; no synced device returns null remainingSms (never invented)
+  const blockedOnlySummary = computePhoneSyncedBundleSummary(
+    [
+      {
+        status: 'blocked',
+        blocked: true,
+        lastSeenAt: { toMillis: () => now - 30_000 },
+        sims: [{ bundleRemaining: 500 }],
+      },
+    ],
+    thresholds,
+    now
+  );
+  assert.equal(blockedOnlySummary.hasSyncedData, false);
+  assert.equal(blockedOnlySummary.remainingSms, null);
+  assert.equal(blockedOnlySummary.anyPhoneOnline, false);
+});
+

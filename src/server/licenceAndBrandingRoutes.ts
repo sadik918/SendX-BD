@@ -202,40 +202,16 @@ export async function evaluateSingleUserSendOnServer(
     // Non-fatal
   }
 
-  let hasManualSimStock = false;
-  let simStockRemaining = 0;
-  if (activePhoneReportedSimsCount === 0) {
-    try {
-      const stockSnap = scopedTid
-        ? await getDocs(
-            query(collection(db, 'simStock'), where('tenantId', '==', scopedTid), limit(100))
-          )
-        : await getDocs(query(collection(db, 'simStock'), limit(100)));
-      const scopedStock = stockSnap.docs.filter((s) =>
-        evaluateTenantBoundary(scopedTid, s.data().tenantId).allowed
-      );
-      if (scopedStock.length > 0) {
-        hasManualSimStock = true;
-        for (const s of scopedStock) {
-          const d = s.data();
-          const bought = typeof d.totalSmsBought === 'number' ? d.totalSmsBought : 0;
-          const sent = typeof d.sentSmsCount === 'number' ? d.sentSmsCount : 0;
-          simStockRemaining += Math.max(0, bought - sent);
-        }
-      }
-    } catch {
-      // Non-fatal
-    }
-  }
-
+  // Single source of truth: remaining SMS derives strictly from phone-synced gatewayDevices SIMs.
+  // Web simStock records are purchase/cost logs only and never act as a second remaining counter.
   return evaluateSingleUserSendGate({
     editionMode: 'single_user',
     isOwnerOrAdmin: true,
     hardStopOnEmptyStock,
     activePhoneReportedSimsCount,
     activePhoneBundleRemaining,
-    simStockRemaining,
-    hasManualSimStock,
+    simStockRemaining: 0,
+    hasManualSimStock: false,
   });
 }
 
@@ -1486,6 +1462,14 @@ export function registerLicenceAndBrandingRoutes(params: {
           actorTenantId: admin.tenantId,
           targetResource: `gatewayDevices/${deviceUid}`,
           targetTenantId: normalizeTenantId(dev.tenantId),
+        });
+        return;
+      }
+      if (dev.status === 'blocked' || dev.blocked === true) {
+        res.status(400).json({
+          ok: false,
+          errorCode: 'DEVICE_BLOCKED',
+          message: 'ব্লক করা ফোনে রিমোট কমান্ড পাঠানো যাবে না। আগে আনব্লক করুন।',
         });
         return;
       }

@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type {
   AdminActorSession,
+  GatewayDeviceRecord,
   PlanRecord,
   PurchaseRecord,
   SimStockEntry,
@@ -17,7 +18,8 @@ import type {
   UserProfile,
 } from '../../types/models';
 import { logAdminExportAuditApi } from '../../services/firestoreService';
-import { copyTextWithFallback } from '../../utils/adminTabHelpers';
+import { copyTextWithFallback, formatRelativeLastSeenBn } from '../../utils/adminTabHelpers';
+import { computePhoneSyncedBundleSummary } from '../../utils/gatewayRules';
 import {
   buildMonthlyProfitShareTextBn,
   buildProfitDateRange,
@@ -35,6 +37,8 @@ interface AdminProfitProps {
   isSingleUserMode: boolean;
   purchases: PurchaseRecord[];
   simStock: SimStockEntry[];
+  gatewayDevices?: GatewayDeviceRecord[];
+  nowMs?: number;
   messages: SmsMessageRecord[];
   users: UserProfile[];
   plans: PlanRecord[];
@@ -66,6 +70,8 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
   isSingleUserMode,
   purchases,
   simStock,
+  gatewayDevices = [],
+  nowMs = Date.now(),
   messages,
   users,
   plans,
@@ -73,6 +79,15 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
   onShowToast,
 }) => {
   const { prefs, tr } = usePreferences();
+  const phoneBundle = useMemo(
+    () =>
+      computePhoneSyncedBundleSummary(
+        gatewayDevices,
+        { thresholdHigh: 200, thresholdMedium: 100, thresholdLow: 50 },
+        nowMs
+      ),
+    [gatewayDevices, nowMs]
+  );
   const [period, setPeriod] = useState<ProfitPeriodPreset>('this_month');
   const [customStart, setCustomStart] = useState<string>(() => {
     const t = getDhakaYmd();
@@ -380,21 +395,26 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
 
           <div className="bg-white border border-[#E6DFD3] rounded-2xl p-5">
             <div className="text-xs font-medium text-[#5A6D68]">
-              {tr('বর্তমান অবশিষ্ট SIM স্টক', 'Remaining SIM Stock')}
+              {tr('বর্তমান অবশিষ্ট SIM বান্ডেল', 'Remaining SIM Bundle')}
             </div>
             <div className="mt-1.5 text-2xl font-bold text-[#122622]">
-              {fmtInt(summary.remainingStockParts)} SMS
+              {phoneBundle.hasSyncedData ? `${fmtInt(phoneBundle.remainingSms ?? 0)} SMS` : '—'}
             </div>
             <div className="mt-1 text-xs text-[#5A6D68]">
-              {summary.remainingStockEstimatedValueBdt !== null
-                ? tr(
-                    `আনুমানিক মূল্য: ${fmtMoney(summary.remainingStockEstimatedValueBdt)}`,
-                    `Estimated value: ${fmtMoney(summary.remainingStockEstimatedValueBdt)}`
-                  )
-                : tr(
-                    `মোট বান্ডেল এন্ট্রি: ${fmtInt(summary.totalSimEntriesCount)}টি`,
-                    `Total bundle entries: ${fmtInt(summary.totalSimEntriesCount)}`
-                  )}
+              {phoneBundle.hasSyncedData
+                ? phoneBundle.anyPhoneOnline
+                  ? tr('ফোন থেকে sync করা', 'Synced from phone')
+                  : tr(
+                      `শেষ sync: ${formatRelativeLastSeenBn(phoneBundle.lastSyncedMs, nowMs)}, ফোন অফলাইন`,
+                      `Last sync: ${formatRelativeLastSeenBn(phoneBundle.lastSyncedMs, nowMs)}, phone offline`
+                    )
+                : tr('ফোন থেকে sync হয়নি', 'Not synced from phone yet')}
+              {phoneBundle.hasSyncedData && summary.averageCostPerPartBdt !== null
+                ? ` · ${tr(
+                    `আনুমানিক: ${fmtMoney((phoneBundle.remainingSms ?? 0) * summary.averageCostPerPartBdt)}`,
+                    `Est.: ${fmtMoney((phoneBundle.remainingSms ?? 0) * summary.averageCostPerPartBdt)}`
+                  )}`
+                : ''}
             </div>
           </div>
         </div>
@@ -510,17 +530,29 @@ export const AdminProfit: React.FC<AdminProfitProps> = ({
 
             <div className="bg-white border border-[#E6DFD3] rounded-2xl p-4 space-y-1">
               <div className="text-xs font-semibold text-[#5A6D68]">
-                {tr('অবশিষ্ট স্টক ও ছাড়/বোনাস', 'Remaining Stock & Discounts/Bonuses')}
+                {tr('অবশিষ্ট SIM বান্ডেল ও ছাড়/বোনাস', 'Remaining SIM Bundle & Discounts/Bonuses')}
               </div>
               <div className="text-lg font-bold text-[#122622]">
-                {fmtInt(summary.remainingStockParts)} {tr('পার্ট', 'parts')}
-                {summary.remainingStockEstimatedValueBdt !== null && (
+                {phoneBundle.hasSyncedData
+                  ? `${fmtInt(phoneBundle.remainingSms ?? 0)} SMS`
+                  : tr('sync হয়নি', 'Not synced')}
+                {phoneBundle.hasSyncedData && summary.averageCostPerPartBdt !== null && (
                   <span className="text-xs font-normal text-[#5A6D68] ml-1.5">
-                    ({tr('আনুমানিক', 'Est.')} {fmtMoney(summary.remainingStockEstimatedValueBdt)})
+                    ({tr('আনুমানিক', 'Est.')}{' '}
+                    {fmtMoney((phoneBundle.remainingSms ?? 0) * summary.averageCostPerPartBdt)})
                   </span>
                 )}
               </div>
               <div className="text-xs text-[#5A6D68]">
+                {phoneBundle.hasSyncedData
+                  ? phoneBundle.anyPhoneOnline
+                    ? tr('ফোন থেকে sync করা', 'Synced from phone')
+                    : tr(
+                        `শেষ sync: ${formatRelativeLastSeenBn(phoneBundle.lastSyncedMs, nowMs)}, ফোন অফলাইন`,
+                        `Last sync: ${formatRelativeLastSeenBn(phoneBundle.lastSyncedMs, nowMs)}, phone offline`
+                      )
+                  : tr('ফোন থেকে sync হয়নি', 'Not synced from phone yet')}
+                {' · '}
                 {tr(
                   `কুপন ছাড়: ${fmtMoney(summary.couponDiscountBdt)} • রেফারেল বোনাস: ${fmtInt(summary.referralBonusSmsCount)} SMS`,
                   `Coupon discounts: ${fmtMoney(summary.couponDiscountBdt)} • Referral bonus: ${fmtInt(summary.referralBonusSmsCount)} SMS`

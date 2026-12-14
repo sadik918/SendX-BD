@@ -340,10 +340,31 @@ export async function apiFetchWithOptions(
       continue;
     }
 
+    let parsedJson: unknown = null;
     try {
-      JSON.parse(rawText);
+      parsedJson = JSON.parse(rawText);
     } catch {
       continue;
+    }
+
+    if (
+      res.status === 401 &&
+      typeof window !== 'undefined' &&
+      parsedJson &&
+      typeof parsedJson === 'object' &&
+      (parsedJson as { errorCode?: string }).errorCode === 'SESSION_REVOKED'
+    ) {
+      const payload = parsedJson as { message?: string; messageEn?: string };
+      window.dispatchEvent(
+        new CustomEvent('sendx:session-revoked', {
+          detail: {
+            messageBn:
+              payload.message || 'এই সেশনটি বাতিল করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।',
+            messageEn:
+              payload.messageEn || 'This session has been revoked. Please sign in again.',
+          },
+        })
+      );
     }
 
     const wrapped = attachSafeJsonReader(res, language, rawText);

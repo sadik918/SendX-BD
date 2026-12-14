@@ -28,13 +28,15 @@ import {
   computeCampaignBalancePlan,
   DHAKA_UTC_OFFSET_MS,
   formatDhakaDateTimeBn,
+  formatDhakaDateTimeEn,
   getCampaignStatusLabelBn,
+  getCampaignStatusLabelEn,
   getDefaultDhakaScheduleInputs,
   parseDhakaDateTimeToUtcMs,
   prepareCampaignRecipients,
   validateScheduleFutureMs,
 } from '../../utils/prompt05Rules';
-import { auth } from '../../lib/firebase';
+import { getPortalAuth } from '../../lib/firebase';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 import { useOffline, useOfflineDraft } from '../OfflineContext';
@@ -73,14 +75,14 @@ export function CustomerCampaigns({
   onClearInitialTemplate,
 }: CustomerCampaignsProps) {
   const { isOnline, getBlockedMessage } = useOffline();
-  const { tr } = usePreferences();
+  const { language, tr } = usePreferences();
   const {
     loadDraft,
     saveDraft,
     clearDraft,
     restoredFromDraft,
     setRestoredFromDraft,
-  } = useOfflineDraft('merchant_campaign', auth.currentUser?.uid, {
+  } = useOfflineDraft('merchant_campaign', getPortalAuth('merchant').currentUser?.uid, {
     name: '',
     messageBody: '',
     pastedNumbersText: '',
@@ -88,6 +90,12 @@ export function CustomerCampaigns({
   const [view, setView] = useState<'list' | 'builder'>('list');
   const [editingCampaign, setEditingCampaign] = useState<CampaignRecord | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (feedback?.type !== 'ok') return;
+    const t = window.setTimeout(() => setFeedback(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [feedback]);
 
   // Builder state
   const [name, setName] = useState('');
@@ -117,7 +125,11 @@ export function CustomerCampaigns({
   useEffect(() => {
     if (initialTemplate) {
       setEditingCampaign(null);
-      setName(`${initialTemplate.title} ক্যাম্পেইন`);
+      setName(
+        language === 'en'
+          ? `${initialTemplate.title} Campaign`
+          : `${initialTemplate.title} ক্যাম্পেইন`
+      );
       setTemplateId(initialTemplate.id);
       setMessageBody(initialTemplate.body);
       setSelectedGroupIds([]);
@@ -219,7 +231,9 @@ export function CustomerCampaigns({
     const first = prepSummary.perRecipient[0];
     return analyzeTemplatePreview(
       messageBody,
-      first ? { name: first.name || 'গ্রাহক', number: first.phone } : undefined
+      first && first.name && first.name.trim()
+        ? { name: first.name, number: first.phone }
+        : undefined
     );
   }, [messageBody, prepSummary.perRecipient]);
 
@@ -260,19 +274,37 @@ export function CustomerCampaigns({
     }
 
     if (!name.trim()) {
-      setFeedback({ type: 'err', text: 'ক্যাম্পেইনের একটি নাম দিন।' });
+      setFeedback({
+        type: 'err',
+        text: tr('ক্যাম্পেইনের একটি নাম দিন।', 'Please enter a campaign name.'),
+      });
       return;
     }
     if (!prepSummary.valid) {
-      setFeedback({ type: 'err', text: prepSummary.errorBn || 'ক্যাম্পেইনের তথ্য যাচাই করুন।' });
+      setFeedback({
+        type: 'err',
+        text:
+          prepSummary.errorBn ||
+          tr('ক্যাম্পেইনের তথ্য যাচাই করুন।', 'Please verify your campaign details.'),
+      });
       return;
     }
     if (!balancePlan.allowed) {
-      setFeedback({ type: 'err', text: balancePlan.reasonBn || 'পর্যাপ্ত SMS ব্যালেন্স নেই।' });
+      setFeedback({
+        type: 'err',
+        text:
+          balancePlan.reasonBn ||
+          tr('পর্যাপ্ত SMS ব্যালেন্স নেই।', 'Insufficient SMS balance.'),
+      });
       return;
     }
     if (mode === 'scheduled' && !scheduleCheck.valid) {
-      setFeedback({ type: 'err', text: scheduleCheck.reasonBn || 'সঠিক শিডিউল সময় দিন।' });
+      setFeedback({
+        type: 'err',
+        text:
+          scheduleCheck.reasonBn ||
+          tr('সঠিক শিডিউল সময় দিন।', 'Please enter a valid schedule time.'),
+      });
       return;
     }
 
@@ -310,7 +342,10 @@ export function CustomerCampaigns({
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'ক্যাম্পেইন সংরক্ষণ করা যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('ক্যাম্পেইন সংরক্ষণ করা যায়নি।', 'Could not save campaign.'),
       });
     } finally {
       setSubmitting(false);
@@ -332,7 +367,10 @@ export function CustomerCampaigns({
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'ক্যাম্পেইন বাতিল করা যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('ক্যাম্পেইন বাতিল করা যায়নি।', 'Could not cancel campaign.'),
       });
     } finally {
       setCancelling(false);
@@ -352,7 +390,10 @@ export function CustomerCampaigns({
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'নিশ্চিত করা যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('নিশ্চিত করা যায়নি।', 'Could not confirm reduced campaign.'),
       });
     } finally {
       setConfirmingId(null);
@@ -372,7 +413,10 @@ export function CustomerCampaigns({
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'বাতিল করা যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('বাতিল করা যায়নি।', 'Could not decline campaign.'),
       });
     } finally {
       setConfirmingId(null);
@@ -389,10 +433,12 @@ export function CustomerCampaigns({
             className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#DFD8CC] bg-white text-sm font-semibold text-[#122622] inline-flex items-center gap-1.5 hover:bg-[#FAF6F0] cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" />
-            ক্যাম্পেইন তালিকায় ফিরুন
+            {tr('ক্যাম্পেইন তালিকায় ফিরুন', 'Back to Campaigns')}
           </button>
           <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
-            {editingCampaign ? 'শিডিউল ক্যাম্পেইন সম্পাদনা' : 'নতুন ক্যাম্পেইন তৈরি'}
+            {editingCampaign
+              ? tr('শিডিউল ক্যাম্পেইন সম্পাদনা', 'Edit Scheduled Campaign')
+              : tr('নতুন ক্যাম্পেইন তৈরি', 'Create New Campaign')}
           </h1>
         </div>
 
@@ -441,14 +487,16 @@ export function CustomerCampaigns({
           <div className="lg:col-span-2 space-y-5">
             <div className="card-surface p-5 border border-[#ECE5DA] space-y-4">
               <div className="space-y-1.5">
-                <label className="block text-sm font-semibold text-[#122622]">ক্যাম্পেইনের নাম</label>
+                <label className="block text-sm font-semibold text-[#122622]">
+                  {tr('ক্যাম্পেইনের নাম', 'Campaign Name')}
+                </label>
                 <input
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   required
                   maxLength={100}
-                  placeholder="উদা: শীতকালীন ক্লিয়ারেন্স সেল"
+                  placeholder={tr('উদা: শীতকালীন ক্লিয়ারেন্স সেল', 'e.g. Winter Clearance Sale')}
                   className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#DFD8CC] text-sm focus:outline-none focus:ring-2 focus:ring-[#0E6B5C]"
                 />
               </div>
@@ -456,14 +504,16 @@ export function CustomerCampaigns({
               {templates.length > 0 && (
                 <div className="space-y-1.5">
                   <label className="block text-sm font-semibold text-[#122622]">
-                    টেমপ্লেট বাছাই (ঐচ্ছিক)
+                    {tr('টেমপ্লেট বাছাই (ঐচ্ছিক)', 'Choose Template (Optional)')}
                   </label>
                   <select
                     value={templateId}
                     onChange={(e) => handleSelectTemplate(e.target.value)}
                     className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#DFD8CC] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#0E6B5C]"
                   >
-                    <option value="">হাতে বার্তা লিখুন / কোনো টেমপ্লেট নয়</option>
+                    <option value="">
+                      {tr('হাতে বার্তা লিখুন / কোনো টেমপ্লেট নয়', 'Write custom message / No template')}
+                    </option>
                     {templates.map((t) => (
                       <option key={t.id} value={t.id} data-no-translate="true">
                         {t.title}
@@ -475,7 +525,9 @@ export function CustomerCampaigns({
 
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-sm font-semibold text-[#122622]">SMS বার্তা</label>
+                  <label className="text-sm font-semibold text-[#122622]">
+                    {tr('SMS বার্তা', 'SMS Message')}
+                  </label>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
@@ -500,26 +552,38 @@ export function CustomerCampaigns({
                   onChange={(e) => setMessageBody(e.target.value)}
                   required
                   maxLength={1000}
-                  placeholder="প্রিয় {name}, আপনার জন্য বিশেষ ছাড় চলছে..."
+                  placeholder={tr(
+                    'প্রিয় {name}, আপনার জন্য বিশেষ ছাড় চলছে...',
+                    'Hi {name}, your exclusive offer is live...'
+                  )}
                   className="w-full px-3.5 py-2.5 rounded-xl border border-[#DFD8CC] text-sm focus:outline-none focus:ring-2 focus:ring-[#0E6B5C]"
                 />
                 <div className="flex flex-wrap justify-between text-xs text-[#5A6A65] tabular-nums">
                   <span>
-                    {samplePreview.encoding === 'unicode' ? 'বাংলা (Unicode)' : 'English (GSM)'} ·{' '}
-                    {formatNumber(samplePreview.charCount)} অক্ষর · {formatNumber(samplePreview.parts)} পার্ট/প্রাপক
+                    {samplePreview.encoding === 'unicode'
+                      ? tr('বাংলা (Unicode)', 'Bangla (Unicode)')
+                      : tr('ইংরেজি (GSM)', 'English (GSM)')}{' '}
+                    · {formatNumber(samplePreview.charCount)} {tr('অক্ষর', 'chars')} ·{' '}
+                    {formatNumber(samplePreview.parts)} {tr('পার্ট/প্রাপক', 'parts/recipient')}
                   </span>
-                  <span>সাধারণ SIM নম্বর থেকে পাঠানো হবে</span>
+                  <span>
+                    {tr('সাধারণ SIM নম্বর থেকে পাঠানো হবে', 'Sent via standard SIM numbers')}
+                  </span>
                 </div>
               </div>
             </div>
 
             {/* Recipients Selection */}
             <div className="card-surface p-5 border border-[#ECE5DA] space-y-4">
-              <h2 className="text-lg font-bold text-[#122622]">প্রাপক নির্বাচন</h2>
+              <h2 className="text-lg font-bold text-[#122622]">
+                {tr('প্রাপক নির্বাচন', 'Select Recipients')}
+              </h2>
 
               {groups.length > 0 && (
                 <div className="space-y-1.5">
-                  <label className="block text-sm font-semibold text-[#122622]">কনট্যাক্ট গ্রুপ</label>
+                  <label className="block text-sm font-semibold text-[#122622]">
+                    {tr('কনট্যাক্ট গ্রুপ', 'Contact Groups')}
+                  </label>
                   <div className="flex flex-wrap gap-2">
                     {groups.map((g) => {
                       const active = selectedGroupIds.includes(g.id);
@@ -551,13 +615,16 @@ export function CustomerCampaigns({
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-sm font-semibold text-[#122622]">
-                      আলাদা কনট্যাক্ট বাছাই ({formatNumber(selectedContactIds.length)} নির্বাচিত)
+                      {tr(
+                        `আলাদা কনট্যাক্ট বাছাই (${formatNumber(selectedContactIds.length)} নির্বাচিত)`,
+                        `Individual Contacts (${formatNumber(selectedContactIds.length)} selected)`
+                      )}
                     </label>
                     <input
                       type="text"
                       value={contactSearch}
                       onChange={(e) => setContactSearch(e.target.value)}
-                      placeholder="নাম বা নম্বর খুঁজুন..."
+                      placeholder={tr('নাম বা নম্বর খুঁজুন...', 'Search name or phone...')}
                       className="min-h-[36px] px-3 py-1 rounded-lg border border-[#DFD8CC] text-xs"
                     />
                   </div>
@@ -586,7 +653,7 @@ export function CustomerCampaigns({
                             </span>
                           </span>
                           <span className="font-mono text-[11px] text-[#5A6A65] shrink-0">
-                            {c.optedOut ? 'অব্যাহতি' : c.phone}
+                            {c.optedOut ? tr('অব্যাহতি', 'Opted out') : c.phone}
                           </span>
                         </label>
                       );
@@ -597,7 +664,10 @@ export function CustomerCampaigns({
 
               <div className="space-y-1.5">
                 <label className="block text-sm font-semibold text-[#122622]">
-                  অতিরিক্ত নম্বর পেস্ট করুন (প্রতি লাইনে বা কমা দিয়ে)
+                  {tr(
+                    'অতিরিক্ত নম্বর পেস্ট করুন (প্রতি লাইনে বা কমা দিয়ে)',
+                    'Paste extra numbers (one per line or comma-separated)'
+                  )}
                 </label>
                 <textarea
                   rows={3}
@@ -611,7 +681,9 @@ export function CustomerCampaigns({
 
             {/* Timing Selection */}
             <div className="card-surface p-5 border border-[#ECE5DA] space-y-4">
-              <h2 className="text-lg font-bold text-[#122622]">পাঠানোর সময়</h2>
+              <h2 className="text-lg font-bold text-[#122622]">
+                {tr('পাঠানোর সময়', 'Delivery Timing')}
+              </h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {!editingCampaign && (
                   <button
@@ -625,7 +697,7 @@ export function CustomerCampaigns({
                   >
                     <div className="text-sm font-bold text-[#122622] flex items-center gap-2">
                       <Send className="w-4 h-4 brand-text" />
-                      এখনই পাঠান
+                      {tr('এখনই পাঠান', 'Send Now')}
                     </div>
                   </button>
                 )}
@@ -641,7 +713,7 @@ export function CustomerCampaigns({
                 >
                   <div className="text-sm font-bold text-[#122622] flex items-center gap-2">
                     <CalendarClock className="w-4 h-4 brand-text" />
-                    সময় নির্ধারণ করুন (বাংলাদেশ সময়)
+                    {tr('সময় নির্ধারণ করুন (বাংলাদেশ সময়)', 'Schedule (Bangladesh Time)')}
                   </div>
                 </button>
               </div>
@@ -649,7 +721,9 @@ export function CustomerCampaigns({
               {mode === 'scheduled' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                   <div className="space-y-1">
-                    <label className="block text-xs font-semibold text-[#122622]">তারিখ (Asia/Dhaka)</label>
+                    <label className="block text-xs font-semibold text-[#122622]">
+                      {tr('তারিখ (Asia/Dhaka)', 'Date (Asia/Dhaka)')}
+                    </label>
                     <input
                       type="date"
                       value={scheduleDate}
@@ -659,7 +733,9 @@ export function CustomerCampaigns({
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="block text-xs font-semibold text-[#122622]">সময় (UTC+6)</label>
+                    <label className="block text-xs font-semibold text-[#122622]">
+                      {tr('সময় (UTC+6)', 'Time (UTC+6)')}
+                    </label>
                     <input
                       type="time"
                       value={scheduleTime}
@@ -669,7 +745,10 @@ export function CustomerCampaigns({
                     />
                   </div>
                   <div className="sm:col-span-2 text-xs font-medium text-[#0E6B5C]">
-                    নির্বাচিত সময়: {formatDhakaDateTimeBn(parsedScheduleUtcMs)}
+                    {tr('নির্বাচিত সময়:', 'Selected time:')}{' '}
+                    {language === 'en'
+                      ? formatDhakaDateTimeEn(parsedScheduleUtcMs)
+                      : formatDhakaDateTimeBn(parsedScheduleUtcMs)}
                     {!scheduleCheck.valid && scheduleCheck.reasonBn && (
                       <div className="text-[#9B1C1C] mt-1">{scheduleCheck.reasonBn}</div>
                     )}
@@ -682,36 +761,51 @@ export function CustomerCampaigns({
           {/* Right Summary Card */}
           <div className="space-y-4">
             <div className="card-surface p-5 border border-[#ECE5DA] space-y-4 lg:sticky lg:top-6">
-              <h2 className="text-lg font-bold text-[#122622]">ক্যাম্পেইন সারসংক্ষেপ</h2>
+              <h2 className="text-lg font-bold text-[#122622]">
+                {tr('ক্যাম্পেইন সারসংক্ষেপ', 'Campaign Summary')}
+              </h2>
 
               <div className="space-y-2.5 text-sm">
                 <div className="flex justify-between">
-                  <span className="text-[#5A6A65]">বৈধ প্রাপক:</span>
+                  <span className="text-[#5A6A65]">{tr('বৈধ প্রাপক:', 'Valid recipients:')}</span>
                   <span className="font-bold text-[#122622] tabular-nums">
-                    {formatNumber(prepSummary.uniqueValidCount)} জন
+                    {language === 'en'
+                      ? formatNumber(prepSummary.uniqueValidCount)
+                      : `${formatNumber(prepSummary.uniqueValidCount)} জন`}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-[#5A6A65]">মোট SMS পার্ট:</span>
+                  <span className="text-[#5A6A65]">{tr('মোট SMS পার্ট:', 'Total SMS parts:')}</span>
                   <span className="font-bold brand-text tabular-nums">
                     {formatNumber(prepSummary.totalParts)} SMS
                   </span>
                 </div>
                 {prepSummary.duplicatesRemoved > 0 && (
                   <div className="flex justify-between text-xs text-[#A66E0A]">
-                    <span>ডুপ্লিকেট বাদ:</span>
-                    <span className="font-bold tabular-nums">{formatNumber(prepSummary.duplicatesRemoved)}টি</span>
+                    <span>{tr('ডুপ্লিকেট বাদ:', 'Duplicates removed:')}</span>
+                    <span className="font-bold tabular-nums">
+                      {language === 'en'
+                        ? formatNumber(prepSummary.duplicatesRemoved)
+                        : `${formatNumber(prepSummary.duplicatesRemoved)}টি`}
+                    </span>
                   </div>
                 )}
                 {prepSummary.optedOutExcludedCount > 0 && (
                   <div className="flex justify-between text-xs text-[#9B1C1C]">
-                    <span>&quot;SMS পাঠাবেন না&quot; বাদ:</span>
-                    <span className="font-bold tabular-nums">{formatNumber(prepSummary.optedOutExcludedCount)} জন</span>
+                    <span>{tr('"SMS পাঠাবেন না" বাদ:', 'Opted-out excluded:')}</span>
+                    <span className="font-bold tabular-nums">
+                      {language === 'en'
+                        ? formatNumber(prepSummary.optedOutExcludedCount)
+                        : `${formatNumber(prepSummary.optedOutExcludedCount)} জন`}
+                    </span>
                   </div>
                 )}
                 {prepSummary.invalidNumbers.length > 0 && (
                   <div className="rounded-lg bg-[#FFF8EB] border border-[#F3D79B] p-2.5 text-xs text-[#8A5A00]">
-                    অবৈধ নম্বর বাদ পড়েছে ({formatNumber(prepSummary.invalidNumbers.length)}টি):{' '}
+                    {tr(
+                      `অবৈধ নম্বর বাদ পড়েছে (${formatNumber(prepSummary.invalidNumbers.length)}টি): `,
+                      `Invalid numbers skipped (${formatNumber(prepSummary.invalidNumbers.length)}): `
+                    )}
                     {prepSummary.invalidNumbers.slice(0, 5).join(', ')}
                   </div>
                 )}
@@ -720,12 +814,17 @@ export function CustomerCampaigns({
               <div className="pt-3 border-t border-[#F0EAE1] space-y-2">
                 {singleUserOwnerMode ? (
                   <div className="rounded-xl bg-[#EEF6F4] border border-[#C6E2DC] p-3 text-xs text-[#0E6B5C]">
-                    Single-User মোড: আপনার নিজস্ব SIM স্টক থেকে পাঠানো হবে (ওয়ালেট কাটা হবে না)।
+                    {tr(
+                      'Single-User মোড: আপনার নিজস্ব SIM স্টক থেকে পাঠানো হবে (ওয়ালেট কাটা হবে না)।',
+                      'Single-User Mode: Sends from your own SIM stock (wallet is not deducted).'
+                    )}
                   </div>
                 ) : (
                   <>
                     <div className="flex justify-between text-xs">
-                      <span className="text-[#5A6A65]">আপনার বর্তমান ব্যালেন্স:</span>
+                      <span className="text-[#5A6A65]">
+                        {tr('আপনার বর্তমান ব্যালেন্স:', 'Current balance:')}
+                      </span>
                       <span className="font-bold text-[#122622] tabular-nums">
                         {formatNumber(userBalance)} SMS
                       </span>
@@ -753,18 +852,18 @@ export function CustomerCampaigns({
                 {!isOnline ? (
                   tr('অফলাইন — ক্যাম্পেইন পাঠানো বন্ধ', 'Offline — Campaign paused')
                 ) : submitting ? (
-                  'প্রক্রিয়াকরণ হচ্ছে...'
+                  tr('প্রক্রিয়াকরণ হচ্ছে...', 'Processing...')
                 ) : editingCampaign ? (
-                  'শিডিউল আপডেট করুন'
+                  tr('শিডিউল আপডেট করুন', 'Update Schedule')
                 ) : mode === 'scheduled' ? (
                   <>
                     <CalendarClock className="w-4 h-4" />
-                    ক্যাম্পেইন শিডিউল করুন
+                    {tr('ক্যাম্পেইন শিডিউল করুন', 'Schedule Campaign')}
                   </>
                 ) : (
                   <>
                     <Rocket className="w-4 h-4" />
-                    এখনই ক্যাম্পেইন শুরু করুন
+                    {tr('এখনই ক্যাম্পেইন শুরু করুন', 'Launch Campaign Now')}
                   </>
                 )}
               </button>
@@ -778,14 +877,16 @@ export function CustomerCampaigns({
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">ক্যাম্পেইন</h1>
+        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
+          {tr('ক্যাম্পেইন', 'Campaigns')}
+        </h1>
         <button
           type="button"
           onClick={openNewBuilder}
           className="min-h-[44px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
         >
           <Plus className="w-4 h-4" />
-          নতুন ক্যাম্পেইন
+          {tr('নতুন ক্যাম্পেইন', 'New Campaign')}
         </button>
       </div>
 
@@ -805,9 +906,14 @@ export function CustomerCampaigns({
       {campaigns.length === 0 ? (
         <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-2">
           <Rocket className="w-8 h-8 text-[#5A6A65] mx-auto" />
-          <p className="text-base font-semibold text-[#122622]">এখনও কোনো ক্যাম্পেইন চালানো হয়নি</p>
+          <p className="text-base font-semibold text-[#122622]">
+            {tr('এখনও কোনো ক্যাম্পেইন চালানো হয়নি', 'No campaigns launched yet')}
+          </p>
           <p className="text-sm text-[#5A6A65]">
-            গ্রুপ বা কনট্যাক্ট তালিকা থেকে একসাথে বাল্ক SMS পাঠান অথবা বাংলাদেশ সময়ে শিডিউল করুন।
+            {tr(
+              'গ্রুপ বা কনট্যাক্ট তালিকা থেকে একসাথে বাল্ক SMS পাঠান অথবা বাংলাদেশ সময়ে শিডিউল করুন।',
+              'Send bulk SMS to contact groups or schedule campaigns in Bangladesh time.'
+            )}
           </p>
         </div>
       ) : (
@@ -836,13 +942,19 @@ export function CustomerCampaigns({
                         {c.name}
                       </h3>
                       <span className={`px-2.5 py-0.5 rounded-lg text-xs font-bold ${statusTone}`}>
-                        {getCampaignStatusLabelBn(c.status)}
+                        {language === 'en'
+                          ? getCampaignStatusLabelEn(c.status)
+                          : getCampaignStatusLabelBn(c.status)}
                       </span>
                     </div>
                     <div className="text-xs text-[#5A6A65] tabular-nums">
                       {c.mode === 'scheduled' && c.scheduledAtMs
-                        ? `নির্ধারিত সময়: ${formatDhakaDateTimeBn(c.scheduledAtMs)}`
-                        : `তৈরি: ${formatDateTime(c.createdAt)}`}
+                        ? `${tr('নির্ধারিত সময়:', 'Scheduled for:')} ${
+                            language === 'en'
+                              ? formatDhakaDateTimeEn(c.scheduledAtMs)
+                              : formatDhakaDateTimeBn(c.scheduledAtMs)
+                          }`
+                        : `${tr('তৈরি:', 'Created:')} ${formatDateTime(c.createdAt)}`}
                     </div>
                   </div>
 
@@ -854,7 +966,7 @@ export function CustomerCampaigns({
                         className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[#DFD8CC] text-xs font-semibold text-[#122622] inline-flex items-center gap-1 cursor-pointer"
                       >
                         <Edit3 className="w-3.5 h-3.5" />
-                        সম্পাদনা
+                        {tr('সম্পাদনা', 'Edit')}
                       </button>
                       <button
                         type="button"
@@ -862,7 +974,7 @@ export function CustomerCampaigns({
                         className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[#F5C6C6] text-xs font-semibold text-[#9B1C1C] inline-flex items-center gap-1 cursor-pointer"
                       >
                         <XCircle className="w-3.5 h-3.5" />
-                        বাতিল করুন
+                        {tr('বাতিল করুন', 'Cancel')}
                       </button>
                     </div>
                   )}
@@ -885,22 +997,36 @@ export function CustomerCampaigns({
                 {c.status === 'pending_approval' && (
                   <div className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] p-3 text-xs text-[#8A5A00]">
                     {c.approvalReasonBn ||
-                      'ক্যাম্পেইনটি নিরাপত্তার স্বার্থে অ্যাডমিন অনুমোদনের অপেক্ষায় রয়েছে।'}
+                      tr(
+                        'ক্যাম্পেইনটি নিরাপত্তার স্বার্থে অ্যাডমিন অনুমোদনের অপেক্ষায় রয়েছে।',
+                        'This campaign is awaiting admin approval for safety verification.'
+                      )}
                   </div>
                 )}
 
                 {c.status === 'rejected' && (
                   <div className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] p-3 text-xs text-[#9B1C1C] space-y-1">
-                    <div className="font-bold">ক্যাম্পেইনটি প্রত্যাখ্যাত হয়েছে (রিজার্ভ ব্যালেন্স ফেরত দেওয়া হয়েছে)</div>
-                    {c.rejectionReasonBn && <div>কারণ: {c.rejectionReasonBn}</div>}
+                    <div className="font-bold">
+                      {tr(
+                        'ক্যাম্পেইনটি প্রত্যাখ্যাত হয়েছে (রিজার্ভ ব্যালেন্স ফেরত দেওয়া হয়েছে)',
+                        'Campaign was rejected (reserved balance has been refunded)'
+                      )}
+                    </div>
+                    {c.rejectionReasonBn && (
+                      <div>
+                        {tr('কারণ:', 'Reason:')} {c.rejectionReasonBn}
+                      </div>
+                    )}
                   </div>
                 )}
 
                 {c.status === 'reduced_pending_confirm' && c.proposedReducedCount && (
                   <div className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] p-4 space-y-2.5">
                     <div className="text-xs sm:text-sm font-semibold text-[#8A5A00]">
-                      অ্যাডমিন এই ক্যাম্পেইনের প্রাপক সংখ্যা কমিয়ে{' '}
-                      <strong>{formatNumber(c.proposedReducedCount)} জন</strong> করার প্রস্তাব দিয়েছেন। আপনি নিশ্চিত করলে কেবল প্রথম {formatNumber(c.proposedReducedCount)}টি প্রাপকের কাছে SMS যাবে এবং বাকি ব্যালেন্স ফেরত দেওয়া হবে।
+                      {tr(
+                        `অ্যাডমিন এই ক্যাম্পেইনের প্রাপক সংখ্যা কমিয়ে ${formatNumber(c.proposedReducedCount)} জন করার প্রস্তাব দিয়েছেন। আপনি নিশ্চিত করলে কেবল প্রথম ${formatNumber(c.proposedReducedCount)}টি প্রাপকের কাছে SMS যাবে এবং বাকি ব্যালেন্স ফেরত দেওয়া হবে।`,
+                        `Admin proposed reducing recipients to ${formatNumber(c.proposedReducedCount)}. If confirmed, only the first ${formatNumber(c.proposedReducedCount)} recipients will receive SMS and the remaining balance will be refunded.`
+                      )}
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <button
@@ -909,7 +1035,7 @@ export function CustomerCampaigns({
                         onClick={() => void handleConfirmReduced(c.id)}
                         className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#0E6B5C] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
                       >
-                        নিশ্চিত করুন ও পাঠান
+                        {tr('নিশ্চিত করুন ও পাঠান', 'Confirm & Send')}
                       </button>
                       <button
                         type="button"
@@ -917,7 +1043,7 @@ export function CustomerCampaigns({
                         onClick={() => void handleDeclineReduced(c.id)}
                         className="min-h-[38px] px-4 py-1.5 rounded-xl bg-white border border-[#F5C6C6] text-[#9B1C1C] text-xs font-semibold cursor-pointer disabled:opacity-60"
                       >
-                        বাতিল ও ফেরত নিন
+                        {tr('বাতিল ও ফেরত নিন', 'Cancel & Refund')}
                       </button>
                     </div>
                   </div>
@@ -936,32 +1062,34 @@ export function CustomerCampaigns({
 
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs tabular-nums">
                     <div className="p-2.5 rounded-xl bg-[#FAF6F0]">
-                      <div className="text-[#5A6A65]">মোট প্রাপক</div>
+                      <div className="text-[#5A6A65]">{tr('মোট প্রাপক', 'Recipients')}</div>
                       <div className="font-bold text-[#122622] text-sm">
-                        {formatNumber(c.totalRecipients)} জন
+                        {language === 'en'
+                          ? formatNumber(c.totalRecipients)
+                          : `${formatNumber(c.totalRecipients)} জন`}
                       </div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-[#FAF6F0]">
-                      <div className="text-[#5A6A65]">অপেক্ষমাণ</div>
+                      <div className="text-[#5A6A65]">{tr('অপেক্ষমাণ', 'Pending')}</div>
                       <div className="font-bold text-[#A66E0A] text-sm">
                         {formatNumber(c.pendingCount)}
                       </div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-[#FAF6F0]">
-                      <div className="text-[#5A6A65]">পাঠানো</div>
+                      <div className="text-[#5A6A65]">{tr('পাঠানো', 'Sent')}</div>
                       <div className="font-bold text-[#0E6B5C] text-sm">
                         {formatNumber(c.sentCount)}
                       </div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-[#FAF6F0]">
-                      <div className="text-[#5A6A65]">ডেলিভারি</div>
+                      <div className="text-[#5A6A65]">{tr('ডেলিভারি', 'Delivered')}</div>
                       <div className="font-bold text-[#0E6B5C] text-sm flex items-center gap-1">
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         {formatNumber(c.deliveredCount)}
                       </div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-[#FAF6F0]">
-                      <div className="text-[#5A6A65]">ব্যর্থ</div>
+                      <div className="text-[#5A6A65]">{tr('ব্যর্থ', 'Failed')}</div>
                       <div className="font-bold text-[#9B1C1C] text-sm">
                         {formatNumber(c.failedCount)}
                       </div>
@@ -972,9 +1100,10 @@ export function CustomerCampaigns({
                     (c.globalOptOutExcludedCount ?? 0) > 0 ||
                     c.duplicatesRemoved > 0) && (
                     <div className="text-[11px] text-[#5A6A65] tabular-nums">
-                      স্বয়ংক্রিয় ফিল্টার: অব্যাহতি প্রাপ্ত বাদ {formatNumber(c.optedOutExcludedCount)} জন · গ্লোবাল Opt-Out বাদ{' '}
-                      {formatNumber(c.globalOptOutExcludedCount ?? 0)} জন · ডুপ্লিকেট বাদ{' '}
-                      {formatNumber(c.duplicatesRemoved)}টি · মোট পার্ট {formatNumber(c.totalParts)} SMS
+                      {tr(
+                        `স্বয়ংক্রিয় ফিল্টার: অব্যাহতি প্রাপ্ত বাদ ${formatNumber(c.optedOutExcludedCount)} জন · গ্লোবাল Opt-Out বাদ ${formatNumber(c.globalOptOutExcludedCount ?? 0)} জন · ডুপ্লিকেট বাদ ${formatNumber(c.duplicatesRemoved)}টি · মোট পার্ট ${formatNumber(c.totalParts)} SMS`,
+                        `Auto-filter: Opted-out excluded ${formatNumber(c.optedOutExcludedCount)} · Global opt-out ${formatNumber(c.globalOptOutExcludedCount ?? 0)} · Duplicates removed ${formatNumber(c.duplicatesRemoved)} · Total parts ${formatNumber(c.totalParts)} SMS`
+                      )}
                     </div>
                   )}
                 </div>
@@ -987,15 +1116,20 @@ export function CustomerCampaigns({
       {/* Confirm Cancel Scheduled Campaign */}
       <Modal
         open={Boolean(cancelTarget)}
-        title="শিডিউল ক্যাম্পেইন বাতিল"
+        title={tr('শিডিউল ক্যাম্পেইন বাতিল', 'Cancel Scheduled Campaign')}
         onClose={() => setCancelTarget(null)}
       >
         {cancelTarget && (
           <div className="space-y-4">
             <p className="text-sm text-[#2A3A35]">
-              আপনি কি নিশ্চিতভাবে <strong>{cancelTarget.name}</strong> ক্যাম্পেইনটি বাতিল করতে চান?
+              {tr('আপনি কি নিশ্চিতভাবে ', 'Are you sure you want to cancel the campaign ')}
+              <strong data-no-translate="true">{cancelTarget.name}</strong>
+              {tr(' ক্যাম্পেইনটি বাতিল করতে চান?', '?')}
               {!cancelTarget.singleUserMode && cancelTarget.reservedParts > 0
-                ? ` রিজার্ভ থাকা ${formatNumber(cancelTarget.reservedParts)} SMS আপনার ওয়ালেটে ফেরত দেওয়া হবে।`
+                ? tr(
+                    ` রিজার্ভ থাকা ${formatNumber(cancelTarget.reservedParts)} SMS আপনার ওয়ালেটে ফেরত দেওয়া হবে।`,
+                    ` ${formatNumber(cancelTarget.reservedParts)} reserved SMS will be refunded to your wallet.`
+                  )
                 : ''}
             </p>
             <div className="flex justify-end gap-2">
@@ -1004,7 +1138,7 @@ export function CustomerCampaigns({
                 onClick={() => setCancelTarget(null)}
                 className="min-h-[42px] px-4 py-2 rounded-xl border border-[#DFD8CC] text-sm font-semibold text-[#5A6A65] cursor-pointer"
               >
-                ফিরে যান
+                {tr('ফিরে যান', 'Go Back')}
               </button>
               <button
                 type="button"
@@ -1012,7 +1146,9 @@ export function CustomerCampaigns({
                 onClick={() => void handleConfirmCancelScheduled()}
                 className="min-h-[42px] px-4 py-2 rounded-xl bg-[#9B1C1C] text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
               >
-                {cancelling ? 'বাতিল হচ্ছে...' : 'বাতিল নিশ্চিত করুন'}
+                {cancelling
+                  ? tr('বাতিল হচ্ছে...', 'Cancelling...')
+                  : tr('বাতিল নিশ্চিত করুন', 'Confirm Cancel')}
               </button>
             </div>
           </div>

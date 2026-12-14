@@ -23,6 +23,9 @@ export interface UserProfile {
   totalSent: number;
   totalPending: number;
   sessionInvalidBeforeMs?: number | null;
+  linkedProviders?: string[];
+  googleEmail?: string | null;
+  pendingEmailChange?: string | null;
   tenantId?: string | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
@@ -169,8 +172,10 @@ export interface GatewayDeviceRecord {
   maskedKey: string;
   keyHash: string;
   pairingToken: string;
-  status: 'active' | 'disconnected';
+  status: 'active' | 'disconnected' | 'blocked';
   paused: boolean;
+  blocked?: boolean;
+  blockedAt?: Timestamp | null;
   queuePaused: boolean;
   pauseReason?: string | null;
   remotePaused?: boolean;
@@ -226,15 +231,23 @@ export interface PaymentPublicSettings {
   topUpRateBdt: number;
   minTopUpSms: number;
   payverifyConfigured: boolean;
+  payverifyConnected?: boolean;
+  lastTestedAt?: string | null;
+  paymentMethods?: string[];
   updatedAt?: Timestamp | null;
 }
 
 export interface PaymentAdminConfig {
   baseUrl: string;
+  storeIdMasked: string | null;
+  storeIdSavedAt: Timestamp | null;
   storeKeyMasked: string | null;
   storeKeySavedAt: Timestamp | null;
   webhookSecretMasked: string | null;
   webhookSecretSavedAt: Timestamp | null;
+  lastTestOk?: boolean | null;
+  lastTestedAt?: Timestamp | null;
+  lastTestMessageBn?: string | null;
   topUpRateBdt: number;
   minTopUpSms: number;
   updatedAt: Timestamp | null;
@@ -251,8 +264,23 @@ export interface PurchaseRecord {
   planName: string | null;
   smsCount: number;
   amountBdt: number;
-  status: 'payment_pending' | 'paid' | 'expired' | 'amount_mismatch';
-  source: 'panel' | 'recharge_link';
+  status:
+    | 'payment_pending'
+    | 'paid'
+    | 'paid_unclaimed'
+    | 'expired'
+    | 'amount_mismatch'
+    | 'refunded';
+  source: 'panel' | 'recharge_link' | 'guest_checkout';
+  buyerName?: string | null;
+  buyerPhone?: string | null;
+  buyerEmail?: string | null;
+  submittedTrxId?: string | null;
+  claimedByUid?: string | null;
+  claimedAt?: Timestamp | null;
+  claimExpiresAtMs?: number | null;
+  refundReason?: string | null;
+  refundedAt?: Timestamp | null;
   websiteId: string | null;
   websiteName: string | null;
   checkoutUrl: string | null;
@@ -266,6 +294,46 @@ export interface PurchaseRecord {
   tenantId?: string | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
+}
+
+export interface AppVersionConfigDto {
+  configured?: boolean;
+  latestVersion: string;
+  latestVersionCode: number;
+  apkUrl: string;
+  releaseNotesBn: string;
+  mandatory: boolean;
+  updatedAtIso: string | null;
+  updatedByName?: string | null;
+  updatedByEmail?: string | null;
+}
+
+export interface UnclaimedPaymentItem {
+  id: string;
+  reference: string;
+  status: string;
+  planId: string | null;
+  planName: string | null;
+  smsCount: number;
+  amountBdt: number;
+  paidAmountBdt: number | null;
+  transactionId: string | null;
+  submittedTrxId: string | null;
+  buyerName: string;
+  buyerPhone: string;
+  buyerEmail: string;
+  webhookVerified: boolean;
+  claimedByUid: string | null;
+  claimedByEmail: string | null;
+  claimMethod?: string | null;
+  claimExpiresAtMs: number | null;
+  isExpired: boolean;
+  expiredWindow?: boolean;
+  refundReason: string | null;
+  manualAssignReason: string | null;
+  paidAtIso: string | null;
+  claimedAtIso: string | null;
+  createdAtIso: string | null;
 }
 
 export interface PaymentAuditRecord {
@@ -868,12 +936,18 @@ export interface UserSessionRecord {
   uid: string;
   portal: 'merchant' | 'admin';
   deviceLabel: string;
+  browser?: string | null;
+  os?: string | null;
+  deviceType?: 'mobile' | 'tablet' | 'desktop' | null;
   maskedIp: string;
+  location?: string | null;
   totpVerified: boolean;
   createdAtMs: number;
   lastActiveAtMs: number;
   revokedAtMs: number | null;
+  status?: 'active' | 'revoked' | 'expired';
   isCurrent?: boolean;
+  isNewDevice?: boolean;
 }
 
 export interface LockedAccountEntry {

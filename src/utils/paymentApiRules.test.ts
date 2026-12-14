@@ -4,10 +4,14 @@ import {
   buildRechargeButtonSnippet,
   calculateBulkSmsCost,
   calculateTopUpAmountBdt,
+  DEFAULT_PAYVERIFY_BASE_URL_HINT,
+  DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL,
   dispatchSignedWebhookWithRetries,
   isExactBdtAmountMatch,
+  isPayVerifyConnected,
   isPurchaseExpired,
   maskSecretValue,
+  mergePayVerifySettingsUpdate,
   prepareBulkRecipients,
   PURCHASE_EXPIRY_MS,
   resolveSmsPriority,
@@ -15,6 +19,7 @@ import {
   validateSafeExternalUrl,
   verifyIncomingWebhookSecret,
 } from './paymentApiRules';
+import { formatExpiryCountdown } from './paymentClientUtils';
 
 test('Top-up calculation & exact paisa-level amount verification', () => {
   assert.equal(calculateTopUpAmountBdt(100, 0.3), 30);
@@ -140,3 +145,117 @@ test('Webhook retry engine retries failed deliveries max 3 times and stops on su
   assert.equal(maskSecretValue('pk_live_1234567890abcd'), 'pk_liv••••••abcd');
   assert.ok(buildRechargeButtonSnippet('https://app.test/recharge/tok1', 'MyShop').includes('MyShop'));
 });
+
+test('PayVerify connected badge is true ONLY when all 4 fields saved AND last test passed', () => {
+  assert.equal(
+    DEFAULT_PAYVERIFY_BASE_URL_HINT,
+    'https://pay-verify.sadikulislam45974.workers.dev'
+  );
+  assert.equal(
+    DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL,
+    'https://sendxbd.sadikulislam45974.workers.dev/api/payments/payverify/webhook'
+  );
+
+  // Connected only when all 4 credentials saved + lastTestOk === true
+  assert.equal(
+    isPayVerifyConnected({
+      baseUrl: DEFAULT_PAYVERIFY_BASE_URL_HINT,
+      storeIdSaved: true,
+      storeKeySaved: true,
+      webhookSecretSaved: true,
+      lastTestOk: true,
+    }),
+    true
+  );
+
+  // Never green when test failed, never tested, or any field is missing
+  assert.equal(
+    isPayVerifyConnected({
+      baseUrl: DEFAULT_PAYVERIFY_BASE_URL_HINT,
+      storeIdSaved: true,
+      storeKeySaved: true,
+      webhookSecretSaved: true,
+      lastTestOk: false,
+    }),
+    false
+  );
+  assert.equal(
+    isPayVerifyConnected({
+      baseUrl: DEFAULT_PAYVERIFY_BASE_URL_HINT,
+      storeIdSaved: true,
+      storeKeySaved: true,
+      webhookSecretSaved: true,
+      lastTestOk: null,
+    }),
+    false
+  );
+  assert.equal(
+    isPayVerifyConnected({
+      baseUrl: DEFAULT_PAYVERIFY_BASE_URL_HINT,
+      storeIdSaved: false,
+      storeKeySaved: true,
+      webhookSecretSaved: true,
+      lastTestOk: true,
+    }),
+    false
+  );
+  assert.equal(
+    isPayVerifyConnected({
+      baseUrl: '',
+      storeIdSaved: true,
+      storeKeySaved: true,
+      webhookSecretSaved: true,
+      lastTestOk: true,
+    }),
+    false
+  );
+});
+
+test('PayVerify partial settings edit preserves untouched credentials and never wipes saved values', () => {
+  const existing = {
+    baseUrl: 'https://pay-verify.sadikulislam45974.workers.dev',
+    storeId: 'store_live_9911',
+    storeKey: 'sk_live_secret_1234',
+    webhookSecret: 'whsec_live_5678',
+  };
+
+  // Saving only a new Store ID preserves Base URL, Store Key, and Webhook Secret
+  const partial = mergePayVerifySettingsUpdate({
+    existing,
+    incoming: { storeId: 'store_live_2200', storeKey: '', webhookSecret: '' },
+  });
+  assert.equal(partial.baseUrl, existing.baseUrl);
+  assert.equal(partial.storeId, 'store_live_2200');
+  assert.equal(partial.storeKey, existing.storeKey);
+  assert.equal(partial.webhookSecret, existing.webhookSecret);
+  assert.equal(partial.storeIdChanged, true);
+  assert.equal(partial.storeKeyChanged, false);
+  assert.equal(partial.webhookSecretChanged, false);
+  assert.equal(partial.credentialsChanged, true);
+
+  // Saving with empty/unchanged values keeps everything intact and marks credentialsChanged false
+  const noChange = mergePayVerifySettingsUpdate({
+    existing,
+    incoming: { baseUrl: existing.baseUrl },
+  });
+  assert.equal(noChange.baseUrl, existing.baseUrl);
+  assert.equal(noChange.storeId, existing.storeId);
+  assert.equal(noChange.storeKey, existing.storeKey);
+  assert.equal(noChange.webhookSecret, existing.webhookSecret);
+  assert.equal(noChange.credentialsChanged, false);
+});
+
+test('Pending purchase live expiry countdown formats MM:SS cleanly', () => {
+  const now = 1_700_000_000_000;
+  assert.deepEqual(formatExpiryCountdown(now + 125_000, now), {
+    expired: false,
+    remainingSec: 125,
+    label: '02:05',
+  });
+  assert.deepEqual(formatExpiryCountdown(now - 5_000, now), {
+    expired: true,
+    remainingSec: 0,
+    label: '00:00',
+  });
+});
+

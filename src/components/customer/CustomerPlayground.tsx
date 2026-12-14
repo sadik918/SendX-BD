@@ -25,6 +25,7 @@ import type {
 } from '../../types/models';
 import {
   buildApiCodeSnippet,
+  maskPhonePreview,
   SANDBOX_TEST_NUMBERS,
   SENDX_API_ENDPOINTS,
   SENDX_API_ERROR_CODES,
@@ -91,6 +92,7 @@ export function CustomerPlayground({
   const [running, setRunning] = useState(false);
   const [execError, setExecError] = useState<string | null>(null);
   const [execResult, setExecResult] = useState<PlaygroundExecuteResponse | null>(null);
+  const [localRuns, setLocalRuns] = useState<PlaygroundHistoryRecord[]>([]);
 
   const [codeTab, setCodeTab] = useState<GuideCodeLanguage>('curl');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
@@ -196,6 +198,48 @@ export function CustomerPlayground({
         payload: payloadObj,
       });
       setExecResult(res);
+      const runNowMs = Date.now();
+      const maskedTarget =
+        endpoint === 'send'
+          ? maskPhonePreview(toInput.trim())
+          : endpoint === 'bulk'
+            ? `${parsedBulkNumbers.length} ${parsedBulkNumbers.length === 1 ? 'number' : 'numbers'}`
+            : endpoint === 'status'
+              ? messageIdInput.trim() || null
+              : null;
+      const summaryEn = res.apiOk
+        ? `Success (HTTP ${res.apiHttpStatus})`
+        : String(res.responseJson?.error || res.responseJson?.message || `HTTP ${res.apiHttpStatus}`);
+      const summaryBn = res.apiOk
+        ? `সফল (HTTP ${res.apiHttpStatus})`
+        : String(res.responseJson?.message || res.responseJson?.error || `HTTP ${res.apiHttpStatus}`);
+
+      let executedPath = activeEndpointSpec.path;
+      try {
+        if (res.displayedRequest?.url) {
+          executedPath = new URL(res.displayedRequest.url, window.location.origin).pathname;
+        }
+      } catch {
+        executedPath = activeEndpointSpec.path;
+      }
+
+      setLocalRuns((prev) => [
+        {
+          id: `local_${runNowMs}_${Math.random().toString(36).slice(2, 7)}`,
+          userId: '',
+          endpoint: executedPath,
+          method: activeEndpointSpec.method,
+          mode: res.mode,
+          httpStatus: res.apiHttpStatus,
+          durationMs: Math.max(0, Math.round(res.durationMs)),
+          maskedRecipient: maskedTarget,
+          summaryBn,
+          summaryEn,
+          createdAtMs: runNowMs,
+          createdAt: null,
+        },
+        ...prev.slice(0, 19),
+      ]);
       setLiveConfirmOpen(false);
       setLiveConfirmText('');
       // Auto-populate messageId field for quick status check
@@ -209,11 +253,51 @@ export function CustomerPlayground({
         setMessageIdInput(returnedId);
       }
     } catch (err) {
-      setExecError(err instanceof Error ? err.message : 'রিকোয়েস্ট পাঠানো যায়নি।');
+      setExecError(
+        err instanceof Error
+          ? err.message
+          : tr('রিকোয়েস্ট পাঠানো যায়নি।', 'Could not send request.')
+      );
     } finally {
       setRunning(false);
     }
   };
+
+  // Single source of truth: reconcile Firestore history rows with exact local execution metrics
+  const displayHistory = useMemo(() => {
+    const normalizePathForMatch = (ep: string) =>
+      ep.startsWith('/api/v1/sms/status/') ? '/api/v1/sms/status/:id' : ep;
+    const usedLocalIds = new Set<string>();
+    const reconciled = history.map((item) => {
+      const itemNorm = normalizePathForMatch(item.endpoint);
+      const matchedLocal = localRuns.find((lr) => {
+        if (usedLocalIds.has(lr.id)) return false;
+        if (lr.mode !== item.mode || lr.method !== item.method) return false;
+        const lrNorm = normalizePathForMatch(lr.endpoint);
+        const sameEndpoint =
+          lr.endpoint === item.endpoint ||
+          lrNorm === itemNorm ||
+          item.endpoint.endsWith(lr.endpoint) ||
+          lr.endpoint.endsWith(item.endpoint);
+        if (!sameEndpoint) return false;
+        return Math.abs((item.createdAtMs || lr.createdAtMs) - lr.createdAtMs) <= 15000;
+      });
+      if (matchedLocal) {
+        usedLocalIds.add(matchedLocal.id);
+        return {
+          ...item,
+          httpStatus: matchedLocal.httpStatus || item.httpStatus,
+          durationMs: matchedLocal.durationMs,
+        };
+      }
+      return item;
+    });
+
+    const pendingLocals = localRuns.filter((lr) => !usedLocalIds.has(lr.id));
+    return [...pendingLocals, ...reconciled]
+      .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
+      .slice(0, 50);
+  }, [history, localRuns]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -440,8 +524,10 @@ export function CustomerPlayground({
                     {tr('বার্তা (message)', 'Message')}
                   </label>
                   <span className="text-[11px] font-semibold brand-text tabular-nums">
-                    {smsAnalysis.encoding === 'unicode' ? 'Unicode (বাংলা)' : 'GSM-7'} ·{' '}
-                    {formatNumber(smsAnalysis.charCount)} {tr('অক্ষর', 'chars')} ·{' '}
+                    {smsAnalysis.encoding === 'unicode'
+                      ? tr('বাংলা (Unicode)', 'Bangla (Unicode)')
+                      : tr('ইংরেজি (GSM-7)', 'English (GSM-7)')}{' '}
+                    · {formatNumber(smsAnalysis.charCount)} {tr('অক্ষর', 'chars')} ·{' '}
                     {formatNumber(smsAnalysis.parts)} {tr('পার্ট', 'part(s)')}
                   </span>
                 </div>
@@ -509,9 +595,9 @@ export function CustomerPlayground({
                   onChange={(e) => setSmsType(e.target.value as 'otp' | 'alert' | 'campaign')}
                   className="w-full min-h-[42px] px-3 rounded-xl border border-[#D8D1C5] bg-white text-sm"
                 >
-                  <option value="otp">otp (High Priority)</option>
-                  <option value="alert">alert (High Priority)</option>
-                  <option value="campaign">campaign (Normal Queue)</option>
+                  <option value="otp">{tr('otp (উচ্চ অগ্রাধিকার)', 'otp (High Priority)')}</option>
+                  <option value="alert">{tr('alert (উচ্চ অগ্রাধিকার)', 'alert (High Priority)')}</option>
+                  <option value="campaign">{tr('campaign (সাধারণ কিউ)', 'campaign (Normal Queue)')}</option>
                 </select>
               </div>
               <div className="space-y-1">
@@ -533,7 +619,7 @@ export function CustomerPlayground({
           {endpoint === 'status' && (
             <div className="space-y-1.5">
               <label htmlFor="pg-msgid" className="block text-xs font-semibold text-[#3B4B46]">
-                Message ID
+                {tr('মেসেজ ID', 'Message ID')}
               </label>
               <input
                 id="pg-msgid"
@@ -541,7 +627,7 @@ export function CustomerPlayground({
                 required
                 value={messageIdInput}
                 onChange={(e) => setMessageIdInput(e.target.value)}
-                placeholder="sbm_... বা msg_..."
+                placeholder={tr('sbm_... বা msg_...', 'sbm_... or msg_...')}
                 className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white font-mono text-sm"
               />
             </div>
@@ -655,7 +741,9 @@ export function CustomerPlayground({
                 </div>
 
                 <div className="space-y-1">
-                  <div className="text-[11px] font-bold text-[#5A6A65]">JSON Response</div>
+                  <div className="text-[11px] font-bold text-[#5A6A65]">
+                    {tr('JSON রেসপন্স', 'JSON Response')}
+                  </div>
                   <pre
                     data-testid="playground-response-json"
                     className="p-3.5 rounded-xl bg-[#122622] text-[#EEF6F4] text-xs overflow-x-auto leading-relaxed"
@@ -710,7 +798,7 @@ export function CustomerPlayground({
           </span>
         </div>
 
-        {history.length === 0 ? (
+        {displayHistory.length === 0 ? (
           <p className="text-sm text-[#5A6A65] text-center py-6">
             {tr('এখনও কোনো প্লেগ্রাউন্ড কল চালানো হয়নি।', 'No playground requests executed yet.')}
           </p>
@@ -728,36 +816,51 @@ export function CustomerPlayground({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F0EAE1]">
-                {history.slice(0, 50).map((item) => (
-                  <tr key={item.id}>
-                    <td className="px-4 py-2.5 whitespace-nowrap">
-                      <span
-                        className={`px-2 py-0.5 rounded text-[11px] font-bold ${
-                          item.mode === 'sandbox'
-                            ? 'bg-[#EEF6F4] text-[#0E6B5C]'
-                            : 'bg-[#FFF3DC] text-[#8A5A00]'
-                        }`}
+                {displayHistory.map((item) => {
+                  const statusOk = item.httpStatus >= 200 && item.httpStatus < 300;
+                  const statusColor =
+                    item.httpStatus <= 0
+                      ? 'text-[#5A6A65]'
+                      : statusOk
+                        ? 'text-[#0E6B5C]'
+                        : 'text-[#9B1C1C]';
+                  return (
+                    <tr key={item.id}>
+                      <td className="px-4 py-2.5 whitespace-nowrap">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                            item.mode === 'sandbox'
+                              ? 'bg-[#EEF6F4] text-[#0E6B5C]'
+                              : 'bg-[#FFF3DC] text-[#8A5A00]'
+                          }`}
+                        >
+                          {item.mode === 'sandbox' ? 'SANDBOX' : 'LIVE'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-xs text-[#122622] whitespace-nowrap">
+                        {item.method} {item.endpoint}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-xs text-[#5A6A65] whitespace-nowrap">
+                        {item.maskedRecipient || '—'}
+                      </td>
+                      <td
+                        className={`px-4 py-2.5 font-mono text-xs font-bold tabular-nums whitespace-nowrap ${statusColor}`}
+                        data-testid="playground-history-http"
                       >
-                        {item.mode === 'sandbox' ? 'SANDBOX' : 'LIVE'}
-                      </span>
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-xs text-[#122622] whitespace-nowrap">
-                      {item.method} {item.endpoint}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-xs text-[#5A6A65] whitespace-nowrap">
-                      {item.maskedRecipient || '—'}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-xs font-bold tabular-nums">
-                      {item.httpStatus}
-                    </td>
-                    <td className="px-4 py-2.5 text-right text-xs text-[#5A6A65] tabular-nums whitespace-nowrap">
-                      {formatNumber(item.durationMs)} ms
-                    </td>
-                    <td className="px-4 py-2.5 text-xs text-[#3B4B46]">
-                      {language === 'en' ? item.summaryEn : item.summaryBn}
-                    </td>
-                  </tr>
-                ))}
+                        {item.httpStatus > 0 ? item.httpStatus : '—'}
+                      </td>
+                      <td
+                        className="px-4 py-2.5 text-right text-xs text-[#5A6A65] tabular-nums whitespace-nowrap"
+                        data-testid="playground-history-latency"
+                      >
+                        {formatNumber(item.durationMs)} ms
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-[#3B4B46]">
+                        {language === 'en' ? item.summaryEn || item.summaryBn : item.summaryBn || item.summaryEn}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

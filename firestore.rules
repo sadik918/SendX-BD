@@ -134,7 +134,9 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'name', 'email', 'phone', 'role', 'isActive',
           'planId', 'planName', 'smsBalance', 'totalCreditsGiven',
-          'totalSent', 'totalPending', 'sessionInvalidBeforeMs', 'tenantId', 'createdAt', 'updatedAt'
+          'totalSent', 'totalPending', 'sessionInvalidBeforeMs', 'tenantId',
+          'linkedProviders', 'googleEmail', 'pendingEmailChange',
+          'createdAt', 'updatedAt'
         ]) &&
         data.uid is string && data.uid == userId && data.uid.size() >= 1 && data.uid.size() <= 128 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
@@ -149,6 +151,9 @@ service cloud.firestore {
         data.totalSent is int && data.totalSent >= 0 &&
         data.totalPending is int && data.totalPending >= 0 &&
         (!('sessionInvalidBeforeMs' in data) || data.sessionInvalidBeforeMs == null || (data.sessionInvalidBeforeMs is int && data.sessionInvalidBeforeMs >= 0)) &&
+        (!('linkedProviders' in data) || data.linkedProviders == null || (data.linkedProviders is list && data.linkedProviders.size() <= 10)) &&
+        (!('googleEmail' in data) || data.googleEmail == null || (data.googleEmail is string && data.googleEmail.size() <= 160)) &&
+        (!('pendingEmailChange' in data) || data.pendingEmailChange == null || (data.pendingEmailChange is string && data.pendingEmailChange.size() <= 160)) &&
         isValidOptionalTenantId(data) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -338,7 +343,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'uid', 'deviceId', 'deviceName', 'maskedKey', 'keyHash', 'pairingToken',
-          'status', 'paused', 'queuePaused', 'pauseReason',
+          'status', 'paused', 'blocked', 'blockedAt', 'queuePaused', 'pauseReason',
           'remotePaused', 'remotePauseUpdatedAt',
           'licenceId', 'licenceEdition', 'licenceStatus', 'licenceExpiryIso', 'deviceFingerprint',
           'sims', 'todaySentCount', 'todayDate',
@@ -350,8 +355,10 @@ service cloud.firestore {
         data.maskedKey is string && data.maskedKey.size() >= 10 && data.maskedKey.size() <= 32 &&
         data.keyHash is string && data.keyHash.size() == 64 && data.keyHash.matches('^[a-f0-9]{64}$') &&
         data.pairingToken is string && data.pairingToken.size() >= 16 && data.pairingToken.size() <= 128 &&
-        (data.status == 'active' || data.status == 'disconnected') &&
+        (data.status == 'active' || data.status == 'disconnected' || data.status == 'blocked') &&
         data.paused is bool &&
+        (!('blocked' in data) || data.blocked is bool) &&
+        (!('blockedAt' in data) || data.blockedAt == null || data.blockedAt is timestamp) &&
         data.queuePaused is bool &&
         (!('pauseReason' in data) || data.pauseReason == null || (data.pauseReason is string && data.pauseReason.size() <= 200)) &&
         (!('remotePaused' in data) || data.remotePaused is bool) &&
@@ -521,7 +528,7 @@ service cloud.firestore {
         isSignedIn() &&
         isValidUserProfile(incoming(), userId) &&
         incoming().uid == existing().uid &&
-        incoming().email == existing().email &&
+        (incoming().email == existing().email || isBackendService()) &&
         incoming().role == existing().role &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
@@ -552,8 +559,9 @@ service cloud.firestore {
           (
             isBackendService() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'isActive', 'smsBalance', 'totalCreditsGiven', 'totalSent', 'totalPending',
-              'planId', 'planName', 'sessionInvalidBeforeMs', 'updatedAt'
+              'email', 'isActive', 'smsBalance', 'totalCreditsGiven', 'totalSent', 'totalPending',
+              'planId', 'planName', 'sessionInvalidBeforeMs',
+              'linkedProviders', 'googleEmail', 'pendingEmailChange', 'updatedAt'
             ])
           )
         );
@@ -786,7 +794,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if false;
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin() || isBackendService());
     }
 
     // 5b. API Send Idempotency Keys (backend-only)
@@ -1065,7 +1073,10 @@ service cloud.firestore {
 
       allow update: if isValidId(deviceUid) &&
         isSignedIn() &&
-        isValidGatewayDevice(incoming(), deviceUid) &&
+        (incoming().status == 'active' || incoming().status == 'disconnected' || incoming().status == 'blocked') &&
+        incoming().paused is bool &&
+        (!('blocked' in incoming()) || incoming().blocked is bool) &&
+        (!('blockedAt' in incoming()) || incoming().blockedAt == null || incoming().blockedAt is timestamp) &&
         incoming().uid == existing().uid &&
         incoming().deviceId == existing().deviceId &&
         incoming().maskedKey == existing().maskedKey &&
@@ -1077,10 +1088,11 @@ service cloud.firestore {
         (
           (
             ((isAdmin() && docTenantId(existing()) == null) || isTenantAdminFor(docTenantId(existing()))) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paused', 'deviceName', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paused', 'blocked', 'blockedAt', 'deviceName', 'updatedAt'])
           ) ||
           (
             isOwner(deviceUid) &&
+            isValidGatewayDevice(incoming(), deviceUid) &&
             existing().status == 'active' &&
             incoming().status == 'active' &&
             incoming().paused == existing().paused &&
@@ -1092,7 +1104,7 @@ service cloud.firestore {
           (
             isBackendService() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'paused', 'deviceName',
+              'status', 'paused', 'blocked', 'blockedAt', 'deviceName',
               'remotePaused', 'remotePauseUpdatedAt',
               'licenceId', 'licenceEdition', 'licenceStatus', 'licenceExpiryIso', 'deviceFingerprint',
               'lastSeenAt', 'updatedAt'
@@ -1188,6 +1200,13 @@ service cloud.firestore {
       allow get: if true;
       allow list: if false;
       allow create, update: if isBackendService();
+      allow delete: if false;
+    }
+
+    match /settings/appVersion {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isBackendService() || isAdmin();
       allow delete: if false;
     }
 
@@ -1673,7 +1692,7 @@ service cloud.firestore {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin() || isBackendService());
       allow list: if isAdmin() || isBackendService();
       allow create, update: if isValidId(userId) && isBackendService();
-      allow delete: if false;
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin() || isBackendService());
     }
 
     // Simulated Sandbox SMS Messages — strictly owning merchant + backend ONLY (never admin/staff readable!)

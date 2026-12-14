@@ -76,13 +76,26 @@ export function classifySandboxTestNumber(
 
 export function resolveEffectiveSandboxStatus(params: {
   storedStatus: 'pending' | 'sent' | 'delivered' | 'failed';
-  testScenario: 'always_delivered' | 'always_failed' | 'normal_simulated';
+  testScenario?: 'always_delivered' | 'always_failed' | 'normal_simulated' | null;
+  recipient?: string | null;
   createdAtMs: number;
   nowMs: number;
 }): {
   status: 'pending' | 'sent' | 'delivered' | 'failed';
   failureReason: string | null;
 } {
+  const inferredFromRecipient = params.recipient
+    ? classifySandboxTestNumber(params.recipient.trim().replace(/^\+?88/, ''))
+    : 'normal_simulated';
+  const effectiveScenario: 'always_delivered' | 'always_failed' | 'normal_simulated' =
+    params.testScenario === 'always_failed' || params.testScenario === 'always_delivered'
+      ? params.testScenario
+      : inferredFromRecipient === 'always_failed'
+        ? 'always_failed'
+        : inferredFromRecipient === 'always_delivered'
+          ? 'always_delivered'
+          : 'normal_simulated';
+
   if (params.storedStatus === 'delivered' || params.storedStatus === 'failed') {
     return {
       status: params.storedStatus,
@@ -94,7 +107,7 @@ export function resolveEffectiveSandboxStatus(params: {
   }
   const elapsed = Math.max(0, params.nowMs - params.createdAtMs);
   if (elapsed >= 2200) {
-    if (params.testScenario === 'always_failed') {
+    if (effectiveScenario === 'always_failed') {
       return {
         status: 'failed',
         failureReason: 'সিমুলেটেড গেটওয়ে ব্যর্থতা (টেস্ট নম্বর 01700000002)',
@@ -106,6 +119,96 @@ export function resolveEffectiveSandboxStatus(params: {
     return { status: 'sent', failureReason: null };
   }
   return { status: params.storedStatus, failureReason: null };
+}
+
+export function normalizePlaygroundHistoryRecord(
+  id: string,
+  raw: Record<string, unknown>
+): {
+  id: string;
+  userId: string;
+  endpoint: string;
+  method: 'GET' | 'POST';
+  mode: ApiKeyMode;
+  httpStatus: number;
+  durationMs: number;
+  maskedRecipient: string | null;
+  summaryBn: string;
+  summaryEn: string;
+  createdAtMs: number;
+  createdAt: any;
+} {
+  const summaryBn = typeof raw.summaryBn === 'string' ? raw.summaryBn : '';
+  const summaryEn = typeof raw.summaryEn === 'string' ? raw.summaryEn : '';
+
+  const parseHttpCandidate = (val: unknown): number | null => {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 100 && val <= 599) {
+      return Math.round(val);
+    }
+    if (typeof val === 'string' && /^\d{3}$/.test(val.trim())) {
+      const n = Number(val.trim());
+      if (n >= 100 && n <= 599) return n;
+    }
+    return null;
+  };
+
+  let httpStatus =
+    parseHttpCandidate(raw.httpStatus) ??
+    parseHttpCandidate(raw.apiHttpStatus) ??
+    parseHttpCandidate(raw.statusCode) ??
+    parseHttpCandidate(raw.status);
+
+  if (httpStatus === null) {
+    const match = /\bHTTP\s+(\d{3})\b/i.exec(`${summaryEn} ${summaryBn}`);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (parsed >= 100 && parsed <= 599) httpStatus = parsed;
+    }
+  }
+
+  const parseDurationCandidate = (val: unknown): number | null => {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      return Math.round(val);
+    }
+    if (typeof val === 'string' && val.trim() !== '') {
+      const n = Number(val.trim());
+      if (Number.isFinite(n) && n >= 0) return Math.round(n);
+    }
+    return null;
+  };
+
+  const durationMs =
+    parseDurationCandidate(raw.durationMs) ??
+    parseDurationCandidate(raw.latencyMs) ??
+    parseDurationCandidate(raw.elapsedMs) ??
+    parseDurationCandidate(raw.responseTimeMs) ??
+    0;
+
+  const createdAtObj = raw.createdAt as { toMillis?: () => number } | null | undefined;
+  const createdAtMs =
+    typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs)
+      ? raw.createdAtMs
+      : createdAtObj && typeof createdAtObj.toMillis === 'function'
+        ? createdAtObj.toMillis()
+        : 0;
+
+  const methodRaw = typeof raw.method === 'string' ? raw.method.toUpperCase() : 'GET';
+  const modeRaw = raw.mode === 'live' ? 'live' : 'sandbox';
+
+  return {
+    id,
+    userId: typeof raw.userId === 'string' ? raw.userId : '',
+    endpoint: typeof raw.endpoint === 'string' ? raw.endpoint : '',
+    method: methodRaw === 'POST' ? 'POST' : 'GET',
+    mode: modeRaw,
+    httpStatus: httpStatus ?? 0,
+    durationMs,
+    maskedRecipient: typeof raw.maskedRecipient === 'string' ? raw.maskedRecipient : null,
+    summaryBn,
+    summaryEn,
+    createdAtMs,
+    createdAt: raw.createdAt ?? null,
+  };
 }
 
 export function maskPhonePreview(rawPhone: string | null | undefined): string {

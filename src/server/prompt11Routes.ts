@@ -76,6 +76,12 @@ import {
   setTenantSettingDoc,
 } from './prompt13Routes';
 import { evaluateTenantBoundary, normalizeTenantId } from '../utils/prompt13Rules';
+import {
+  detectNewDeviceLogin,
+  extractLocationSummary,
+  parseDeviceDetails,
+  partitionSessionsAndHistory,
+} from '../utils/sessionIsolationRules';
 
 const SERVER_STARTED_AT_MS = Date.now();
 
@@ -105,6 +111,21 @@ export function invalidateMaintenanceCache(tenantId?: string | null) {
     return;
   }
   cachedMaintenanceByTenant.delete(tenantCacheKey(tenantId));
+}
+
+interface CachedSessionState {
+  revoked: boolean;
+  idleExpired: boolean;
+  checkedAtMs: number;
+}
+const sessionStatusCache = new Map<string, CachedSessionState>();
+
+export function invalidateSessionStatusCache(sessionId?: string) {
+  if (!sessionId) {
+    sessionStatusCache.clear();
+    return;
+  }
+  sessionStatusCache.delete(sessionId);
 }
 
 function toMillis(ts: unknown): number | null {
@@ -511,6 +532,63 @@ export function createPrompt11Middleware(
       }
     }
 
+    // 3. Revoked Session Enforcement on Authenticated API Calls
+    // If a tab sends a Bearer token + x-sendx-session that has been revoked or idle-expired,
+    // reject immediately with 401 SESSION_REVOKED so revoked tabs are forced out on next request.
+    const bearerForSession = extractBearer(req);
+    const sidForSession = extractSessionId(req);
+    const isSessionExemptPath =
+      req.path === '/api/auth/login-record' ||
+      req.path === '/api/auth/login-precheck' ||
+      req.path === '/api/auth/portal-session' ||
+      req.path === '/api/auth/sessions/heartbeat' ||
+      req.path === '/api/auth/logout-all';
+
+    if (bearerForSession && sidForSession && !isSessionExemptPath && req.path.startsWith('/api/')) {
+      const nowMs = Date.now();
+      let state = sessionStatusCache.get(sidForSession);
+      if (!state || nowMs - state.checkedAtMs > 10_000) {
+        try {
+          const { db } = await getBackendService();
+          const snap = await getDoc(doc(db, 'userSessions', sidForSession));
+          if (snap.exists()) {
+            const data = snap.data();
+            const isRevoked = typeof data.revokedAtMs === 'number' && data.revokedAtMs > 0;
+            let idleExpired = false;
+            if (!isRevoked) {
+              const sec = await getLiveSecuritySettings(getBackendService, reqTenantId);
+              const portal = data.portal === 'admin' ? 'admin' : 'merchant';
+              const idleHours =
+                portal === 'admin' ? sec.adminIdleTimeoutHours : sec.merchantIdleTimeoutHours;
+              const lastActiveAtMs = Number(data.lastActiveAtMs || data.createdAtMs || nowMs);
+              idleExpired = isSessionIdleExpired(lastActiveAtMs, idleHours, nowMs);
+            }
+            state = { revoked: isRevoked, idleExpired, checkedAtMs: nowMs };
+            sessionStatusCache.set(sidForSession, state);
+          } else {
+            state = { revoked: false, idleExpired: false, checkedAtMs: nowMs };
+            sessionStatusCache.set(sidForSession, state);
+          }
+        } catch {
+          state = undefined;
+        }
+      }
+
+      if (state && (state.revoked || state.idleExpired)) {
+        res.status(401).json({
+          ok: false,
+          errorCode: 'SESSION_REVOKED',
+          message: state.idleExpired
+            ? 'দীর্ঘ সময় নিষ্ক্রিয় থাকায় আপনার সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার লগইন করুন।'
+            : 'এই সেশনটি বাতিল করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।',
+          messageEn: state.idleExpired
+            ? 'Your session expired due to inactivity. Please sign in again.'
+            : 'This session has been revoked. Please sign in again.',
+        });
+        return;
+      }
+    }
+
     next();
   };
 }
@@ -880,6 +958,11 @@ export function registerPrompt11Routes(params: {
       const existingSessionId = extractSessionId(req);
       let sessionId = existingSessionId;
       let totpVerified = !totpEnabled;
+      const deviceDetails = parseDeviceDetails(req.header('user-agent'));
+      const location = extractLocationSummary(
+        req.headers as Record<string, string | string[] | undefined>
+      );
+      let isNewDevice = false;
 
       if (existingSessionId) {
         const existingSnap = await getDoc(doc(db, 'userSessions', existingSessionId));
@@ -892,7 +975,12 @@ export function registerPrompt11Routes(params: {
           await updateDoc(doc(db, 'userSessions', existingSessionId), {
             lastActiveAtMs: nowMs,
             maskedIp,
-            deviceLabel: parseDeviceBrowserSummary(req.header('user-agent')),
+            deviceLabel: deviceDetails.deviceLabel,
+            browser: deviceDetails.browser,
+            os: deviceDetails.os,
+            deviceType: deviceDetails.deviceType,
+            deviceFingerprint: deviceDetails.fingerprintKey,
+            ...(location ? { location } : {}),
             updatedAt: serverTimestamp(),
           });
         } else {
@@ -901,36 +989,112 @@ export function registerPrompt11Routes(params: {
       }
 
       if (!sessionId) {
+        // Inspect prior sessions to detect a new device/browser/location login
+        let priorSessions: Array<{
+          deviceFingerprint?: string | null;
+          deviceLabel?: string | null;
+          maskedIp?: string | null;
+        }> = [];
+        try {
+          const priorSnap = await getDocs(
+            query(collection(db, 'userSessions'), where('uid', '==', fbUser.uid), limit(30))
+          );
+          priorSessions = priorSnap.docs.map((d) => {
+            const pd = d.data();
+            return {
+              deviceFingerprint:
+                typeof pd.deviceFingerprint === 'string' ? pd.deviceFingerprint : null,
+              deviceLabel: typeof pd.deviceLabel === 'string' ? pd.deviceLabel : null,
+              maskedIp: typeof pd.maskedIp === 'string' ? pd.maskedIp : null,
+            };
+          });
+        } catch {
+          priorSessions = [];
+        }
+
+        isNewDevice = detectNewDeviceLogin(priorSessions, {
+          deviceFingerprint: deviceDetails.fingerprintKey,
+          deviceLabel: deviceDetails.deviceLabel,
+          maskedIp,
+        });
+
         sessionId = `sess_${crypto.randomBytes(12).toString('hex')}`;
         await setDoc(doc(db, 'userSessions', sessionId), {
           uid: fbUser.uid,
           portal,
-          deviceLabel: parseDeviceBrowserSummary(req.header('user-agent')),
+          deviceLabel: deviceDetails.deviceLabel,
+          browser: deviceDetails.browser,
+          os: deviceDetails.os,
+          deviceType: deviceDetails.deviceType,
+          deviceFingerprint: deviceDetails.fingerprintKey,
           maskedIp,
+          location: location ?? null,
+          isNewDevice,
           totpVerified: !totpEnabled,
           createdAtMs: nowMs,
           lastActiveAtMs: nowMs,
           revokedAtMs: null,
           updatedAt: serverTimestamp(),
         });
+        invalidateSessionStatusCache(sessionId);
+
+        if (isNewDevice) {
+          const locSuffix = location ? ` (${location})` : '';
+          if (portal === 'merchant') {
+            const notifId = `notif_dev_${crypto.randomBytes(8).toString('hex')}`;
+            await setDoc(doc(db, 'customerNotifications', notifId), {
+              userId: fbUser.uid,
+              tenantId: scopedTid,
+              type: 'warning',
+              titleBn: 'নতুন ডিভাইস থেকে লগইন শনাক্ত হয়েছে',
+              bodyBn: `আপনার অ্যাকাউন্টে নতুন ডিভাইস (${deviceDetails.deviceLabel}, IP: ${maskedIp}${locSuffix}) থেকে লগইন হয়েছে। এটি আপনি না হলে সেটিংস > নিরাপত্তা থেকে সেশনটি বাতিল করুন এবং পাসওয়ার্ড পরিবর্তন করুন।`,
+              isRead: false,
+              readAt: null,
+              createdAt: serverTimestamp(),
+            }).catch(() => {});
+          }
+          await writeAdminAudit(db, {
+            category: 'security',
+            action: 'new_device_login',
+            detailBn: `নতুন ডিভাইস থেকে লগইন (${portal === 'admin' ? 'অ্যাডমিন' : 'মার্চেন্ট'}): ${maskEmailForAudit(fbUser.email)}, ডিভাইস: ${deviceDetails.deviceLabel}, IP: ${maskedIp}${locSuffix}।`,
+            targetId: fbUser.uid,
+            tenantId: scopedTid,
+            actorRole: 'owner',
+            adminUid: fbUser.uid,
+            adminName: portal === 'admin' ? 'অ্যাডমিন সেশন' : 'সিস্টেম সুরক্ষা',
+            adminEmail: maskEmailForAudit(fbUser.email),
+          }).catch(() => {});
+        }
       }
 
-      const noticeBn =
-        previousFailedCount > 0
-          ? `সতর্কতা: এই লগইনের আগে আপনার অ্যাকাউন্টে ${previousFailedCount} বার ব্যর্থ লগইন চেষ্টা করা হয়েছিল। এটি আপনি না হলে পাসওয়ার্ড পরিবর্তন করুন।`
-          : null;
-      const noticeEn =
-        previousFailedCount > 0
-          ? `Notice: There were ${previousFailedCount} failed sign-in attempt(s) before this login. If this wasn't you, change your password.`
-          : null;
+      const noticePartsBn: string[] = [];
+      const noticePartsEn: string[] = [];
+      if (previousFailedCount > 0) {
+        noticePartsBn.push(
+          `সতর্কতা: এই লগইনের আগে আপনার অ্যাকাউন্টে ${previousFailedCount} বার ব্যর্থ লগইন চেষ্টা করা হয়েছিল। এটি আপনি না হলে পাসওয়ার্ড পরিবর্তন করুন।`
+        );
+        noticePartsEn.push(
+          `Notice: There were ${previousFailedCount} failed sign-in attempt(s) before this login. If this wasn't you, change your password.`
+        );
+      }
+      if (isNewDevice) {
+        const locSuffix = location ? ` (${location})` : '';
+        noticePartsBn.push(
+          `নতুন ডিভাইস থেকে লগইন হয়েছে (${deviceDetails.deviceLabel}, IP: ${maskedIp}${locSuffix})।`
+        );
+        noticePartsEn.push(
+          `New device sign-in detected (${deviceDetails.deviceLabel}, IP: ${maskedIp}${locSuffix}).`
+        );
+      }
 
       res.json({
         ok: true,
         sessionId,
         previousFailedCount,
+        isNewDevice,
         totpRequired: totpEnabled && !totpVerified,
-        noticeBn,
-        noticeEn,
+        noticeBn: noticePartsBn.length > 0 ? noticePartsBn.join(' ') : null,
+        noticeEn: noticePartsEn.length > 0 ? noticePartsEn.join(' ') : null,
       });
     } catch {
       res.status(500).json({ ok: false, errorCode: 'LOGIN_RECORD_FAILED' });
@@ -938,7 +1102,7 @@ export function registerPrompt11Routes(params: {
   });
 
   // ---------------------------------------------------------------------------
-  // 3. Active Sessions List, Heartbeat, Per-Session Revoke & Password-Changed
+  // 3. Active Sessions, Login History, Heartbeat, Revoke & Password-Changed
   // ---------------------------------------------------------------------------
   app.get('/api/auth/sessions', async (req: Request, res: Response) => {
     const fbUser = await lookupFirebaseTokenUser(firebaseConfig, extractBearer(req));
@@ -951,35 +1115,52 @@ export function registerPrompt11Routes(params: {
       const currentSid = extractSessionId(req);
       const sec = await getLiveSecuritySettings(getBackendService);
       const snap = await getDocs(
-        query(collection(db, 'userSessions'), where('uid', '==', fbUser.uid), limit(50))
+        query(collection(db, 'userSessions'), where('uid', '==', fbUser.uid), limit(60))
       );
       const nowMs = Date.now();
-      const sessions: UserSessionRecord[] = [];
-      for (const d of snap.docs) {
+      const rawRecords: UserSessionRecord[] = snap.docs.map((d) => {
         const data = d.data();
-        if (typeof data.revokedAtMs === 'number' && data.revokedAtMs > 0) continue;
         const portal = data.portal === 'admin' ? 'admin' : 'merchant';
-        const idleHours =
-          portal === 'admin' ? sec.adminIdleTimeoutHours : sec.merchantIdleTimeoutHours;
-        const lastActiveAtMs = Number(data.lastActiveAtMs || data.createdAtMs || nowMs);
-        if (isSessionIdleExpired(lastActiveAtMs, idleHours, nowMs)) continue;
-        sessions.push({
+        const createdAtMs = Number(data.createdAtMs || data.lastActiveAtMs || nowMs);
+        const lastActiveAtMs = Number(data.lastActiveAtMs || createdAtMs || nowMs);
+        const revokedAtMs =
+          typeof data.revokedAtMs === 'number' && data.revokedAtMs > 0 ? data.revokedAtMs : null;
+        return {
           id: d.id,
           uid: fbUser.uid,
           portal,
           deviceLabel: String(data.deviceLabel || 'ওয়েব ব্রাউজার'),
+          browser: typeof data.browser === 'string' ? data.browser : null,
+          os: typeof data.os === 'string' ? data.os : null,
+          deviceType:
+            data.deviceType === 'mobile' ||
+            data.deviceType === 'tablet' ||
+            data.deviceType === 'desktop'
+              ? data.deviceType
+              : null,
           maskedIp: String(data.maskedIp || 'অজানা'),
+          location: typeof data.location === 'string' ? data.location : null,
           totpVerified: Boolean(data.totpVerified),
-          createdAtMs: Number(data.createdAtMs || nowMs),
+          createdAtMs,
           lastActiveAtMs,
-          revokedAtMs: null,
-          isCurrent: d.id === currentSid,
-        });
-      }
-      sessions.sort((a, b) => b.lastActiveAtMs - a.lastActiveAtMs);
+          revokedAtMs,
+          isNewDevice: Boolean(data.isNewDevice),
+        };
+      });
+
+      const { activeSessions, loginHistory } = partitionSessionsAndHistory({
+        records: rawRecords,
+        currentSessionId: currentSid,
+        nowMs,
+        merchantIdleTimeoutHours: sec.merchantIdleTimeoutHours,
+        adminIdleTimeoutHours: sec.adminIdleTimeoutHours,
+        maxHistory: 40,
+      });
+
       res.json({
         ok: true,
-        sessions,
+        sessions: activeSessions,
+        loginHistory,
         idleTimeoutHours: {
           merchant: sec.merchantIdleTimeoutHours,
           admin: sec.adminIdleTimeoutHours,
@@ -1011,6 +1192,7 @@ export function registerPrompt11Routes(params: {
       }
       const data = snap.data();
       if (typeof data.revokedAtMs === 'number' && data.revokedAtMs > 0) {
+        invalidateSessionStatusCache(sid);
         res.json({ ok: true, revoked: true, idleExpired: false });
         return;
       }
@@ -1022,6 +1204,7 @@ export function registerPrompt11Routes(params: {
       const lastActiveAtMs = Number(data.lastActiveAtMs || data.createdAtMs || nowMs);
       if (isSessionIdleExpired(lastActiveAtMs, idleHours, nowMs)) {
         await updateDoc(ref, { revokedAtMs: nowMs, updatedAt: serverTimestamp() });
+        invalidateSessionStatusCache(sid);
         res.json({ ok: true, revoked: true, idleExpired: true });
         return;
       }
@@ -1059,9 +1242,49 @@ export function registerPrompt11Routes(params: {
         revokedAtMs: Date.now(),
         updatedAt: serverTimestamp(),
       });
+      invalidateSessionStatusCache(targetSessionId);
       res.json({ ok: true, message: 'নির্বাচিত ডিভাইসের সেশন বাতিল করা হয়েছে।' });
     } catch {
       res.status(500).json({ ok: false, message: 'সেশন বাতিল করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/auth/sessions/revoke-others', async (req: Request, res: Response) => {
+    const fbUser = await lookupFirebaseTokenUser(firebaseConfig, extractBearer(req));
+    if (!fbUser) {
+      res.status(401).json({ ok: false, errorCode: 'UNAUTHORIZED', message: 'লগইন প্রয়োজন।' });
+      return;
+    }
+    try {
+      const { db } = await getBackendService();
+      const keepSessionId = extractSessionId(req);
+      const nowMs = Date.now();
+      const snap = await getDocs(
+        query(collection(db, 'userSessions'), where('uid', '==', fbUser.uid), limit(60))
+      );
+      let revokedCount = 0;
+      for (const d of snap.docs) {
+        if (keepSessionId && d.id === keepSessionId) continue;
+        if (!d.data().revokedAtMs) {
+          await updateDoc(d.ref, { revokedAtMs: nowMs, updatedAt: serverTimestamp() });
+          invalidateSessionStatusCache(d.id);
+          revokedCount += 1;
+        }
+      }
+      res.json({
+        ok: true,
+        revokedCount,
+        message:
+          revokedCount > 0
+            ? `অন্যান্য ${revokedCount}টি ডিভাইসের সেশন বাতিল করা হয়েছে। এই ট্যাব চালু রয়েছে।`
+            : 'অন্য কোনো সক্রিয় ডিভাইস পাওয়া যায়নি। এই ট্যাব চালু রয়েছে।',
+        messageEn:
+          revokedCount > 0
+            ? `Signed out ${revokedCount} other device session(s). This tab remains signed in.`
+            : 'No other active device sessions found. This tab remains signed in.',
+      });
+    } catch {
+      res.status(500).json({ ok: false, message: 'অন্যান্য ডিভাইসের সেশন বাতিল করা যায়নি।' });
     }
   });
 
@@ -1083,6 +1306,7 @@ export function registerPrompt11Routes(params: {
         if (d.id === keepSessionId) continue;
         if (!d.data().revokedAtMs) {
           await updateDoc(d.ref, { revokedAtMs: nowMs, updatedAt: serverTimestamp() });
+          invalidateSessionStatusCache(d.id);
           revokedOthers += 1;
         }
       }
@@ -2867,9 +3091,10 @@ export function registerPrompt11Routes(params: {
       const payData = payDataRaw ?? {};
       const payverifyConfiguredAndVerified = Boolean(
         payData.baseUrl &&
+          payData.storeIdMasked &&
           payData.storeKeyMasked &&
           payData.webhookSecretMasked &&
-          (payData.lastTestOk === true || payData.lastTestVerifiedAt || payData.lastWebhookAt)
+          payData.lastTestOk === true
       );
 
       const gatewayPairedAndOnline = devicesSnap.docs

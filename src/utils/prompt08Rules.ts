@@ -945,10 +945,24 @@ export const SUPPORT_CATEGORY_LABELS_BN: Record<SupportTicketCategory, string> =
   other: 'অন্যান্য',
 };
 
+export const SUPPORT_CATEGORY_LABELS_EN: Record<SupportTicketCategory, string> = {
+  payment: 'Payment',
+  delivery: 'Delivery',
+  api: 'API & Webhooks',
+  account: 'Account',
+  other: 'Other',
+};
+
 export const SUPPORT_STATUS_LABELS_BN: Record<SupportTicketStatus, string> = {
   open: 'খোলা',
   replied: 'উত্তর দেওয়া হয়েছে',
   closed: 'বন্ধ',
+};
+
+export const SUPPORT_STATUS_LABELS_EN: Record<SupportTicketStatus, string> = {
+  open: 'Open',
+  replied: 'Replied',
+  closed: 'Closed',
 };
 
 export function canReopenClosedTicket(

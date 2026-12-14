@@ -19,19 +19,24 @@ import {
 import {
   AUTH_FLOW_TIMEOUT_MS,
   AuthTimeoutError,
+  buildFallbackMerchantProfile,
   evaluateAccountLinkState,
   evaluatePasswordStrength,
   isValidEmailAddress,
+  normalizeUserProfileData,
   validateAdminAuthForm,
   validateLinkPasswordForm,
   validateMerchantAuthForm,
   validateOptionalBdPhone,
+  verifyMerchantSessionWithResilience,
   withAuthTimeout,
 } from './authFormRules';
 import {
   evaluateServerAdminEligibility,
+  isPlatformMainHostname,
   isValidPublicContactValue,
   resolvePortalFromLocation,
+  shouldBlockOnTenantContext,
 } from './portalRules';
 import { evaluateLoginLockout, normalizePublicStatusPayload } from './prompt11Rules';
 import { DOCS_API_VERSION, DOCS_LAST_UPDATED_ISO, SENDX_API_ENDPOINTS } from './prompt12Rules';
@@ -457,6 +462,121 @@ test('withAuthTimeout enforces 15s cap and surfaces localized Bangla/English tim
   );
 });
 
+test('shouldBlockOnTenantContext never blocks main platform hostnames without a tenant slug', () => {
+  assert.equal(isPlatformMainHostname('sendxbd.web.app'), true);
+  assert.equal(isPlatformMainHostname('sendxbd.firebaseapp.com'), true);
+  assert.equal(isPlatformMainHostname('localhost:3000'), true);
+  assert.equal(isPlatformMainHostname('sms.myshop.com'), false);
 
+  assert.equal(shouldBlockOnTenantContext('sendxbd.web.app', null), false);
+  assert.equal(shouldBlockOnTenantContext('localhost', null), false);
+  assert.equal(shouldBlockOnTenantContext('sendxbd.web.app', 'acme'), true);
+  assert.equal(shouldBlockOnTenantContext('sms.myshop.com', null), true);
+});
 
+test('normalizeUserProfileData and buildFallbackMerchantProfile safely hydrate legacy or missing profiles', () => {
+  const normalized = normalizeUserProfileData(
+    'uid_123',
+    { name: 'Rafi', smsBalance: 'invalid' as unknown as number },
+    { email: 'Rafi@Shop.com', displayName: 'Rafi Display' }
+  );
+  assert.equal(normalized.uid, 'uid_123');
+  assert.equal(normalized.email, 'rafi@shop.com');
+  assert.equal(normalized.name, 'Rafi');
+  assert.equal(normalized.role, 'customer');
+  assert.equal(normalized.isActive, true);
+  assert.equal(normalized.smsBalance, 0);
+  assert.equal(normalized.totalCreditsGiven, 0);
 
+  const fallback = buildFallbackMerchantProfile({
+    uid: 'uid_456',
+    email: 'test@gmail.com',
+    displayName: null,
+  });
+  assert.equal(fallback.uid, 'uid_456');
+  assert.equal(fallback.name, 'test');
+  assert.equal(fallback.role, 'customer');
+  assert.equal(fallback.isActive, true);
+});
+
+test('verifyMerchantSessionWithResilience handles bootstrap errors, stale session IDs, reload, and rejections cleanly', async () => {
+  // 1. Bootstrap fails with permission-denied, Worker returns merchantAllowed: true -> enters dashboard
+  let bootstrapWarned = false;
+  const resAfterBootstrapFail = await verifyMerchantSessionWithResilience({
+    bootstrapProfile: async () => {
+      const err = new Error('Missing or insufficient permissions.') as Error & { code?: string };
+      err.code = 'permission-denied';
+      throw err;
+    },
+    fetchPortalSession: async () => ({
+      merchantAllowed: true,
+      sessionRevoked: false,
+      sessionIdleExpired: false,
+    }),
+    getStoredSessionId: () => '',
+    clearStoredSessionId: () => {},
+    hasFreshAuthIntent: true,
+    onBootstrapWarning: () => {
+      bootstrapWarned = true;
+    },
+  });
+  assert.equal(bootstrapWarned, true);
+  assert.equal(resAfterBootstrapFail.status, 'verified');
+  assert.equal(resAfterBootstrapFail.profile, null);
+
+  // 2. Stale sendx_session_id causes first portal-session to return sessionRevoked -> clears & retries once -> verified
+  let storedSid = 'old_revoked_sid_12345';
+  let portalCalls = 0;
+  const resStaleSessionRecovered = await verifyMerchantSessionWithResilience({
+    bootstrapProfile: async () => ({ uid: 'u1', email: 'test@gmail.com' }),
+    fetchPortalSession: async () => {
+      portalCalls += 1;
+      if (portalCalls === 1 && storedSid) {
+        return { merchantAllowed: true, sessionRevoked: true, sessionIdleExpired: false };
+      }
+      return { merchantAllowed: true, sessionRevoked: false, sessionIdleExpired: false };
+    },
+    getStoredSessionId: () => storedSid,
+    clearStoredSessionId: () => {
+      storedSid = '';
+    },
+    hasFreshAuthIntent: true,
+  });
+  assert.equal(portalCalls, 2);
+  assert.equal(storedSid, '');
+  assert.equal(resStaleSessionRecovered.status, 'verified');
+
+  // 3. Reload on dashboard (hasFreshAuthIntent: false) with valid session -> verified with profile
+  const resReload = await verifyMerchantSessionWithResilience({
+    bootstrapProfile: async () => ({ uid: 'u1', email: 'test@gmail.com' }),
+    fetchPortalSession: async () => ({
+      merchantAllowed: true,
+      sessionRevoked: false,
+      sessionIdleExpired: false,
+    }),
+    getStoredSessionId: () => 'active_sid_12345',
+    clearStoredSessionId: () => {},
+    hasFreshAuthIntent: false,
+  });
+  assert.equal(resReload.status, 'verified');
+  assert.deepEqual(resReload.profile, { uid: 'u1', email: 'test@gmail.com' });
+
+  // 4. Disabled merchant account -> rejected with exact Bangla & English reason (never silent)
+  const resDenied = await verifyMerchantSessionWithResilience({
+    bootstrapProfile: async () => ({ uid: 'u2', email: 'disabled@shop.com' }),
+    fetchPortalSession: async () => ({
+      merchantAllowed: false,
+      sessionRevoked: false,
+      sessionIdleExpired: false,
+      merchantRejectedReasonBn: 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে।',
+      merchantRejectedReasonEn: 'Your account has been disabled.',
+    }),
+    getStoredSessionId: () => '',
+    clearStoredSessionId: () => {},
+    hasFreshAuthIntent: true,
+  });
+  assert.equal(resDenied.status, 'rejected');
+  assert.equal(resDenied.rejectionKind, 'merchant_denied');
+  assert.equal(resDenied.messageBn, 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে।');
+  assert.equal(resDenied.messageEn, 'Your account has been disabled.');
+});

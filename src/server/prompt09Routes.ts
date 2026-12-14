@@ -2414,7 +2414,7 @@ export function registerPrompt09Routes(params: {
   });
 
   // ---------------------------------------------------------------------------
-  // 7. GATEWAY PHONE PAUSE / DISCONNECT / ALERT DISMISS (RBAC + Audited)
+  // 7. GATEWAY PHONE PAUSE / RESUME / DISCONNECT / BLOCK / ALERT DISMISS (RBAC + Audited)
   // ---------------------------------------------------------------------------
   app.post('/api/admin/gateway/:deviceUid/pause', async (req, res) => {
     const actor = await authGate(req, res, { permission: 'remotePhoneCommands' });
@@ -2447,26 +2447,58 @@ export function registerPrompt09Routes(params: {
         });
         return;
       }
-      await updateDoc(ref, { paused, updatedAt: serverTimestamp() });
+
+      const isBlocked = d.status === 'blocked' || d.blocked === true;
+      if (isBlocked) {
+        res.status(400).json({
+          ok: false,
+          errorCode: 'DEVICE_BLOCKED',
+          message: 'এই ফোনটি ব্লক করা আছে। চালু করার আগে আনব্লক করুন।',
+        });
+        return;
+      }
+
+      if (paused) {
+        // Temporary pause: keep phone active/paired without disconnecting
+        const nextStatus = d.status === 'disconnected' ? 'disconnected' : 'active';
+        await updateDoc(ref, {
+          status: nextStatus,
+          paused: true,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        // Resume: also reactivate previously disconnected phone so it reconnects automatically without new QR
+        await updateDoc(ref, {
+          status: 'active',
+          paused: false,
+          remotePaused: false,
+          updatedAt: serverTimestamp(),
+        });
+      }
 
       await writeAdminAudit(db, {
         tenantId: actor.tenantId,
         category: 'gateway',
         action: paused ? 'gateway_paused' : 'gateway_resumed',
-        detailBn: `${String(d.deviceName || 'গেটওয়ে ফোন')} ${paused ? 'বিরতিতে রাখা হয়েছে' : 'পুনরায় চালু করা হয়েছে'}।`,
+        detailBn: `${String(d.deviceName || 'গেটওয়ে ফোন')} ${paused ? 'সাময়িকভাবে বন্ধ করা হয়েছে' : 'আবার চালু করা হয়েছে'}।`,
         targetId: deviceUid,
         targetLabel: String(d.deviceName || deviceUid),
-        beforeValue: d.paused ? 'বিরতি' : 'সক্রিয়',
-        afterValue: paused ? 'বিরতি' : 'সক্রিয়',
+        beforeValue: d.status === 'disconnected' ? 'বিচ্ছিন্ন' : d.paused ? 'সাময়িক বন্ধ' : 'চালু',
+        afterValue: paused ? 'সাময়িক বন্ধ' : 'চালু',
         actorRole: actor.isOwner ? 'owner' : 'staff',
         adminUid: actor.uid,
         adminName: actor.name,
         adminEmail: actor.email,
       });
 
-      res.json({ ok: true, paused, message: paused ? 'গেটওয়ে বিরতিতে রাখা হয়েছে।' : 'গেটওয়ে পুনরায় চালু করা হয়েছে।' });
+      res.json({
+        ok: true,
+        paused,
+        status: paused ? (d.status === 'disconnected' ? 'disconnected' : 'active') : 'active',
+        message: paused ? 'ফোন সাময়িকভাবে বন্ধ করা হয়েছে।' : 'ফোন আবার চালু করা হয়েছে',
+      });
     } catch {
-      res.status(500).json({ ok: false, errorCode: 'PAUSE_FAILED', message: 'আপডেট করা যায়নি।' });
+      res.status(500).json({ ok: false, errorCode: 'PAUSE_FAILED', message: 'ফোনের অবস্থা আপডেট করা যায়নি।' });
     }
   });
 
@@ -2510,7 +2542,7 @@ export function registerPrompt09Routes(params: {
         tenantId: actor.tenantId,
         category: 'gateway',
         action: 'gateway_disconnected',
-        detailBn: `${String(d.deviceName || 'গেটওয়ে ফোন')} বিচ্ছিন্ন করা হয়েছে।`,
+        detailBn: `${String(d.deviceName || 'গেটওয়ে ফোন')} স্থায়ীভাবে বিচ্ছিন্ন করা হয়েছে।`,
         targetId: deviceUid,
         targetLabel: String(d.deviceName || deviceUid),
         actorRole: actor.isOwner ? 'owner' : 'staff',
@@ -2519,9 +2551,101 @@ export function registerPrompt09Routes(params: {
         adminEmail: actor.email,
       });
 
-      res.json({ ok: true, message: 'গেটওয়ে ফোন বিচ্ছিন্ন করা হয়েছে।' });
+      res.json({
+        ok: true,
+        status: 'disconnected',
+        message: 'ফোন স্থায়ীভাবে বিচ্ছিন্ন করা হয়েছে। পুনরায় যুক্ত করতে নতুন QR স্ক্যান করতে হবে।',
+      });
     } catch {
-      res.status(500).json({ ok: false, errorCode: 'DISCONNECT_FAILED', message: 'বিচ্ছিন্ন করা যায়নি।' });
+      res.status(500).json({ ok: false, errorCode: 'DISCONNECT_FAILED', message: 'ফোন বিচ্ছিন্ন করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/admin/gateway/:deviceUid/block', async (req, res) => {
+    const actor = await authGate(req, res, { permission: 'pairDisconnectPhone' });
+    if (!actor) return;
+
+    const deviceUid = String(req.params.deviceUid || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(deviceUid)) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_ID', message: 'সঠিক ডিভাইস ID নয়।' });
+      return;
+    }
+    if (typeof req.body?.blocked !== 'boolean') {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_PAYLOAD', message: 'সঠিক ব্লক নির্দেশনা প্রদান করুন।' });
+      return;
+    }
+    const blocked = req.body.blocked;
+
+    try {
+      const { db } = await getBackendService();
+      const ref = doc(db, 'gatewayDevices', deviceUid);
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'গেটওয়ে ফোন পাওয়া যায়নি।' });
+        return;
+      }
+
+      const d = snap.data();
+      if (!evaluateTenantBoundary(actor.tenantId, d.tenantId).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `gatewayDevices/${deviceUid}`,
+          targetTenantId: normalizeTenantId(d.tenantId),
+        });
+        return;
+      }
+
+      if (blocked) {
+        await updateDoc(ref, {
+          status: 'blocked',
+          blocked: true,
+          blockedAt: serverTimestamp(),
+          paused: true,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(ref, {
+          status: 'disconnected',
+          blocked: false,
+          blockedAt: null,
+          paused: false,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
+        category: 'gateway',
+        action: blocked ? 'gateway_blocked' : 'gateway_unblocked',
+        detailBn: blocked
+          ? `${String(d.deviceName || 'গেটওয়ে ফোন')} ব্লক ও বিচ্ছিন্ন করা হয়েছে।`
+          : `${String(d.deviceName || 'গেটওয়ে ফোন')} আনব্লক করা হয়েছে (পুনরায় QR দিয়ে পেয়ার করা যাবে)।`,
+        targetId: deviceUid,
+        targetLabel: String(d.deviceName || deviceUid),
+        beforeValue: d.status === 'blocked' || d.blocked ? 'ব্লক করা' : String(d.status || 'active'),
+        afterValue: blocked ? 'ব্লক করা' : 'আনব্লক (বিচ্ছিন্ন)',
+        actorRole: actor.isOwner ? 'owner' : 'staff',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
+      });
+
+      res.json({
+        ok: true,
+        blocked,
+        status: blocked ? 'blocked' : 'disconnected',
+        message: blocked
+          ? 'ফোন ব্লক করা হয়েছে। আনব্লক না করা পর্যন্ত এটি আর সংযোগ করতে পারবে না।'
+          : 'ফোন আনব্লক করা হয়েছে। এখন নতুন QR দিয়ে পুনরায় যুক্ত করা যাবে।',
+      });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'BLOCK_FAILED',
+        message: blocked ? 'ফোন ব্লক করা যায়নি।' : 'ফোন আনব্লক করা যায়নি।',
+      });
     }
   });
 

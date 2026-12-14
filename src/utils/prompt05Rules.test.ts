@@ -11,6 +11,8 @@ import {
   exportLedgerToCsv,
   exportMessagesToCsv,
   formatDhakaDateTimeBn,
+  formatDhakaDateTimeEn,
+  getCampaignStatusLabelEn,
   normalizeContactPhone,
   parseContactsCsv,
   parseDhakaDateTimeToUtcMs,
@@ -55,7 +57,10 @@ test('CSV import parser handles valid, duplicate-in-account, duplicate-in-file, 
   assert.equal(preview.duplicateRows.length, 2);
   assert.equal(preview.invalidRows.length, 2);
   assert.match(preview.duplicateRows[0].reasonBn, /করিম/);
+  assert.match(preview.duplicateRows[0].reasonEn || '', /Already saved in account/);
   assert.match(preview.duplicateRows[1].reasonBn, /সালমা/);
+  assert.match(preview.duplicateRows[1].reasonEn || '', /Duplicate/);
+  assert.ok(preview.invalidRows.every((r) => Boolean(r.reasonEn && r.reasonEn.length > 0)));
 });
 
 test('CSV export neutralizes formula injection and contains zero secrets', () => {
@@ -180,6 +185,9 @@ test('Asia/Dhaka UTC+6 schedule parser & campaign progress transition work clean
   assert.ok(utcMs !== null);
   assert.equal(new Date(utcMs!).toISOString(), '2026-12-20T08:30:00.000Z');
   assert.match(formatDhakaDateTimeBn(utcMs), /বাংলাদেশ সময়/);
+  assert.match(formatDhakaDateTimeEn(utcMs), /Bangladesh Time/);
+  assert.equal(getCampaignStatusLabelEn('scheduled'), 'Scheduled');
+  assert.equal(getCampaignStatusLabelEn('completed'), 'Completed');
 
   const tooSoon = validateScheduleFutureMs(1_000_000, 1_000_000);
   assert.equal(tooSoon.valid, false);

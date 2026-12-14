@@ -5,12 +5,26 @@ import {
   linkWithPopup,
   reauthenticateWithCredential,
   reauthenticateWithPopup,
+  unlink,
   updatePassword,
+  verifyBeforeUpdateEmail,
 } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
 import QRCode from 'qrcode';
-import { auth, db } from '../lib/firebase';
+import {
+  getActiveAuthPortal,
+  getPortalAuth,
+  getPortalDb,
+  type AuthPortalScope,
+} from '../lib/firebase';
+import { getPortalSessionStorageKey } from '../utils/sessionIsolationRules';
 import { evaluateAccountLinkState, type LinkedProviderState } from '../utils/authFormRules';
+import {
+  canUnlinkGoogleProvider,
+  isSameEmailCaseInsensitive,
+  validateEmailChangeInput,
+} from '../utils/checkoutRecoveryRules';
+import { checkEmailChangeAvailableApi, syncAccountProvidersApi } from './featureService';
 import type {
   AdminHealthPayload,
   DataDeletionRequestRecord,
@@ -59,39 +73,46 @@ export class LoginLockoutError extends Error {
   }
 }
 
-const SESSION_ID_KEY = 'sendx_session_id';
-
-export function getStoredSessionId(): string {
+/**
+ * Per-portal, per-tab session ID stored STRICTLY in window.sessionStorage
+ * (never localStorage) so different tabs and different portals (/login vs /admin)
+ * never share or overwrite each other's x-sendx-session header.
+ */
+export function getStoredSessionId(portal?: AuthPortalScope): string {
   try {
-    return localStorage.getItem(SESSION_ID_KEY) || sessionStorage.getItem(SESSION_ID_KEY) || '';
+    const key = getPortalSessionStorageKey(portal ?? getActiveAuthPortal());
+    return sessionStorage.getItem(key) || '';
   } catch {
     return '';
   }
 }
 
-export function setStoredSessionId(id: string) {
+export function setStoredSessionId(id: string, portal?: AuthPortalScope) {
   try {
+    const key = getPortalSessionStorageKey(portal ?? getActiveAuthPortal());
     if (id) {
-      localStorage.setItem(SESSION_ID_KEY, id);
-      sessionStorage.setItem(SESSION_ID_KEY, id);
+      sessionStorage.setItem(key, id);
     } else {
-      localStorage.removeItem(SESSION_ID_KEY);
-      sessionStorage.removeItem(SESSION_ID_KEY);
+      sessionStorage.removeItem(key);
     }
   } catch {
     // ignore storage errors
   }
 }
 
-async function getAuthHeaders(includeJson: boolean = true): Promise<Record<string, string>> {
-  const user = auth.currentUser;
+async function getAuthHeaders(
+  includeJson: boolean = true,
+  portal?: AuthPortalScope
+): Promise<Record<string, string>> {
+  const activePortal = portal ?? getActiveAuthPortal();
+  const user = getPortalAuth(activePortal).currentUser;
   if (!user) throw new Error('লগইন সেশন পাওয়া যায়নি।');
   const token = await user.getIdToken();
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
     ...getTenantRequestHeaders(),
   };
-  const sid = getStoredSessionId();
+  const sid = getStoredSessionId(activePortal);
   if (sid) headers['x-sendx-session'] = sid;
   if (includeJson) headers['Content-Type'] = 'application/json';
   return headers;
@@ -143,9 +164,10 @@ export function subscribeMaintenanceSettings(
   onChange: (settings: MaintenanceSettings) => void,
   tenantId: string | null = null
 ): () => void {
+  const portalDb = getPortalDb();
   const ref = tenantId
-    ? doc(db, 'tenantSettings', `${tenantId}_maintenance`)
-    : doc(db, 'settings', 'maintenance');
+    ? doc(portalDb, 'tenantSettings', `${tenantId}_maintenance`)
+    : doc(portalDb, 'settings', 'maintenance');
   return onSnapshot(
     ref,
     (snap) => {
@@ -291,10 +313,11 @@ export async function recordLoginSuccessApi(portal: 'merchant' | 'admin'): Promi
   sessionId: string;
   previousFailedCount: number;
   totpRequired: boolean;
+  isNewDevice: boolean;
   noticeBn: string | null;
   noticeEn: string | null;
 }> {
-  const headers = await getAuthHeaders(true);
+  const headers = await getAuthHeaders(true, portal);
   const res = await apiFetch('/api/auth/login-record', {
     method: 'POST',
     headers,
@@ -305,48 +328,64 @@ export async function recordLoginSuccessApi(portal: 'merchant' | 'admin'): Promi
     sessionId?: string;
     previousFailedCount?: number;
     totpRequired?: boolean;
+    isNewDevice?: boolean;
     noticeBn?: string | null;
     noticeEn?: string | null;
   };
-  if (data.sessionId) {
-    setStoredSessionId(data.sessionId);
+  if (res.ok && data.sessionId) {
+    setStoredSessionId(data.sessionId, portal);
   }
   return {
-    sessionId: data.sessionId ?? getStoredSessionId(),
+    sessionId: res.ok && data.sessionId ? data.sessionId : getStoredSessionId(portal),
     previousFailedCount: Number(data.previousFailedCount || 0),
     totpRequired: Boolean(data.totpRequired),
+    isNewDevice: Boolean(data.isNewDevice),
     noticeBn: data.noticeBn ?? null,
     noticeEn: data.noticeEn ?? null,
   };
 }
 
 // =============================================================================
-// Active Sessions & In-App Password Change
+// Active Sessions, Login History & In-App Password Change
 // =============================================================================
 
-export async function fetchActiveSessionsApi(): Promise<{
+export async function fetchActiveSessionsApi(portal?: AuthPortalScope): Promise<{
   sessions: UserSessionRecord[];
+  loginHistory: UserSessionRecord[];
   idleTimeoutHours: { merchant: number; admin: number };
 }> {
-  const headers = await getAuthHeaders(false);
+  const headers = await getAuthHeaders(false, portal);
   const res = await apiFetch('/api/auth/sessions', { method: 'GET', headers });
   const data = (await res.json()) as {
     ok?: boolean;
     sessions?: UserSessionRecord[];
+    loginHistory?: UserSessionRecord[];
     idleTimeoutHours?: { merchant: number; admin: number };
     message?: string;
   };
   if (!res.ok || !data.ok) {
     throw new Error(data.message || 'সক্রিয় সেশন লোড করা যায়নি।');
   }
+  const sessions = data.sessions ?? [];
+  const loginHistory =
+    Array.isArray(data.loginHistory) && data.loginHistory.length > 0
+      ? data.loginHistory
+      : sessions.map((s) => ({
+          ...s,
+          status: s.status ?? (s.revokedAtMs ? 'revoked' : 'active'),
+        }));
   return {
-    sessions: data.sessions ?? [],
+    sessions,
+    loginHistory,
     idleTimeoutHours: data.idleTimeoutHours ?? { merchant: 168, admin: 24 },
   };
 }
 
-export async function revokeSessionApi(sessionId: string): Promise<string> {
-  const headers = await getAuthHeaders(true);
+export async function revokeSessionApi(
+  sessionId: string,
+  portal?: AuthPortalScope
+): Promise<string> {
+  const headers = await getAuthHeaders(true, portal);
   const res = await apiFetch('/api/auth/sessions/revoke', {
     method: 'POST',
     headers,
@@ -359,14 +398,45 @@ export async function revokeSessionApi(sessionId: string): Promise<string> {
   return data.message || 'সেশন বাতিল করা হয়েছে।';
 }
 
-export async function heartbeatSessionApi(): Promise<{ revoked: boolean; idleExpired: boolean }> {
+export async function revokeOtherSessionsApi(portal?: AuthPortalScope): Promise<{
+  revokedCount: number;
+  message: string;
+}> {
+  const activePortal = portal ?? getActiveAuthPortal();
+  const headers = await getAuthHeaders(true, activePortal);
+  const res = await apiFetch('/api/auth/sessions/revoke-others', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ portal: activePortal }),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    revokedCount?: number;
+    message?: string;
+    messageEn?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'অন্যান্য ডিভাইসের সেশন বাতিল করা যায়নি।');
+  }
+  return {
+    revokedCount: Number(data.revokedCount || 0),
+    message: data.message || 'অন্যান্য সব ডিভাইস থেকে লগআউট করা হয়েছে। এই ট্যাব চালু রয়েছে।',
+  };
+}
+
+export async function heartbeatSessionApi(
+  portal?: AuthPortalScope
+): Promise<{ revoked: boolean; idleExpired: boolean }> {
   try {
-    const headers = await getAuthHeaders(true);
+    const headers = await getAuthHeaders(true, portal);
     const res = await apiFetch('/api/auth/sessions/heartbeat', {
       method: 'POST',
       headers,
       body: JSON.stringify({}),
     });
+    if (!res.ok) {
+      return { revoked: false, idleExpired: false };
+    }
     const data = (await res.json()) as { revoked?: boolean; idleExpired?: boolean };
     return {
       revoked: Boolean(data.revoked),
@@ -379,9 +449,11 @@ export async function heartbeatSessionApi(): Promise<{ revoked: boolean; idleExp
 
 export async function changePasswordAndRevokeOthers(
   currentPassword: string,
-  newPassword: string
+  newPassword: string,
+  portal?: AuthPortalScope
 ): Promise<string> {
-  const user = auth.currentUser;
+  const activePortal = portal ?? getActiveAuthPortal();
+  const user = getPortalAuth(activePortal).currentUser;
   if (!user || !user.email) {
     throw new Error('লগইন সেশন পাওয়া যায়নি।');
   }
@@ -394,7 +466,7 @@ export async function changePasswordAndRevokeOthers(
   await user.getIdToken(true);
 
   try {
-    const headers = await getAuthHeaders(true);
+    const headers = await getAuthHeaders(true, activePortal);
     const res = await apiFetch('/api/auth/password-changed', {
       method: 'POST',
       headers,
@@ -410,22 +482,33 @@ export async function changePasswordAndRevokeOthers(
   return 'পাসওয়ার্ড পরিবর্তন হয়েছে এবং অন্যান্য সব ডিভাইস থেকে লগআউট করা হয়েছে।';
 }
 
-export function getLinkedAuthProviders(): LinkedProviderState {
-  const user = auth.currentUser;
+export interface ExtendedLinkedProviderState extends LinkedProviderState {
+  googleEmail: string | null;
+}
+
+export function getLinkedAuthProviders(portal?: AuthPortalScope): ExtendedLinkedProviderState {
+  const user = getPortalAuth(portal).currentUser;
   if (!user) {
-    return evaluateAccountLinkState([]);
+    return { ...evaluateAccountLinkState([]), googleEmail: null };
   }
-  const ids = (user.providerData || []).map((p) => p?.providerId || '');
-  return evaluateAccountLinkState(ids);
+  const providerData = user.providerData || [];
+  const ids = providerData.map((p) => p?.providerId || '');
+  const googleInfo = providerData.find((p) => p?.providerId === 'google.com');
+  return {
+    ...evaluateAccountLinkState(ids),
+    googleEmail: googleInfo?.email ? googleInfo.email.trim().toLowerCase() : null,
+  };
 }
 
 export async function linkPasswordToCurrentUser(
   newPassword: string,
-  language?: 'bn' | 'en'
+  language?: 'bn' | 'en',
+  portal?: AuthPortalScope
 ): Promise<string> {
   const lang = language ?? getActiveUiLanguage();
   const isEn = lang === 'en';
-  const user = auth.currentUser;
+  const activePortal = portal ?? getActiveAuthPortal();
+  const user = getPortalAuth(activePortal).currentUser;
   if (!user || !user.email) {
     throw new Error(isEn ? 'Active sign-in session not found.' : 'লগইন সেশন পাওয়া যায়নি।');
   }
@@ -437,7 +520,7 @@ export async function linkPasswordToCurrentUser(
     );
   }
 
-  const state = getLinkedAuthProviders();
+  const state = getLinkedAuthProviders(activePortal);
   if (state.hasPassword) {
     throw new Error(
       isEn
@@ -487,21 +570,26 @@ export async function linkPasswordToCurrentUser(
 
   await user.reload();
   await user.getIdToken(true);
+  await syncAccountProvidersApi(activePortal).catch(() => {});
 
   return isEn
     ? 'Password linked! Both Email/Password and Continue with Google will now open this exact same account.'
     : 'পাসওয়ার্ড যুক্ত হয়েছে! এখন থেকে ইমেইল+পাসওয়ার্ড অথবা একই Gmail দিয়ে Continue with Google — যেভাবেই লগইন করুন, একই অ্যাকাউন্ট খুলবে।';
 }
 
-export async function linkGoogleToCurrentUser(language?: 'bn' | 'en'): Promise<string> {
+export async function linkGoogleToCurrentUser(
+  language?: 'bn' | 'en',
+  portal?: AuthPortalScope
+): Promise<string> {
   const lang = language ?? getActiveUiLanguage();
   const isEn = lang === 'en';
-  const user = auth.currentUser;
+  const activePortal = portal ?? getActiveAuthPortal();
+  const user = getPortalAuth(activePortal).currentUser;
   if (!user || !user.email) {
     throw new Error(isEn ? 'Active sign-in session not found.' : 'লগইন সেশন পাওয়া যায়নি।');
   }
 
-  const state = getLinkedAuthProviders();
+  const state = getLinkedAuthProviders(activePortal);
   if (state.hasGoogle) {
     return isEn
       ? 'Google sign-in is already linked to this account.'
@@ -515,8 +603,25 @@ export async function linkGoogleToCurrentUser(language?: 'bn' | 'en'): Promise<s
   });
 
   try {
-    await linkWithPopup(user, provider);
+    const linkRes = await linkWithPopup(user, provider);
+    const linkedGoogleInfo = (linkRes.user.providerData || []).find(
+      (p) => p?.providerId === 'google.com'
+    );
+    const linkedGoogleEmail = linkedGoogleInfo?.email || '';
+    if (linkedGoogleEmail && !isSameEmailCaseInsensitive(linkedGoogleEmail, user.email)) {
+      // Strictly reject linking a different Gmail address; roll back immediately
+      await unlink(linkRes.user, 'google.com').catch(() => {});
+      await user.reload().catch(() => {});
+      throw new Error(
+        isEn
+          ? `Google email (${linkedGoogleEmail}) does not match your account email (${user.email}). Please select the same email.`
+          : `নির্বাচিত Google ইমেইল (${linkedGoogleEmail}) আপনার অ্যাকাউন্টের ইমেইল (${user.email})-এর সাথে মেলেনি। অনুগ্রহ করে একই ইমেইল নির্বাচন করুন।`
+      );
+    }
   } catch (err) {
+    if (err instanceof Error && !('code' in err)) {
+      throw err;
+    }
     const code =
       typeof err === 'object' && err && 'code' in err
         ? String((err as { code?: unknown }).code)
@@ -556,22 +661,153 @@ export async function linkGoogleToCurrentUser(language?: 'bn' | 'en'): Promise<s
 
   await user.reload();
   await user.getIdToken(true);
+  await syncAccountProvidersApi(activePortal).catch(() => {});
 
   return isEn
     ? 'Google linked! Both Email/Password and Continue with Google will now open this exact same account.'
     : 'Google যুক্ত হয়েছে! এখন থেকে ইমেইল+পাসওয়ার্ড অথবা একই Gmail দিয়ে Continue with Google — যেভাবেই লগইন করুন, একই অ্যাকাউন্ট খুলবে।';
 }
 
+export async function unlinkGoogleFromCurrentUser(
+  language?: 'bn' | 'en',
+  portal?: AuthPortalScope
+): Promise<string> {
+  const lang = language ?? getActiveUiLanguage();
+  const isEn = lang === 'en';
+  const activePortal = portal ?? getActiveAuthPortal();
+  const user = getPortalAuth(activePortal).currentUser;
+  if (!user) {
+    throw new Error(isEn ? 'Active sign-in session not found.' : 'লগইন সেশন পাওয়া যায়নি।');
+  }
+
+  const state = getLinkedAuthProviders(activePortal);
+  const guard = canUnlinkGoogleProvider(state);
+  if (!guard.allowed) {
+    throw new Error(
+      isEn
+        ? 'Set a password first before unlinking Google so you never lose account access.'
+        : guard.reasonBn || 'Google বিচ্ছিন্ন করার আগে অ্যাকাউন্টে পাসওয়ার্ড সেট করুন।'
+    );
+  }
+
+  await unlink(user, 'google.com');
+  await user.reload();
+  await user.getIdToken(true);
+  await syncAccountProvidersApi(activePortal).catch(() => {});
+
+  return isEn
+    ? 'Google account unlinked. You can continue signing in with Email & Password.'
+    : 'Google অ্যাকাউন্ট বিচ্ছিন্ন করা হয়েছে। আপনি ইমেইল ও পাসওয়ার্ড দিয়ে লগইন চালিয়ে যেতে পারবেন।';
+}
+
+export async function initiateEmailChangeForCurrentUser(params: {
+  newEmail: string;
+  currentPassword: string;
+  language?: 'bn' | 'en';
+  portal?: AuthPortalScope;
+}): Promise<{ message: string; pendingEmail: string }> {
+  const lang = params.language ?? getActiveUiLanguage();
+  const isEn = lang === 'en';
+  const activePortal = params.portal ?? getActiveAuthPortal();
+  const user = getPortalAuth(activePortal).currentUser;
+  if (!user || !user.email) {
+    throw new Error(isEn ? 'Active sign-in session not found.' : 'লগইন সেশন পাওয়া যায়নি।');
+  }
+
+  const state = getLinkedAuthProviders(activePortal);
+  const validation = validateEmailChangeInput({
+    currentEmail: user.email,
+    newEmail: params.newEmail,
+    currentPassword: params.currentPassword,
+    hasPassword: state.hasPassword,
+    requirePassword: state.hasPassword,
+  });
+  if (!validation.valid || !validation.normalizedNewEmail) {
+    throw new Error(
+      validation.errorBn || (isEn ? 'Please enter a valid new email.' : 'সঠিক নতুন ইমেইল দিন।')
+    );
+  }
+
+  const normalizedNewEmail = validation.normalizedNewEmail;
+
+  // 1. Check uniqueness & log intent on server
+  await checkEmailChangeAvailableApi(normalizedNewEmail, activePortal);
+
+  // 2. Reauthenticate user before sensitive email transfer
+  try {
+    if (state.hasPassword) {
+      const cred = EmailAuthProvider.credential(user.email, params.currentPassword);
+      await reauthenticateWithCredential(user, cred);
+    } else if (state.hasGoogle) {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ login_hint: user.email, prompt: 'select_account' });
+      await reauthenticateWithPopup(user, provider);
+    }
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+      throw new Error(isEn ? 'Current password is incorrect.' : 'বর্তমান পাসওয়ার্ডটি সঠিক নয়।');
+    }
+    throw new Error(
+      isEn
+        ? 'Re-authentication failed. Please verify your password and try again.'
+        : 'পরিচয় পুনঃযাচাই ব্যর্থ হয়েছে। সঠিক পাসওয়ার্ড দিয়ে আবার চেষ্টা করুন।'
+    );
+  }
+
+  // 3. Send verification link to NEW email — email only switches AFTER user clicks the link
+  try {
+    await verifyBeforeUpdateEmail(user, normalizedNewEmail);
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    if (code === 'auth/email-already-in-use') {
+      throw new Error(
+        isEn
+          ? 'This email is already in use by another account.'
+          : 'এই ইমেইলটি ইতিমধ্যে অন্য একটি অ্যাকাউন্টে ব্যবহৃত হচ্ছে।'
+      );
+    }
+    if (code === 'auth/invalid-email') {
+      throw new Error(isEn ? 'Please enter a valid email address.' : 'সঠিক ইমেইল ঠিকানা লিখুন।');
+    }
+    if (code === 'auth/requires-recent-login') {
+      throw new Error(
+        isEn
+          ? 'Please sign in again and retry changing your email.'
+          : 'নিরাপত্তার জন্য আবার লগইন করে ইমেইল পরিবর্তন চেষ্টা করুন।'
+      );
+    }
+    throw new Error(
+      isEn
+        ? 'Could not send email verification link right now. Please try again.'
+        : 'নতুন ইমেইলে যাচাইকরণ লিংক পাঠানো যায়নি। একটু পর আবার চেষ্টা করুন।'
+    );
+  }
+
+  return {
+    pendingEmail: normalizedNewEmail,
+    message: isEn
+      ? `Verification link sent to ${normalizedNewEmail}. Click the link in your new inbox to complete the transfer — your wallet, plan, and API keys stay untouched.`
+      : `নতুন ইমেইলে (${normalizedNewEmail}) যাচাইকরণ লিংক পাঠানো হয়েছে। লিংকে ক্লিক করলেই ইমেইল পরিবর্তিত হবে — আপনার ব্যালেন্স, প্ল্যান ও API Key একই থাকবে।`,
+  };
+}
+
 // =============================================================================
 // Authenticator-App TOTP 2FA
 // =============================================================================
 
-export async function fetch2faStatusApi(): Promise<{
+export async function fetch2faStatusApi(portal?: AuthPortalScope): Promise<{
   enabled: boolean;
   recoveryCodesRemaining: number;
   enrolledAtIso: string | null;
 }> {
-  const headers = await getAuthHeaders(false);
+  const headers = await getAuthHeaders(false, portal);
   const res = await apiFetch('/api/auth/2fa/status', { method: 'GET', headers });
   const data = (await res.json()) as {
     ok?: boolean;
@@ -586,12 +822,12 @@ export async function fetch2faStatusApi(): Promise<{
   };
 }
 
-export async function start2faSetupApi(): Promise<{
+export async function start2faSetupApi(portal?: AuthPortalScope): Promise<{
   manualKey: string;
   otpauthUri: string;
   qrDataUrl: string;
 }> {
-  const headers = await getAuthHeaders(true);
+  const headers = await getAuthHeaders(true, portal);
   const res = await apiFetch('/api/auth/2fa/setup/start', {
     method: 'POST',
     headers,
@@ -622,11 +858,14 @@ export async function start2faSetupApi(): Promise<{
   };
 }
 
-export async function confirm2faSetupApi(code: string): Promise<{
+export async function confirm2faSetupApi(
+  code: string,
+  portal?: AuthPortalScope
+): Promise<{
   recoveryCodes: string[];
   message: string;
 }> {
-  const headers = await getAuthHeaders(true);
+  const headers = await getAuthHeaders(true, portal);
   const res = await apiFetch('/api/auth/2fa/setup/confirm', {
     method: 'POST',
     headers,
@@ -650,11 +889,11 @@ export async function verify2faCodeApi(
   code: string,
   portal: 'merchant' | 'admin'
 ): Promise<{ sessionId: string; usedRecoveryCode: boolean }> {
-  const headers = await getAuthHeaders(true);
+  const headers = await getAuthHeaders(true, portal);
   const res = await apiFetch('/api/auth/2fa/verify', {
     method: 'POST',
     headers,
-    body: JSON.stringify({ code, portal, sessionId: getStoredSessionId() }),
+    body: JSON.stringify({ code, portal, sessionId: getStoredSessionId(portal) }),
   });
   const data = (await res.json()) as {
     ok?: boolean;
@@ -665,15 +904,15 @@ export async function verify2faCodeApi(
   if (!res.ok || !data.ok) {
     throw new Error(data.message || 'কোডটি সঠিক নয়।');
   }
-  if (data.sessionId) setStoredSessionId(data.sessionId);
+  if (data.sessionId) setStoredSessionId(data.sessionId, portal);
   return {
-    sessionId: data.sessionId ?? getStoredSessionId(),
+    sessionId: data.sessionId ?? getStoredSessionId(portal),
     usedRecoveryCode: Boolean(data.usedRecoveryCode),
   };
 }
 
-export async function disable2faApi(code: string): Promise<string> {
-  const headers = await getAuthHeaders(true);
+export async function disable2faApi(code: string, portal?: AuthPortalScope): Promise<string> {
+  const headers = await getAuthHeaders(true, portal);
   const res = await apiFetch('/api/auth/2fa/disable', {
     method: 'POST',
     headers,

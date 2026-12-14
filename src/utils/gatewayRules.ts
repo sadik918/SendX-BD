@@ -1,8 +1,10 @@
 export const PAIRING_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export const STUCK_JOB_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 export const MAX_STUCK_RETURNS = 2;
-export const DEVICE_ONLINE_WINDOW_MS = 3 * 60 * 1000; // 3 minutes (heartbeat every 60s)
+export const DEVICE_ONLINE_WINDOW_MS = 6 * 60 * 1000; // 6 minutes (matches Worker heartbeat tolerance)
 
+export type GatewayDeviceStatus = 'active' | 'disconnected' | 'blocked';
+export type GatewayDisplayStatus = 'online' | 'paused' | 'offline' | 'disconnected' | 'blocked';
 export type MessagePriority = 'high' | 'normal';
 export type ExtendedSmsStatus = 'pending' | 'claimed' | 'sent' | 'delivered' | 'failed';
 export type GatewayReportStatus = 'sent' | 'delivered' | 'failed';
@@ -13,6 +15,7 @@ export interface GatewaySimInfo {
   operator: string;
   number: string;
   bundleRemaining: number;
+  bundleTotal?: number;
   bundleExpiry: string;
 }
 
@@ -223,12 +226,57 @@ export function shouldEmitBundleAlert(
 }
 
 export function isDeviceOnline(
-  status: 'active' | 'disconnected',
+  status: GatewayDeviceStatus,
   lastSeenMs: number | null,
   nowMs: number = Date.now()
 ): boolean {
   if (status !== 'active' || !lastSeenMs) return false;
   return nowMs - lastSeenMs <= DEVICE_ONLINE_WINDOW_MS;
+}
+
+export function isGatewayDeviceBlocked(device: {
+  status: GatewayDeviceStatus;
+  blocked?: boolean;
+}): boolean {
+  return device.status === 'blocked' || device.blocked === true;
+}
+
+export function resolveGatewayDisplayStatus(
+  device: {
+    status: GatewayDeviceStatus;
+    paused: boolean;
+    blocked?: boolean;
+  },
+  lastSeenMs: number | null,
+  nowMs: number = Date.now()
+): GatewayDisplayStatus {
+  if (isGatewayDeviceBlocked(device)) return 'blocked';
+  if (device.status === 'disconnected') return 'disconnected';
+  if (device.paused) return 'paused';
+  return isDeviceOnline(device.status, lastSeenMs, nowMs) ? 'online' : 'offline';
+}
+
+export function getGatewayDisplayStatusLabelBn(status: GatewayDisplayStatus): string {
+  switch (status) {
+    case 'online':
+      return 'অনলাইন';
+    case 'paused':
+      return 'সাময়িক বন্ধ';
+    case 'offline':
+      return 'অফলাইন';
+    case 'disconnected':
+      return 'বিচ্ছিন্ন';
+    case 'blocked':
+      return 'ব্লক করা';
+  }
+}
+
+export function maskSimPhoneNumber(rawNumber: string | null | undefined): string {
+  const clean = (rawNumber || '').trim();
+  if (!clean) return 'নম্বর অজানা';
+  const digits = clean.replace(/\s+/g, '');
+  if (digits.length <= 6) return `${digits.slice(0, 2)}••••`;
+  return `${digits.slice(0, 3)}••••${digits.slice(-4)}`;
 }
 
 export function isPairingCodeExpired(expiresAtMs: number, nowMs: number = Date.now()): boolean {
@@ -239,6 +287,120 @@ export function maskDeviceKey(rawKey: string): string {
   const clean = rawKey.trim();
   if (clean.length <= 12) return `${clean.slice(0, 4)}••••${clean.slice(-3)}`;
   return `${clean.slice(0, 6)}••••••${clean.slice(-4)}`;
+}
+
+export interface PhoneSyncedBundleDeviceInput {
+  status: GatewayDeviceStatus;
+  blocked?: boolean;
+  lastSeenAt?: { toMillis?: () => number } | null;
+  lastSeenAtMs?: number | null;
+  sims?: ReadonlyArray<{ bundleRemaining?: number; bundleTotal?: number }>;
+}
+
+export interface PhoneSyncedBundleSummary {
+  /** Remaining SMS synced solely from gateway phone heartbeats. Null when no phone has ever synced SIM bundle data. */
+  remainingSms: number | null;
+  /** Total bundle SMS synced from phone SIMs (if reported by phone). */
+  totalSms: number | null;
+  hasSyncedData: boolean;
+  anyPhoneOnline: boolean;
+  lastSyncedMs: number | null;
+  contributingDeviceCount: number;
+  alertLevel: BundleAlertLevel;
+}
+
+function extractDeviceLastSeenMs(dev: PhoneSyncedBundleDeviceInput): number | null {
+  if (typeof dev.lastSeenAtMs === 'number' && Number.isFinite(dev.lastSeenAtMs)) {
+    return dev.lastSeenAtMs;
+  }
+  if (dev.lastSeenAt && typeof dev.lastSeenAt.toMillis === 'function') {
+    return dev.lastSeenAt.toMillis();
+  }
+  return null;
+}
+
+/**
+ * Single Source of Truth for Remaining SMS across Dashboard, SIM Stock, Gateway Health, Alerts, and Profit.
+ * Derives STRICTLY from gatewayDevices[].sims[].bundleRemaining synced by Android phone heartbeats.
+ * Never invents or falls back to a separate web SIM stock counter.
+ */
+export function computePhoneSyncedBundleSummary(
+  devices: readonly PhoneSyncedBundleDeviceInput[],
+  thresholds: { thresholdHigh: number; thresholdMedium: number; thresholdLow: number },
+  nowMs: number = Date.now()
+): PhoneSyncedBundleSummary {
+  const nonBlocked = devices.filter((d) => !isGatewayDeviceBlocked(d));
+  const activeWithSims = nonBlocked.filter(
+    (d) => d.status === 'active' && Array.isArray(d.sims) && d.sims.length > 0
+  );
+
+  // If no active device has SIM data (e.g., device disconnected temporarily), fall back to the most
+  // recently synced non-blocked device's last heartbeat snapshot rather than inventing a number.
+  let contributing: PhoneSyncedBundleDeviceInput[] = activeWithSims;
+  if (contributing.length === 0) {
+    const anyWithSims = nonBlocked
+      .filter((d) => Array.isArray(d.sims) && d.sims.length > 0)
+      .sort((a, b) => (extractDeviceLastSeenMs(b) ?? 0) - (extractDeviceLastSeenMs(a) ?? 0));
+    if (anyWithSims.length > 0) {
+      contributing = [anyWithSims[0]];
+    }
+  }
+
+  if (contributing.length === 0) {
+    const latestSeen = nonBlocked.reduce<number | null>((max, d) => {
+      const ms = extractDeviceLastSeenMs(d);
+      if (ms === null) return max;
+      return max === null || ms > max ? ms : max;
+    }, null);
+    return {
+      remainingSms: null,
+      totalSms: null,
+      hasSyncedData: false,
+      anyPhoneOnline: nonBlocked.some((d) =>
+        isDeviceOnline(d.status, extractDeviceLastSeenMs(d), nowMs)
+      ),
+      lastSyncedMs: latestSeen,
+      contributingDeviceCount: 0,
+      alertLevel: 'ok',
+    };
+  }
+
+  let remainingSum = 0;
+  let totalSum = 0;
+  let hasAnyTotal = false;
+  let lastSyncedMs: number | null = null;
+  let anyPhoneOnline = false;
+
+  for (const dev of contributing) {
+    const seenMs = extractDeviceLastSeenMs(dev);
+    if (seenMs !== null && (lastSyncedMs === null || seenMs > lastSyncedMs)) {
+      lastSyncedMs = seenMs;
+    }
+    if (isDeviceOnline(dev.status, seenMs, nowMs)) {
+      anyPhoneOnline = true;
+    }
+    for (const sim of dev.sims ?? []) {
+      const rem = Number(sim.bundleRemaining);
+      if (Number.isFinite(rem) && rem > 0) {
+        remainingSum += Math.floor(rem);
+      }
+      const tot = Number(sim.bundleTotal);
+      if (Number.isFinite(tot) && tot > 0) {
+        totalSum += Math.floor(tot);
+        hasAnyTotal = true;
+      }
+    }
+  }
+
+  return {
+    remainingSms: remainingSum,
+    totalSms: hasAnyTotal ? totalSum : null,
+    hasSyncedData: true,
+    anyPhoneOnline,
+    lastSyncedMs,
+    contributingDeviceCount: contributing.length,
+    alertLevel: evaluateBundleAlertLevel(remainingSum, thresholds),
+  };
 }
 
 export function sanitizeGatewaySims(rawSims: unknown): GatewaySimInfo[] {
@@ -253,8 +415,17 @@ export function sanitizeGatewaySims(rawSims: unknown): GatewaySimInfo[] {
     const number = String(rec.number ?? '').trim().slice(0, 20);
     const remNum = Number(rec.bundleRemaining);
     const bundleRemaining = Number.isFinite(remNum) && remNum >= 0 ? Math.floor(remNum) : 0;
+    const totalNum = Number(rec.bundleTotal);
+    const bundleTotal = Number.isFinite(totalNum) && totalNum > 0 ? Math.floor(totalNum) : undefined;
     const bundleExpiry = String(rec.bundleExpiry ?? '').trim().slice(0, 20);
-    cleaned.push({ slot, operator, number, bundleRemaining, bundleExpiry });
+    cleaned.push({
+      slot,
+      operator,
+      number,
+      bundleRemaining,
+      ...(bundleTotal !== undefined ? { bundleTotal } : {}),
+      bundleExpiry,
+    });
   }
   return cleaned;
 }

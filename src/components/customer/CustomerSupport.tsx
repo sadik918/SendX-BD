@@ -25,9 +25,11 @@ import type {
 import {
   canReopenClosedTicket,
   SUPPORT_CATEGORY_LABELS_BN,
+  SUPPORT_CATEGORY_LABELS_EN,
   SUPPORT_STATUS_LABELS_BN,
+  SUPPORT_STATUS_LABELS_EN,
 } from '../../utils/prompt08Rules';
-import { auth } from '../../lib/firebase';
+import { getPortalAuth } from '../../lib/firebase';
 import { formatDateTime } from '../../utils/smsUtils';
 import { useBrand } from '../BrandContext';
 import { useOffline, useOfflineDraft } from '../OfflineContext';
@@ -41,13 +43,21 @@ interface CustomerSupportProps {
 export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerSupportProps) {
   const { branding } = useBrand();
   const { isOnline, getBlockedMessage } = useOffline();
-  const { tr } = usePreferences();
+  const { language, tr } = usePreferences();
+  const categoryLabels = language === 'en' ? SUPPORT_CATEGORY_LABELS_EN : SUPPORT_CATEGORY_LABELS_BN;
+  const statusLabels = language === 'en' ? SUPPORT_STATUS_LABELS_EN : SUPPORT_STATUS_LABELS_BN;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | SupportTicketStatus>('all');
   const [messages, setMessages] = useState<SupportTicketMessageRecord[]>([]);
   const [replyText, setReplyText] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (feedback?.type !== 'ok') return;
+    const t = window.setTimeout(() => setFeedback(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [feedback]);
 
   // Create ticket modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -60,12 +70,13 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
 
   const selectedTicket = tickets.find((t) => t.id === selectedId) ?? tickets[0] ?? null;
 
+  const merchantUid = getPortalAuth('merchant').currentUser?.uid;
   const replyDraft = useOfflineDraft(
     `merchant_support_reply_${selectedTicket?.id || 'none'}`,
-    auth.currentUser?.uid,
+    merchantUid,
     { replyText: '' }
   );
-  const newTicketDraft = useOfflineDraft('merchant_support_new', auth.currentUser?.uid, {
+  const newTicketDraft = useOfflineDraft('merchant_support_new', merchantUid, {
     subject: '',
     body: '',
   });
@@ -151,7 +162,10 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'টিকিট খোলা যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('টিকিট খোলা যায়নি।', 'Could not open support ticket.'),
       });
     } finally {
       setSubmitting(false);
@@ -175,7 +189,10 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'উত্তর পাঠানো যায়নি।',
+        text:
+          err instanceof Error
+            ? err.message
+            : tr('উত্তর পাঠানো যায়নি।', 'Could not send reply.'),
       });
     } finally {
       setSubmitting(false);
@@ -190,20 +207,25 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">সাপোর্ট</h1>
+        <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
+          {tr('সাপোর্ট', 'Support')}
+        </h1>
         <button
           type="button"
           onClick={() => openNewTicketModal()}
           className="min-h-[42px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
         >
-          <MessageSquarePlus className="w-4 h-4" /> নতুন টিকিট খুলুন
+          <MessageSquarePlus className="w-4 h-4" /> {tr('নতুন টিকিট খুলুন', 'Open New Ticket')}
         </button>
       </div>
 
       {/* Honest attachment note + Branding support contacts */}
       <div className="card-surface p-4 border border-[#ECE5DA] flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm text-[#4E5E59]">
         <span>
-          বর্তমানে ফাইল বা স্ক্রিনশট সংযুক্তির সুবিধা নেই — অনুগ্রহ করে বিস্তারিত তথ্য ও রেফারেন্স লিখে জানান।
+          {tr(
+            'বর্তমানে ফাইল বা স্ক্রিনশট সংযুক্তির সুবিধা নেই — অনুগ্রহ করে বিস্তারিত তথ্য ও রেফারেন্স লিখে জানান।',
+            'File or screenshot attachments are not currently supported — please include relevant details and reference IDs in your message.'
+          )}
         </span>
         {(branding.supportPhone || branding.supportEmail) && (
           <div className="flex flex-wrap items-center gap-3 text-xs font-semibold text-[#0E6B5C]">
@@ -251,7 +273,7 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                 : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
             }`}
           >
-            {st === 'all' ? 'সব টিকিট' : SUPPORT_STATUS_LABELS_BN[st]}
+            {st === 'all' ? tr('সব টিকিট', 'All Tickets') : statusLabels[st]}
           </button>
         ))}
       </div>
@@ -260,14 +282,14 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
         <div className="card-surface p-8 text-center border border-[#ECE5DA] space-y-3">
           <LifeBuoy className="w-10 h-10 text-[#0E6B5C] mx-auto" />
           <p className="text-sm font-semibold text-[#122622]">
-            আপনি এখনও কোনো সাপোর্ট টিকিট খোলেননি
+            {tr('আপনি এখনও কোনো সাপোর্ট টিকিট খোলেননি', 'You have not opened any support tickets yet')}
           </p>
           <button
             type="button"
             onClick={() => openNewTicketModal()}
             className="min-h-[42px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer"
           >
-            প্রথম টিকিট খুলুন
+            {tr('প্রথম টিকিট খুলুন', 'Open First Ticket')}
           </button>
         </div>
       ) : (
@@ -276,7 +298,7 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
           <div className="lg:col-span-5 space-y-2.5">
             {filteredTickets.length === 0 ? (
               <div className="card-surface p-6 text-center text-sm text-[#5A6A65] border border-[#ECE5DA]">
-                এই ফিল্টারে কোনো টিকিট নেই।
+                {tr('এই ফিল্টারে কোনো টিকিট নেই।', 'No tickets match this filter.')}
               </div>
             ) : (
               filteredTickets.map((t) => {
@@ -308,14 +330,14 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                               : 'bg-[#F0ECE4] text-[#5A6A65]'
                         }`}
                       >
-                        {SUPPORT_STATUS_LABELS_BN[t.status]}
+                        {statusLabels[t.status]}
                       </span>
                     </div>
                     <p className="text-xs text-[#5A6A65] line-clamp-1" data-no-translate="true">
                       {t.lastMessagePreview}
                     </p>
                     <div className="flex items-center justify-between text-[11px] text-[#6B7A75]">
-                      <span>{SUPPORT_CATEGORY_LABELS_BN[t.category]}</span>
+                      <span>{categoryLabels[t.category]}</span>
                       <span>{formatDateTime(t.updatedAt)}</span>
                     </div>
                   </button>
@@ -334,14 +356,16 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                       {selectedTicket.subject}
                     </h2>
                     <p className="text-xs text-[#5A6A65] mt-0.5">
-                      বিভাগ: {SUPPORT_CATEGORY_LABELS_BN[selectedTicket.category]} · অবস্থা:{' '}
+                      {tr('বিভাগ:', 'Category:')} {categoryLabels[selectedTicket.category]} ·{' '}
+                      {tr('অবস্থা:', 'Status:')}{' '}
                       <span className="font-semibold text-[#122622]">
-                        {SUPPORT_STATUS_LABELS_BN[selectedTicket.status]}
+                        {statusLabels[selectedTicket.status]}
                       </span>
                     </p>
                     {selectedTicket.relatedTicketId && (
                       <p className="text-[11px] text-[#0E6B5C] mt-0.5">
-                        পূর্ববর্তী টিকিট সূত্র: {selectedTicket.relatedTicketId}
+                        {tr('পূর্ববর্তী টিকিট সূত্র:', 'Related ticket:')}{' '}
+                        {selectedTicket.relatedTicketId}
                       </p>
                     )}
                   </div>
@@ -362,10 +386,11 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                         <div className="flex items-center justify-between gap-2 mb-1">
                           <span className="text-xs font-bold text-[#122622]">
                             {isCustomer ? (
-                              'আপনি'
+                              tr('আপনি', 'You')
                             ) : (
                               <>
-                                সাপোর্ট টিম (<span data-no-translate="true">{m.senderName}</span>)
+                                {tr('সাপোর্ট টিম', 'Support Team')} (
+                                <span data-no-translate="true">{m.senderName}</span>)
                               </>
                             )}
                           </span>
@@ -387,27 +412,34 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                 {!reopenState.canReplyDirectly ? (
                   <div className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] p-4 space-y-2.5">
                     <p className="text-xs sm:text-sm text-[#8A5A00] font-medium">
-                      এই টিকিটটি বন্ধ হওয়ার {reopenState.daysSinceClosed} দিন পার হয়ে গেছে (১৪ দিনের সীমা অতিক্রান্ত)। সরাসরি উত্তর দেওয়া যাবে না — অনুগ্রহ করে সংশ্লিষ্ট নতুন টিকিট খুলুন।
+                      {tr(
+                        `এই টিকিটটি বন্ধ হওয়ার ${reopenState.daysSinceClosed} দিন পার হয়ে গেছে (১৪ দিনের সীমা অতিক্রান্ত)। সরাসরি উত্তর দেওয়া যাবে না — অনুগ্রহ করে সংশ্লিষ্ট নতুন টিকিট খুলুন।`,
+                        `This ticket was closed ${reopenState.daysSinceClosed} days ago (exceeding the 14-day reopen window). Please open a linked follow-up ticket.`
+                      )}
                     </p>
                     <button
                       type="button"
                       onClick={() =>
                         openNewTicketModal({
                           cat: selectedTicket.category,
-                          subj: `পূর্ববর্তী: ${selectedTicket.subject}`.slice(0, 120),
+                          subj: `${tr('পূর্ববর্তী:', 'Follow-up:')} ${selectedTicket.subject}`.slice(0, 120),
                           relatedId: selectedTicket.id,
                         })
                       }
                       className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                     >
-                      <MessageSquarePlus className="w-4 h-4" /> নতুন টিকিট খুলুন
+                      <MessageSquarePlus className="w-4 h-4" />{' '}
+                      {tr('নতুন টিকিট খুলুন', 'Open New Ticket')}
                     </button>
                   </div>
                 ) : (
                   <form onSubmit={handleSendReply} className="space-y-2.5 pt-2 border-t border-[#ECE5DA]">
                     {selectedTicket.status === 'closed' && (
                       <p className="text-xs text-[#5A6A65]">
-                        এই টিকিটটি বন্ধ রয়েছে (১৪ দিনের মধ্যে উত্তর দিলে টিকিট পুনরায় খোলা হবে)।
+                        {tr(
+                          'এই টিকিটটি বন্ধ রয়েছে (১৪ দিনের মধ্যে উত্তর দিলে টিকিট পুনরায় খোলা হবে)।',
+                          'This ticket is closed (replying within 14 days will reopen it).'
+                        )}
                       </p>
                     )}
                     {(replyDraft.restoredFromDraft || (!isOnline && replyText.trim())) && (
@@ -423,7 +455,7 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                       required
                       value={replyText}
                       onChange={(e) => setReplyText(e.target.value)}
-                      placeholder="আপনার উত্তর লিখুন..."
+                      placeholder={tr('আপনার উত্তর লিখুন...', 'Write your reply...')}
                       className="w-full px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] bg-white text-sm"
                     />
                     <div className="flex justify-end">
@@ -433,7 +465,9 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                         className="min-h-[42px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
                       >
                         <Send className="w-4 h-4" />{' '}
-                        {!isOnline ? tr('অফলাইন', 'Offline') : 'উত্তর পাঠান'}
+                        {!isOnline
+                          ? tr('অফলাইন', 'Offline')
+                          : tr('উত্তর পাঠান', 'Send Reply')}
                       </button>
                     </div>
                   </form>
@@ -462,7 +496,9 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
               className="sr-only"
             />
             <div className="flex items-center justify-between">
-              <h3 className="text-lg font-bold text-[#122622]">নতুন সাপোর্ট টিকিট খুলুন</h3>
+              <h3 className="text-lg font-bold text-[#122622]">
+                {tr('নতুন সাপোর্ট টিকিট খুলুন', 'Open New Support Ticket')}
+              </h3>
               <button
                 type="button"
                 onClick={() => setCreateOpen(false)}
@@ -474,47 +510,59 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
 
             {relatedTicketId && (
               <div className="rounded-lg bg-[#EEF6F4] px-3 py-2 text-xs text-[#0E6B5C]">
-                পূর্ববর্তী টিকিট ({relatedTicketId})-এর সাথে সংযুক্ত নতুন টিকিট
+                {tr(
+                  `পূর্ববর্তী টিকিট (${relatedTicketId})-এর সাথে সংযুক্ত নতুন টিকিট`,
+                  `Linked follow-up to ticket (${relatedTicketId})`
+                )}
               </div>
             )}
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-[#3B4B46]">সমস্যার বিভাগ</label>
+              <label className="block text-xs font-semibold text-[#3B4B46]">
+                {tr('সমস্যার বিভাগ', 'Issue Category')}
+              </label>
               <select
                 value={category}
                 onChange={(e) => setCategory(e.target.value as SupportTicketCategory)}
                 className="w-full min-h-[42px] px-3 rounded-xl border border-[#D8D1C5] bg-white text-sm"
               >
-                <option value="payment">{SUPPORT_CATEGORY_LABELS_BN.payment}</option>
-                <option value="delivery">{SUPPORT_CATEGORY_LABELS_BN.delivery}</option>
-                <option value="api">{SUPPORT_CATEGORY_LABELS_BN.api}</option>
-                <option value="account">{SUPPORT_CATEGORY_LABELS_BN.account}</option>
-                <option value="other">{SUPPORT_CATEGORY_LABELS_BN.other}</option>
+                <option value="payment">{categoryLabels.payment}</option>
+                <option value="delivery">{categoryLabels.delivery}</option>
+                <option value="api">{categoryLabels.api}</option>
+                <option value="account">{categoryLabels.account}</option>
+                <option value="other">{categoryLabels.other}</option>
               </select>
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-[#3B4B46]">বিষয়</label>
+              <label className="block text-xs font-semibold text-[#3B4B46]">
+                {tr('বিষয়', 'Subject')}
+              </label>
               <input
                 type="text"
                 required
                 maxLength={140}
                 value={subject}
                 onChange={(e) => setSubject(e.target.value)}
-                placeholder="সংক্ষেপে আপনার সমস্যার বিষয় লিখুন"
+                placeholder={tr(
+                  'সংক্ষেপে আপনার সমস্যার বিষয় লিখুন',
+                  'Briefly describe your issue'
+                )}
                 className="w-full min-h-[42px] px-3.5 rounded-xl border border-[#D8D1C5] text-sm"
               />
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-[#3B4B46]">বিস্তারিত বিবরণ</label>
+              <label className="block text-xs font-semibold text-[#3B4B46]">
+                {tr('বিস্তারিত বিবরণ', 'Details')}
+              </label>
               <textarea
                 rows={4}
                 required
                 maxLength={4000}
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
-                placeholder="বিস্তারিত লিখুন..."
+                placeholder={tr('বিস্তারিত লিখুন...', 'Describe the issue in detail...')}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] text-sm"
               />
             </div>
@@ -525,7 +573,7 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                 onClick={() => setCreateOpen(false)}
                 className="min-h-[42px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold cursor-pointer"
               >
-                বাতিল
+                {tr('বাতিল', 'Cancel')}
               </button>
               <button
                 type="submit"
@@ -535,8 +583,8 @@ export function CustomerSupport({ tickets, sendingSuspended = false }: CustomerS
                 {!isOnline
                   ? tr('অফলাইন — জমা দেওয়া বন্ধ', 'Offline — Paused')
                   : submitting
-                    ? 'পাঠানো হচ্ছে...'
-                    : 'টিকিট জমা দিন'}
+                    ? tr('পাঠানো হচ্ছে...', 'Submitting...')
+                    : tr('টিকিট জমা দিন', 'Submit Ticket')}
               </button>
             </div>
           </form>

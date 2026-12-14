@@ -261,3 +261,207 @@ export async function withAuthTimeout<T>(
     }
   }
 }
+
+export interface BasicFirebaseUserIdentity {
+  uid: string;
+  email?: string | null;
+  displayName?: string | null;
+}
+
+export function normalizeUserProfileData<T extends {
+  uid: string;
+  name: string;
+  email: string;
+  phone?: string | null;
+  role: 'customer' | 'super_admin';
+  isActive: boolean;
+  planId: string | null;
+  planName: string | null;
+  smsBalance: number;
+  totalCreditsGiven: number;
+  totalSent: number;
+  totalPending: number;
+  tenantId?: string | null;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}>(
+  uid: string,
+  raw: Partial<T> | Record<string, unknown> | null | undefined,
+  fbUser?: Pick<BasicFirebaseUserIdentity, 'email' | 'displayName'> | null
+): T {
+  const data = (raw ?? {}) as Partial<T>;
+  const cleanEmail = (
+    typeof data.email === 'string' && data.email.trim()
+      ? data.email
+      : fbUser?.email || ''
+  )
+    .trim()
+    .toLowerCase()
+    .slice(0, 160);
+  const fallbackName = cleanEmail ? cleanEmail.split('@')[0] : 'ব্যবহারকারী';
+  const cleanName = (
+    typeof data.name === 'string' && data.name.trim()
+      ? data.name
+      : fbUser?.displayName || fallbackName
+  )
+    .trim()
+    .slice(0, 100);
+  const role: 'customer' | 'super_admin' =
+    data.role === 'super_admin' ? 'super_admin' : 'customer';
+  const numOrZero = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
+
+  return {
+    uid: typeof data.uid === 'string' && data.uid.trim() ? data.uid : uid,
+    name: cleanName || 'ব্যবহারকারী',
+    email: cleanEmail,
+    ...(typeof data.phone === 'string' && data.phone.trim() ? { phone: data.phone.trim() } : {}),
+    role,
+    isActive: data.isActive !== false,
+    planId: typeof data.planId === 'string' && data.planId.trim() ? data.planId : null,
+    planName: typeof data.planName === 'string' && data.planName.trim() ? data.planName : null,
+    smsBalance: numOrZero(data.smsBalance),
+    totalCreditsGiven: numOrZero(data.totalCreditsGiven),
+    totalSent: numOrZero(data.totalSent),
+    totalPending: numOrZero(data.totalPending),
+    ...(typeof data.tenantId === 'string' && data.tenantId.trim()
+      ? { tenantId: data.tenantId.trim() }
+      : {}),
+    createdAt: data.createdAt ?? null,
+    updatedAt: data.updatedAt ?? null,
+  } as T;
+}
+
+export function buildFallbackMerchantProfile<T extends {
+  uid: string;
+  name: string;
+  email: string;
+  phone?: string | null;
+  role: 'customer' | 'super_admin';
+  isActive: boolean;
+  planId: string | null;
+  planName: string | null;
+  smsBalance: number;
+  totalCreditsGiven: number;
+  totalSent: number;
+  totalPending: number;
+  tenantId?: string | null;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}>(
+  fbUser: BasicFirebaseUserIdentity,
+  fallbackName?: string,
+  optionalPhone?: string | null,
+  tenantId?: string | null
+): T {
+  const cleanEmail = (fbUser.email || '').trim().toLowerCase().slice(0, 160);
+  const cleanName = (
+    fallbackName ||
+    fbUser.displayName ||
+    cleanEmail.split('@')[0] ||
+    'ব্যবহারকারী'
+  )
+    .trim()
+    .slice(0, 100);
+  const cleanPhone = optionalPhone ? optionalPhone.trim().slice(0, 24) : '';
+  return {
+    uid: fbUser.uid,
+    name: cleanName || 'ব্যবহারকারী',
+    email: cleanEmail,
+    ...(cleanPhone ? { phone: cleanPhone } : {}),
+    role: 'customer',
+    isActive: true,
+    planId: null,
+    planName: null,
+    smsBalance: 0,
+    totalCreditsGiven: 0,
+    totalSent: 0,
+    totalPending: 0,
+    ...(tenantId ? { tenantId } : {}),
+    createdAt: null,
+    updatedAt: null,
+  } as T;
+}
+
+export interface MerchantVerificationOutcome<TProfile, TSession> {
+  status: 'verified' | 'rejected';
+  profile: TProfile | null;
+  portalSession: TSession | null;
+  rejectionKind?: 'session_revoked' | 'session_idle_expired' | 'merchant_denied';
+  messageBn?: string;
+  messageEn?: string;
+}
+
+export async function verifyMerchantSessionWithResilience<
+  TProfile,
+  TSession extends {
+    sessionRevoked?: boolean;
+    sessionIdleExpired?: boolean;
+    merchantAllowed?: boolean;
+    merchantRejectedReasonBn?: string | null;
+    merchantRejectedReasonEn?: string | null;
+  },
+>(params: {
+  bootstrapProfile: () => Promise<TProfile | null>;
+  fetchPortalSession: () => Promise<TSession>;
+  getStoredSessionId: () => string;
+  clearStoredSessionId: () => void;
+  hasFreshAuthIntent: boolean;
+  onBootstrapWarning?: (err: unknown) => void;
+}): Promise<MerchantVerificationOutcome<TProfile, TSession>> {
+  let profile: TProfile | null = null;
+  try {
+    profile = await params.bootstrapProfile();
+  } catch (err) {
+    params.onBootstrapWarning?.(err);
+  }
+
+  let session = await params.fetchPortalSession();
+  if (
+    (session.sessionRevoked || session.sessionIdleExpired) &&
+    params.hasFreshAuthIntent &&
+    params.getStoredSessionId()
+  ) {
+    params.clearStoredSessionId();
+    session = await params.fetchPortalSession();
+  }
+
+  if (session.sessionRevoked || session.sessionIdleExpired) {
+    return {
+      status: 'rejected',
+      profile,
+      portalSession: session,
+      rejectionKind: session.sessionIdleExpired ? 'session_idle_expired' : 'session_revoked',
+      messageBn: session.sessionIdleExpired
+        ? 'দীর্ঘ সময় নিষ্ক্রিয় থাকায় আপনার সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার লগইন করুন।'
+        : 'আপনার সেশন বাতিল করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।',
+      messageEn: session.sessionIdleExpired
+        ? 'Your session expired due to inactivity. Please log in again.'
+        : 'Your session has been revoked. Please log in again.',
+    };
+  }
+
+  if (!session.merchantAllowed) {
+    return {
+      status: 'rejected',
+      profile,
+      portalSession: session,
+      rejectionKind: 'merchant_denied',
+      messageBn:
+        session.merchantRejectedReasonBn ||
+        'এই অ্যাকাউন্ট দিয়ে মার্চেন্ট পোর্টালে প্রবেশ করা যাবে না।',
+      messageEn:
+        session.merchantRejectedReasonEn ||
+        session.merchantRejectedReasonBn ||
+        'This account cannot access the merchant portal.',
+    };
+  }
+
+  return {
+    status: 'verified',
+    profile,
+    portalSession: session,
+  };
+}
+
+

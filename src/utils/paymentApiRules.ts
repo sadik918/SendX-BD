@@ -8,10 +8,101 @@ export const MAX_BULK_RECIPIENTS = 500;
 export const API_RATE_LIMIT_PER_MIN = 60;
 export const WEBHOOK_MAX_RETRIES = 3;
 
+export const DEFAULT_PAYVERIFY_BASE_URL_HINT =
+  'https://pay-verify.sadikulislam45974.workers.dev';
+export const DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL =
+  'https://sendxbd.sadikulislam45974.workers.dev/api/payments/payverify/webhook';
+
 export type SmsApiType = 'otp' | 'alert' | 'campaign';
 export type SmsType = SmsApiType;
 export type PurchaseType = 'plan' | 'topup';
 export type PurchaseStatusV3 = 'payment_pending' | 'paid' | 'expired' | 'amount_mismatch';
+
+export interface PayVerifyConnectionInput {
+  baseUrl?: string | null;
+  storeIdSaved?: boolean;
+  storeKeySaved?: boolean;
+  webhookSecretSaved?: boolean;
+  lastTestOk?: boolean | null;
+}
+
+/**
+ * Returns true ONLY when Base URL, Store ID, Store API Key, and Webhook Secret
+ * are all saved AND the last connection test succeeded.
+ */
+export function isPayVerifyConnected(state: PayVerifyConnectionInput): boolean {
+  const hasBaseUrl = typeof state.baseUrl === 'string' && state.baseUrl.trim().length > 0;
+  return Boolean(
+    hasBaseUrl &&
+      state.storeIdSaved === true &&
+      state.storeKeySaved === true &&
+      state.webhookSecretSaved === true &&
+      state.lastTestOk === true
+  );
+}
+
+/**
+ * Merges a partial PayVerify settings edit while strictly preserving untouched
+ * saved values (never wiping existing Base URL, Store ID, Store Key, or Webhook Secret).
+ */
+export function mergePayVerifySettingsUpdate(params: {
+  existing: {
+    baseUrl: string;
+    storeId: string;
+    storeKey: string;
+    webhookSecret: string;
+  };
+  incoming: {
+    baseUrl?: string;
+    storeId?: string;
+    storeKey?: string;
+    webhookSecret?: string;
+  };
+}): {
+  baseUrl: string;
+  storeId: string;
+  storeKey: string;
+  webhookSecret: string;
+  storeIdChanged: boolean;
+  storeKeyChanged: boolean;
+  webhookSecretChanged: boolean;
+  baseUrlChanged: boolean;
+  credentialsChanged: boolean;
+} {
+  const incomingBaseUrl =
+    typeof params.incoming.baseUrl === 'string' ? params.incoming.baseUrl.trim() : '';
+  const incomingStoreId =
+    typeof params.incoming.storeId === 'string' ? params.incoming.storeId.trim() : '';
+  const incomingStoreKey =
+    typeof params.incoming.storeKey === 'string' ? params.incoming.storeKey.trim() : '';
+  const incomingWebhookSecret =
+    typeof params.incoming.webhookSecret === 'string' ? params.incoming.webhookSecret.trim() : '';
+
+  const baseUrl = incomingBaseUrl || params.existing.baseUrl;
+  const storeId = incomingStoreId || params.existing.storeId;
+  const storeKey = incomingStoreKey || params.existing.storeKey;
+  const webhookSecret = incomingWebhookSecret || params.existing.webhookSecret;
+
+  const baseUrlChanged = Boolean(incomingBaseUrl && incomingBaseUrl !== params.existing.baseUrl);
+  const storeIdChanged = Boolean(incomingStoreId && incomingStoreId !== params.existing.storeId);
+  const storeKeyChanged = Boolean(incomingStoreKey && incomingStoreKey !== params.existing.storeKey);
+  const webhookSecretChanged = Boolean(
+    incomingWebhookSecret && incomingWebhookSecret !== params.existing.webhookSecret
+  );
+
+  return {
+    baseUrl,
+    storeId,
+    storeKey,
+    webhookSecret,
+    baseUrlChanged,
+    storeIdChanged,
+    storeKeyChanged,
+    webhookSecretChanged,
+    credentialsChanged:
+      baseUrlChanged || storeIdChanged || storeKeyChanged || webhookSecretChanged,
+  };
+}
 
 /**
  * Maps API message type to queue priority.

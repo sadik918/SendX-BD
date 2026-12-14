@@ -11,6 +11,7 @@ import {
   LoginLockoutError,
   loginPrecheckApi,
   recordLoginFailureApi,
+  setStoredSessionId,
 } from '../../services/prompt11Service';
 import { validateAdminAuthForm } from '../../utils/authFormRules';
 import { BrandWordmark } from '../BrandWordmark';
@@ -152,9 +153,10 @@ export function AdminAuthPage({
           formLoadedAtMs: formLoadedAtRef.current,
           language,
         });
+        setStoredSessionId('', 'admin');
         setLockoutNotice(null);
         try {
-          await loginOnlyCredentials(email, password);
+          await loginOnlyCredentials(email, password, 'admin');
         } catch (loginErr) {
           const rec = await recordLoginFailureApi({
             email: email.trim(),
@@ -226,10 +228,11 @@ export function AdminAuthPage({
     setResetSentNotice(null);
     onClearExternalError?.();
     if (isLockedActive) return;
+    setStoredSessionId('', 'admin');
     setSubmitting(true);
 
     try {
-      await loginGoogleOnly();
+      await loginGoogleOnly('admin');
     } catch (err) {
       const msg = mapPortalAuthError(err, language);
       setError(msg);

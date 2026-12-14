@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   limit,
   onSnapshot,
@@ -7,7 +8,7 @@ import {
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { auth, db } from '../lib/firebase';
+import { getActiveAuthPortal, getPortalAuth, getPortalDb, type AuthPortalScope } from '../lib/firebase';
 import type {
   ApiKeyMode,
   CustomerSandboxAdminSummary,
@@ -19,6 +20,7 @@ import type {
 } from '../types/models';
 import {
   DEFAULT_DEVELOPER_DOCS_CMS,
+  normalizePlaygroundHistoryRecord,
   sanitizeDeveloperDocsCms,
   type ApiEndpointSpec,
   type ApiErrorReferenceItem,
@@ -29,15 +31,19 @@ import { apiFetch, getPublicApiBaseUrl } from '../config/apiConfig';
 import { getStoredSessionId } from './prompt11Service';
 import { getTenantRequestHeaders } from './prompt13Service';
 
-async function getAuthHeaders(includeJson: boolean = true): Promise<Record<string, string>> {
-  const user = auth.currentUser;
+async function getAuthHeaders(
+  includeJson: boolean = true,
+  portal?: AuthPortalScope
+): Promise<Record<string, string>> {
+  const activePortal = portal ?? getActiveAuthPortal();
+  const user = getPortalAuth(activePortal).currentUser;
   if (!user) throw new Error('লগইন সেশন পাওয়া যায়নি।');
   const token = await user.getIdToken();
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
     ...getTenantRequestHeaders(),
   };
-  const sid = getStoredSessionId();
+  const sid = getStoredSessionId(activePortal);
   if (sid) headers['x-sendx-session'] = sid;
   if (includeJson) headers['Content-Type'] = 'application/json';
   return headers;
@@ -62,7 +68,7 @@ export function subscribeSandboxKey(
   onChange: (key: SandboxKeyRecord | null) => void
 ): Unsubscribe {
   return onSnapshot(
-    doc(db, 'sandboxKeys', uid),
+    doc(getPortalDb('merchant'), 'sandboxKeys', uid),
     (snap) => {
       onChange(snap.exists() ? (snap.data() as SandboxKeyRecord) : null);
     },
@@ -76,7 +82,11 @@ export function subscribeSandboxMessages(
   uid: string,
   onChange: (messages: SandboxMessageRecord[]) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'sandboxMessages'), where('userId', '==', uid), limit(100));
+  const q = query(
+    collection(getPortalDb('merchant'), 'sandboxMessages'),
+    where('userId', '==', uid),
+    limit(100)
+  );
   return onSnapshot(
     q,
     (snap) => {
@@ -94,19 +104,39 @@ export function subscribeSandboxMessages(
   );
 }
 
+export async function revokeSandboxKey(uid: string): Promise<void> {
+  try {
+    await deleteDoc(doc(getPortalDb('merchant'), 'sandboxKeys', uid));
+    return;
+  } catch (directError) {
+    try {
+      const headers = await getAuthHeaders(false, 'merchant');
+      const res = await apiFetch('/api/customer/sandbox-key', {
+        method: 'DELETE',
+        headers,
+      });
+      if (res.ok) return;
+    } catch {
+      // Fall through to throw direct error
+    }
+    throw directError;
+  }
+}
+
 export function subscribePlaygroundHistory(
   uid: string,
   onChange: (items: PlaygroundHistoryRecord[]) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'playgroundHistory'), where('userId', '==', uid), limit(60));
+  const q = query(
+    collection(getPortalDb('merchant'), 'playgroundHistory'),
+    where('userId', '==', uid),
+    limit(60)
+  );
   return onSnapshot(
     q,
     (snap) => {
       const items = snap.docs
-        .map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<PlaygroundHistoryRecord, 'id'>),
-        }))
+        .map((d) => normalizePlaygroundHistoryRecord(d.id, d.data() as Record<string, unknown>))
         .sort((a, b) => getTimeMsSafe(b) - getTimeMsSafe(a));
       onChange(items);
     },
@@ -130,7 +160,7 @@ export function subscribeCustomerSandboxUsage(
   onChange: (usage: CustomerSandboxUsageState | null) => void
 ): Unsubscribe {
   return onSnapshot(
-    doc(db, 'customerSandboxUsage', uid),
+    doc(getPortalDb('merchant'), 'customerSandboxUsage', uid),
     (snap) => {
       if (!snap.exists()) {
         onChange(null);
@@ -157,9 +187,10 @@ export function subscribeDeveloperDocsCms(
   onChange: (cms: Omit<DeveloperDocsCmsConfig, 'updatedAt'>) => void,
   tenantId: string | null = null
 ): Unsubscribe {
+  const portalDb = getPortalDb();
   const ref = tenantId
-    ? doc(db, 'tenantSettings', `${tenantId}_developerDocs`)
-    : doc(db, 'settings', 'developerDocs');
+    ? doc(portalDb, 'tenantSettings', `${tenantId}_developerDocs`)
+    : doc(portalDb, 'settings', 'developerDocs');
   return onSnapshot(
     ref,
     (snap) => {
@@ -184,7 +215,7 @@ export async function generateOrReplaceSandboxKeyApi(): Promise<{
   maskedKey: string;
   message: string;
 }> {
-  const headers = await getAuthHeaders(true);
+  const headers = await getAuthHeaders(true, 'merchant');
   const res = await apiFetch('/api/customer/sandbox-key', {
     method: 'POST',
     headers,
@@ -216,7 +247,7 @@ export async function resendCustomerWebhookLogApi(logId: string): Promise<{
   failureHintEn: string | null;
   messageBn: string;
 }> {
-  const headers = await getAuthHeaders(true);
+  const headers = await getAuthHeaders(true, 'merchant');
   const res = await apiFetch(`/api/customer/webhook/logs/${encodeURIComponent(logId)}/resend`, {
     method: 'POST',
     headers,
@@ -271,7 +302,7 @@ export async function executePlaygroundRequestApi(payload: {
   confirmLiveText?: string;
   payload: Record<string, unknown>;
 }): Promise<PlaygroundExecuteResponse> {
-  const headers = await getAuthHeaders(true);
+  const headers = await getAuthHeaders(true, 'merchant');
   const res = await apiFetch('/api/customer/playground/execute', {
     method: 'POST',
     headers,
@@ -334,7 +365,7 @@ export async function saveAdminDeveloperDocsApi(payload: {
   introEn: string;
   faqs: DeveloperFaqItem[];
 }): Promise<{ cms: Omit<DeveloperDocsCmsConfig, 'updatedAt'>; message: string }> {
-  const headers = await getAuthHeaders(true);
+  const headers = await getAuthHeaders(true, 'admin');
   const res = await apiFetch('/api/admin/developer-docs', {
     method: 'POST',
     headers,
@@ -361,7 +392,7 @@ export async function saveAdminDeveloperDocsApi(payload: {
 export async function fetchAdminSandboxWebhooksSummaryApi(): Promise<
   Record<string, CustomerSandboxAdminSummary>
 > {
-  const headers = await getAuthHeaders(false);
+  const headers = await getAuthHeaders(false, 'admin');
   const res = await apiFetch('/api/admin/sandbox-webhooks/summary', { headers });
   const data = (await res.json()) as {
     ok?: boolean;
@@ -383,7 +414,7 @@ export async function adminToggleCustomerSandboxApi(
   disabled: boolean,
   reason: string
 ): Promise<{ sandboxDisabledByAdmin: boolean; message: string }> {
-  const headers = await getAuthHeaders(true);
+  const headers = await getAuthHeaders(true, 'admin');
   const res = await apiFetch(`/api/admin/customers/${encodeURIComponent(uid)}/sandbox-toggle`, {
     method: 'POST',
     headers,
@@ -408,7 +439,7 @@ export async function adminToggleCustomerWebhookApi(
   paused: boolean,
   reason: string
 ): Promise<{ webhooksPaused: boolean; message: string }> {
-  const headers = await getAuthHeaders(true);
+  const headers = await getAuthHeaders(true, 'admin');
   const res = await apiFetch(`/api/admin/customers/${encodeURIComponent(uid)}/webhook-toggle`, {
     method: 'POST',
     headers,

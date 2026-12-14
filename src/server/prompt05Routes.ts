@@ -208,7 +208,7 @@ export async function evaluateAndSyncOwnerAlerts(
 
   const edition = await getEditionModeAndOwner(db, scopedTid);
 
-  const [devSnap, usersSnap, stockSnap, msgSnap, purSnap, licSnap, campSnap, existingAlertSnap] =
+  const [devSnap, usersSnap, msgSnap, purSnap, licSnap, campSnap, existingAlertSnap] =
     await Promise.all([
       scopedTid
         ? getDocs(query(collection(db, 'gatewayDevices'), where('tenantId', '==', scopedTid), limit(50)))
@@ -216,9 +216,6 @@ export async function evaluateAndSyncOwnerAlerts(
       scopedTid
         ? getDocs(query(collection(db, 'users'), where('tenantId', '==', scopedTid), limit(250)))
         : getDocs(query(collection(db, 'users'), limit(250))),
-      scopedTid
-        ? getDocs(query(collection(db, 'simStock'), where('tenantId', '==', scopedTid), limit(100)))
-        : getDocs(query(collection(db, 'simStock'), limit(100))),
       scopedTid
         ? getDocs(query(collection(db, 'messages'), where('tenantId', '==', scopedTid), limit(200)))
         : getDocs(query(collection(db, 'messages'), where('status', '==', 'failed'), limit(150))),
@@ -247,12 +244,16 @@ export async function evaluateAndSyncOwnerAlerts(
     .filter((d) => matchScope(d.data()))
     .map((d) => {
       const data = d.data();
+      const normalizedStatus: 'active' | 'disconnected' | 'blocked' =
+        data.status === 'blocked' || data.blocked === true
+          ? 'blocked'
+          : data.status === 'disconnected'
+            ? 'disconnected'
+            : 'active';
       return {
         uid: d.id,
         deviceName: String(data.deviceName || 'Gateway Phone'),
-        status: (data.status === 'disconnected' ? 'disconnected' : 'active') as
-          | 'active'
-          | 'disconnected',
+        status: normalizedStatus,
         lastSeenAtMs: toMillisSafe(data.lastSeenAt),
         sims: Array.isArray(data.sims)
           ? data.sims.map((s: { bundleRemaining?: unknown }) => ({
@@ -266,14 +267,16 @@ export async function evaluateAndSyncOwnerAlerts(
     .filter((d) => matchScope(d.data()) && d.data().role === 'customer')
     .reduce((sum, d) => sum + Number(d.data().totalCreditsGiven || 0), 0);
 
-  const manualSimStockRemaining = stockSnap.docs
-    .filter((d) => matchScope(d.data()))
-    .reduce((sum, d) => {
-      const data = d.data();
-      const bought = Number(data.totalSmsBought || 0);
-      const sent = Number(data.sentSmsCount || 0);
-      return sum + Math.max(0, bought - sent);
-    }, 0);
+  // Single source of truth: derive remaining SMS strictly from phone-synced gatewayDevices SIMs
+  const activeDevicesWithSims = devices.filter((d) => d.status === 'active' && d.sims.length > 0);
+  const manualSimStockRemaining =
+    activeDevicesWithSims.length > 0
+      ? activeDevicesWithSims.reduce(
+          (sum, d) =>
+            sum + d.sims.reduce((sSum, s) => sSum + Math.max(0, s.bundleRemaining || 0), 0),
+          0
+        )
+      : null;
 
   const oneHourAgoMs = nowMs - 60 * 60 * 1000;
   const recentMessagesLastHour = msgSnap.docs

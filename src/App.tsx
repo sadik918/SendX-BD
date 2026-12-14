@@ -16,6 +16,8 @@ import { mapPortalAuthError, MerchantAuthPage } from './components/MerchantAuthP
 import { NotFoundPage } from './components/NotFoundPage';
 import { OfflineProvider } from './components/OfflineContext';
 import { PreferencesProvider, usePreferences } from './components/PreferencesContext';
+import { PublicClaimPaymentPage } from './components/PublicClaimPaymentPage';
+import { PublicPlanCheckoutPage } from './components/PublicPlanCheckoutPage';
 import { PublicRechargePage } from './components/PublicRechargePage';
 import { PublicStatusPage } from './components/PublicStatusPage';
 import { TenantSetupWizardPage } from './components/TenantSetupWizardPage';
@@ -26,8 +28,15 @@ import { AdminPanel } from './components/admin/AdminPanel';
 import { CustomerPanel } from './components/customer/CustomerPanel';
 import { DEFAULT_PUBLIC_SETTINGS, SUPER_ADMIN_EMAILS } from './config/appConfig';
 import { ApiUnavailableError, getFriendlyApiErrorMessage } from './config/apiConfig';
-import { auth } from './lib/firebase';
 import {
+  adminAuth,
+  merchantAuth,
+  setActiveAuthPortal,
+  type AuthPortalScope,
+} from './lib/firebase';
+import { SESSION_REVOKED_WINDOW_EVENT } from './utils/sessionIsolationRules';
+import {
+  buildFallbackMerchantProfile,
   ensureOrBootstrapUserProfile,
   fetchPortalSessionStatus,
   fetchPublicPlansApi,
@@ -42,11 +51,16 @@ import {
   type PortalSessionStatus,
 } from './services/firestoreService';
 import {
+  getStoredSessionId,
   heartbeatSessionApi,
   recordLoginSuccessApi,
   setStoredSessionId,
   subscribeMaintenanceSettings,
 } from './services/prompt11Service';
+import {
+  autoClaimUnclaimedPaymentsApi,
+  syncAccountProvidersApi,
+} from './services/featureService';
 import {
   fetchPublicTenantContextApi,
   setActiveTenantRequestContext,
@@ -68,10 +82,15 @@ import {
   isEmailInSuperAdminList,
   isSafePortalRedirectPath,
   resolvePortalFromLocation,
+  shouldBlockOnTenantContext,
   type AdminTabId,
   type MerchantTabId,
 } from './utils/portalRules';
-import { AUTH_FLOW_TIMEOUT_MS, withAuthTimeout } from './utils/authFormRules';
+import {
+  AUTH_FLOW_TIMEOUT_MS,
+  verifyMerchantSessionWithResilience,
+  withAuthTimeout,
+} from './utils/authFormRules';
 import { DEFAULT_PUBLIC_SITE_CONTENT } from './utils/prompt05Rules';
 import { DEFAULT_MAINTENANCE_SETTINGS } from './utils/prompt11Rules';
 
@@ -98,50 +117,32 @@ function removeMetaTag(attrName: 'name' | 'property', key: string) {
 interface SendXAppProps {
   authReady: boolean;
   firebaseUser: User | null;
+  activeAuthPortal: AuthPortalScope;
+  locationState: { pathname: string; search: string };
+  resolved: ReturnType<typeof resolvePortalFromLocation>;
+  navigateTo: (to: string, replace?: boolean) => void;
 }
 
-function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
+function SendXApp({
+  authReady,
+  firebaseUser,
+  activeAuthPortal,
+  locationState,
+  resolved,
+  navigateTo,
+}: SendXAppProps) {
   const { effectiveTheme, language, tr } = usePreferences();
   const languageRef = useRef(language);
   languageRef.current = language;
-
-  const [locationState, setLocationState] = useState(() => ({
-    pathname: typeof window !== 'undefined' ? window.location.pathname : '/',
-    search: typeof window !== 'undefined' ? window.location.search : '',
-  }));
-
-  const navigateTo = useCallback((to: string, replace: boolean = false) => {
-    const url = new URL(to, window.location.origin);
-    const nextPath = url.pathname + url.search;
-    const currentPath = window.location.pathname + window.location.search;
-    if (nextPath !== currentPath) {
-      if (replace) {
-        window.history.replaceState({}, '', nextPath);
-      } else {
-        window.history.pushState({}, '', nextPath);
-      }
-    }
-    setLocationState({ pathname: url.pathname, search: url.search });
-  }, []);
-
-  useEffect(() => {
-    const onPopState = () => {
-      setLocationState({
-        pathname: window.location.pathname,
-        search: window.location.search,
-      });
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, []);
-
-  const resolved = resolvePortalFromLocation(locationState.pathname, locationState.search);
   const urlTenantSlug = resolved.tenantSlug;
 
+  const initialHostname = typeof window !== 'undefined' ? window.location.hostname : '';
   const [branding, setBranding] = useState<BrandingSettings>(DEFAULT_BRANDING_SETTINGS);
   const [edition, setEdition] = useState<EditionSettings>(DEFAULT_EDITION_SETTINGS);
   const [tenantCtx, setTenantCtx] = useState<PublicTenantContextResponse | null>(null);
-  const [tenantCtxLoading, setTenantCtxLoading] = useState<boolean>(Boolean(urlTenantSlug));
+  const [tenantCtxLoading, setTenantCtxLoading] = useState<boolean>(() =>
+    shouldBlockOnTenantContext(initialHostname, urlTenantSlug)
+  );
 
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
@@ -165,6 +166,15 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
   const [loginSecurityNotice, setLoginSecurityNotice] = useState<string | null>(null);
   const loggedAdminSuccessUidRef = useRef<string | null>(null);
   const registeredSessionKeyRef = useRef<string | null>(null);
+  const lastVerifiedKeyRef = useRef<string | null>(null);
+  const firebaseUserRef = useRef(firebaseUser);
+  firebaseUserRef.current = firebaseUser;
+  const navigateToRef = useRef(navigateTo);
+  navigateToRef.current = navigateTo;
+  const verifyStateRef = useRef(verifyState);
+  verifyStateRef.current = verifyState;
+  const portalSessionUidRef = useRef<string | null>(portalSession?.uid ?? null);
+  portalSessionUidRef.current = portalSession?.uid ?? null;
 
   const showAuthToast = useCallback((kind: 'success' | 'error', message: string) => {
     const trimmed = message.trim();
@@ -178,6 +188,8 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
       authToastTimerRef.current = null;
     }, 6_000);
   }, []);
+  const showAuthToastRef = useRef(showAuthToast);
+  showAuthToastRef.current = showAuthToast;
 
   useEffect(() => {
     return () => {
@@ -207,17 +219,30 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
     ...DEFAULT_MAINTENANCE_SETTINGS,
   });
 
-  // Resolve tenant context by /t/:slug or custom domain host
+  // Resolve tenant context by /t/:slug or custom domain host (never block main platform domain)
   useEffect(() => {
     let cancelled = false;
-    setTenantCtxLoading(true);
+    let settled = false;
+    const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+    const shouldBlock = shouldBlockOnTenantContext(hostname, urlTenantSlug);
+    setTenantCtxLoading(shouldBlock);
     setActiveTenantRequestContext({
       tenantId: null,
       tenantSlug: urlTenantSlug,
     });
 
+    const fallbackTimer = shouldBlock
+      ? setTimeout(() => {
+          if (!cancelled && !settled) {
+            setTenantCtxLoading(false);
+          }
+        }, 4_000)
+      : null;
+
     void fetchPublicTenantContextApi({ tenantSlug: urlTenantSlug })
       .then((ctx) => {
+        settled = true;
+        if (fallbackTimer !== null) clearTimeout(fallbackTimer);
         if (cancelled) return;
         setTenantCtx(ctx);
         setActiveTenantRequestContext({
@@ -269,6 +294,8 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         setTenantCtxLoading(false);
       })
       .catch(() => {
+        settled = true;
+        if (fallbackTimer !== null) clearTimeout(fallbackTimer);
         if (cancelled) return;
         setTenantCtx(null);
         setTenantCtxLoading(false);
@@ -276,6 +303,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
     return () => {
       cancelled = true;
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer);
     };
   }, [urlTenantSlug]);
 
@@ -422,8 +450,10 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
     plansRetryTick,
   ]);
 
-  // Reset auth-scoped state on sign-out
+  // Reset auth-scoped state on sign-out or when switching portal scope in the same tab
+  const prevAuthScopeRef = useRef<string>(`${activeAuthPortal}:${firebaseUser?.uid ?? ''}`);
   useEffect(() => {
+    const nextScope = `${activeAuthPortal}:${firebaseUser?.uid ?? ''}`;
     if (!firebaseUser) {
       setUserProfile(null);
       setProfileLoading(false);
@@ -433,9 +463,19 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
       setLoginSecurityNotice(null);
       loggedAdminSuccessUidRef.current = null;
       registeredSessionKeyRef.current = null;
-      setStoredSessionId('');
+      lastVerifiedKeyRef.current = null;
+      setStoredSessionId('', activeAuthPortal);
+    } else if (prevAuthScopeRef.current !== nextScope) {
+      // Switching portal or account inside the same tab: clear stale in-memory state cleanly
+      setUserProfile(null);
+      setPortalSession(null);
+      setVerifyState('idle');
+      setTotpChallengePortal(null);
+      setLoginSecurityNotice(null);
+      lastVerifiedKeyRef.current = null;
     }
-  }, [firebaseUser]);
+    prevAuthScopeRef.current = nextScope;
+  }, [firebaseUser, activeAuthPortal]);
 
   // Signed-out deep-link capture & redirect to portal login route
   useEffect(() => {
@@ -497,9 +537,22 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
   }, [authReady, firebaseUser]);
 
   // Strict server-side portal gate verification (Zero-flash before mounting either shell, 15s timeout)
+  const firebaseUid = firebaseUser?.uid ?? null;
   useEffect(() => {
-    if (!authReady || !firebaseUser || tenantCtxLoading || tenantCtx?.notFoundSlug) return;
+    const activeUser = firebaseUserRef.current;
+    if (!authReady || !firebaseUid || !activeUser || tenantCtxLoading || tenantCtx?.notFoundSlug) {
+      return;
+    }
     if (resolved.adminInviteToken || resolved.portal === 'setup') return;
+
+    const verificationKey = `${firebaseUid}:${resolved.portal}:${resolvedTenantId || 'platform'}`;
+    if (
+      verifyStateRef.current === 'verified' &&
+      portalSessionUidRef.current === firebaseUid &&
+      lastVerifiedKeyRef.current === verificationKey
+    ) {
+      return;
+    }
 
     let cancelled = false;
     setVerifyState('checking');
@@ -510,19 +563,114 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
         const curLang = languageRef.current;
         const shouldBootstrap =
           resolved.portal === 'merchant' ||
-          (!resolvedTenantId && isEmailInSuperAdminList(firebaseUser.email, SUPER_ADMIN_EMAILS));
+          (!resolvedTenantId && isEmailInSuperAdminList(activeUser.email, SUPER_ADMIN_EMAILS));
+
+        if (resolved.portal === 'merchant') {
+          const outcome = await withAuthTimeout(
+            verifyMerchantSessionWithResilience<UserProfile, PortalSessionStatus>({
+              bootstrapProfile: async () => {
+                const prof = await ensureOrBootstrapUserProfile(activeUser);
+                if (!cancelled && prof) {
+                  setUserProfile(prof);
+                  setProfileLoading(false);
+                }
+                return prof;
+              },
+              fetchPortalSession: () => fetchPortalSessionStatus(false, 'merchant'),
+              getStoredSessionId: () => getStoredSessionId('merchant'),
+              clearStoredSessionId: () => setStoredSessionId('', 'merchant'),
+              hasFreshAuthIntent: pendingMerchantAuthIntentRef.current !== null,
+              onBootstrapWarning: (bootstrapErr) => {
+                console.warn('Non-fatal merchant profile bootstrap failure:', bootstrapErr);
+                if (!cancelled) {
+                  setProfileLoading(false);
+                }
+              },
+            }),
+            AUTH_FLOW_TIMEOUT_MS,
+            curLang
+          );
+          if (cancelled) return;
+
+          if (outcome.status === 'rejected') {
+            const rejectedMsg =
+              curLang === 'en'
+                ? outcome.messageEn || outcome.messageBn || 'Could not sign in to merchant portal.'
+                : outcome.messageBn || outcome.messageEn || 'মার্চেন্ট পোর্টালে লগইন করা যায়নি।';
+            if (activeUser.email) setRememberedMerchantEmail(activeUser.email);
+            setMerchantExternalError(rejectedMsg);
+            showAuthToastRef.current('error', rejectedMsg);
+            pendingMerchantAuthIntentRef.current = null;
+            lastVerifiedKeyRef.current = null;
+            setVerifyState('rejected');
+            await logoutAccount('merchant').catch(() => {});
+            return;
+          }
+
+          const status = outcome.portalSession!;
+          if (!outcome.profile) {
+            setUserProfile((prev) =>
+              prev && prev.uid === activeUser.uid
+                ? prev
+                : buildFallbackMerchantProfile(activeUser, undefined, null, resolvedTenantId)
+            );
+            setProfileLoading(false);
+          }
+
+          let needsTotp = Boolean(status.totpRequired);
+          const sessionKey = `merchant:${activeUser.uid}:${resolvedTenantId || 'platform'}`;
+          if (registeredSessionKeyRef.current !== sessionKey) {
+            registeredSessionKeyRef.current = sessionKey;
+            try {
+              const rec = await withAuthTimeout(recordLoginSuccessApi('merchant'), 5_000, curLang);
+              if (rec.previousFailedCount > 0 && rec.noticeBn) {
+                setLoginSecurityNotice(curLang === 'en' ? rec.noticeEn || rec.noticeBn : rec.noticeBn);
+              }
+              if (rec.totpRequired) needsTotp = true;
+            } catch {
+              // Non-fatal
+            }
+          }
+
+          lastVerifiedKeyRef.current = verificationKey;
+          setMerchantExternalError(null);
+          setPortalSession(status);
+          setTotpChallengePortal(needsTotp ? 'merchant' : null);
+          setVerifyState('verified');
+
+          // Sync Google/Password providers, handle verified email transfer & duplicate merge, and auto-claim any paid_unclaimed payments
+          void syncAccountProvidersApi('merchant').catch(() => {});
+          void autoClaimUnclaimedPaymentsApi('merchant')
+            .then((claimRes) => {
+              if (!cancelled && claimRes.claimedCount > 0 && claimRes.messageBn) {
+                showAuthToastRef.current('success', claimRes.messageBn);
+              }
+            })
+            .catch(() => {});
+
+          const savedNext = sessionStorage.getItem(MERCHANT_NEXT_KEY);
+          if (savedNext) {
+            sessionStorage.removeItem(MERCHANT_NEXT_KEY);
+            if (isSafePortalRedirectPath(savedNext, 'merchant')) {
+              navigateToRef.current(savedNext, true);
+            }
+          } else if (window.location.search.includes('mode=')) {
+            navigateToRef.current(buildTenantPrefixedPath('/login', urlTenantSlug), true);
+          }
+          return;
+        }
 
         const verifyPromise = (async () => {
           let bootstrapped: UserProfile | null = null;
           if (shouldBootstrap) {
-            bootstrapped = await ensureOrBootstrapUserProfile(firebaseUser);
+            bootstrapped = await ensureOrBootstrapUserProfile(activeUser);
             if (!cancelled && bootstrapped) {
               setUserProfile(bootstrapped);
               setProfileLoading(false);
             }
           }
 
-          const status = await fetchPortalSessionStatus();
+          const status = await fetchPortalSessionStatus(false, activeAuthPortal);
           return { bootstrapped, status };
         })();
 
@@ -541,19 +689,15 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             setAdminExternalError(revokedMsg);
             await logAdminPortalAuthAttempt({
               outcome: 'rejected',
-              email: firebaseUser.email || undefined,
+              email: activeUser.email || undefined,
               reasonBn: status.sessionIdleExpired
                 ? 'দীর্ঘ সময় নিষ্ক্রিয় থাকায় সেশনের মেয়াদ শেষ হয়েছে।'
                 : 'সেশন বাতিল করা হয়েছে।',
             });
-          } else if (resolved.portal === 'merchant') {
-            if (firebaseUser.email) setRememberedMerchantEmail(firebaseUser.email);
-            setMerchantExternalError(revokedMsg);
-            showAuthToast('error', revokedMsg);
-            pendingMerchantAuthIntentRef.current = null;
           }
+          lastVerifiedKeyRef.current = null;
           setVerifyState('rejected');
-          await logoutAccount().catch(() => {});
+          await logoutAccount(activeAuthPortal).catch(() => {});
           return;
         }
 
@@ -564,18 +708,19 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             const rejectedEn =
               status.adminRejectedReasonEn || 'This account does not have admin permission.';
             setAdminRejectedReason({ bn: rejectedBn, en: rejectedEn });
+            lastVerifiedKeyRef.current = null;
             setVerifyState('rejected');
             await logAdminPortalAuthAttempt({
               outcome: 'rejected',
-              email: firebaseUser.email || undefined,
+              email: activeUser.email || undefined,
               reasonBn: rejectedBn,
             });
-            await logoutAccount().catch(() => {});
+            await logoutAccount('admin').catch(() => {});
             return;
           }
 
           let needsTotp = Boolean(status.totpRequired);
-          const sessionKey = `admin:${firebaseUser.uid}:${resolvedTenantId || 'platform'}`;
+          const sessionKey = `admin:${activeUser.uid}:${resolvedTenantId || 'platform'}`;
           if (registeredSessionKeyRef.current !== sessionKey) {
             registeredSessionKeyRef.current = sessionKey;
             try {
@@ -589,14 +734,15 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             }
           }
 
-          if (loggedAdminSuccessUidRef.current !== firebaseUser.uid) {
-            loggedAdminSuccessUidRef.current = firebaseUser.uid;
+          if (loggedAdminSuccessUidRef.current !== activeUser.uid) {
+            loggedAdminSuccessUidRef.current = activeUser.uid;
             void logAdminPortalAuthAttempt({
               outcome: 'success',
-              email: firebaseUser.email || undefined,
+              email: activeUser.email || undefined,
             });
           }
 
+          lastVerifiedKeyRef.current = verificationKey;
           setAdminRejectedReason(null);
           setAdminExternalError(null);
           setPortalSession(status);
@@ -607,84 +753,20 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
           if (savedNext) {
             sessionStorage.removeItem(ADMIN_NEXT_KEY);
             if (isSafePortalRedirectPath(savedNext, 'admin')) {
-              navigateTo(savedNext, true);
+              navigateToRef.current(savedNext, true);
             }
           }
           return;
         }
 
-        if (resolved.portal === 'merchant') {
-          if (!status.merchantAllowed) {
-            const merchantMsg =
-              curLang === 'en'
-                ? status.merchantRejectedReasonEn ||
-                  status.merchantRejectedReasonBn ||
-                  'This account cannot access the merchant portal.'
-                : status.merchantRejectedReasonBn ||
-                  'এই অ্যাকাউন্ট দিয়ে মার্চেন্ট পোর্টালে প্রবেশ করা যাবে না।';
-            if (firebaseUser.email) setRememberedMerchantEmail(firebaseUser.email);
-            setMerchantExternalError(merchantMsg);
-            showAuthToast('error', merchantMsg);
-            pendingMerchantAuthIntentRef.current = null;
-            setVerifyState('rejected');
-            await logoutAccount().catch(() => {});
-            return;
-          }
-
-          let needsTotp = Boolean(status.totpRequired);
-          const sessionKey = `merchant:${firebaseUser.uid}:${resolvedTenantId || 'platform'}`;
-          if (registeredSessionKeyRef.current !== sessionKey) {
-            registeredSessionKeyRef.current = sessionKey;
-            try {
-              const rec = await withAuthTimeout(recordLoginSuccessApi('merchant'), 5_000, curLang);
-              if (rec.previousFailedCount > 0 && rec.noticeBn) {
-                setLoginSecurityNotice(curLang === 'en' ? rec.noticeEn || rec.noticeBn : rec.noticeBn);
-              }
-              if (rec.totpRequired) needsTotp = true;
-            } catch {
-              // Non-fatal
-            }
-          }
-
-          setMerchantExternalError(null);
-          setPortalSession(status);
-          setTotpChallengePortal(needsTotp ? 'merchant' : null);
-          setVerifyState('verified');
-
-          const intent = pendingMerchantAuthIntentRef.current;
-          pendingMerchantAuthIntentRef.current = null;
-          if (intent === 'register') {
-            showAuthToast(
-              'success',
-              curLang === 'en'
-                ? 'Account created successfully! Welcome to your dashboard.'
-                : 'অ্যাকাউন্ট সফলভাবে তৈরি হয়েছে! ড্যাশবোর্ডে স্বাগতম।'
-            );
-          } else if (intent === 'login' || intent === 'google') {
-            showAuthToast(
-              'success',
-              curLang === 'en' ? 'Signed in successfully!' : 'লগইন সফল হয়েছে!'
-            );
-          }
-
-          const savedNext = sessionStorage.getItem(MERCHANT_NEXT_KEY);
-          if (savedNext) {
-            sessionStorage.removeItem(MERCHANT_NEXT_KEY);
-            if (isSafePortalRedirectPath(savedNext, 'merchant')) {
-              navigateTo(savedNext, true);
-            }
-          } else if (window.location.search.includes('mode=')) {
-            navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
-          }
-          return;
-        }
-
+        lastVerifiedKeyRef.current = verificationKey;
         setPortalSession(status);
         setVerifyState('verified');
       } catch (err) {
         if (cancelled) return;
         const curLang = languageRef.current;
         const isApiDown = err instanceof ApiUnavailableError;
+        lastVerifiedKeyRef.current = null;
         if (resolved.portal === 'admin') {
           if (isApiDown) {
             setAdminExternalError(getFriendlyApiErrorMessage(curLang));
@@ -697,15 +779,15 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             });
           }
           setVerifyState('rejected');
-          await logoutAccount().catch(() => {});
+          await logoutAccount('admin').catch(() => {});
         } else if (resolved.portal === 'merchant') {
           const merchantErrMsg = mapPortalAuthError(err, curLang);
-          if (firebaseUser.email) setRememberedMerchantEmail(firebaseUser.email);
+          if (activeUser.email) setRememberedMerchantEmail(activeUser.email);
           setMerchantExternalError(merchantErrMsg);
-          showAuthToast('error', merchantErrMsg);
+          showAuthToastRef.current('error', merchantErrMsg);
           pendingMerchantAuthIntentRef.current = null;
           setVerifyState('rejected');
-          await logoutAccount().catch(() => {});
+          await logoutAccount('merchant').catch(() => {});
         } else {
           setVerifyState('verified');
         }
@@ -718,31 +800,118 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
     };
   }, [
     authReady,
-    firebaseUser,
+    firebaseUid,
     tenantCtxLoading,
     tenantCtx?.notFoundSlug,
     resolvedTenantId,
     urlTenantSlug,
     resolved.portal,
     resolved.adminInviteToken,
-    navigateTo,
-    showAuthToast,
   ]);
+
+  // Fire login/register success toast ONLY when the merchant dashboard actually renders
+  useEffect(() => {
+    const merchantDashboardVisible =
+      resolved.portal === 'merchant' &&
+      Boolean(firebaseUser) &&
+      verifyState === 'verified' &&
+      Boolean(portalSession?.merchantAllowed) &&
+      totpChallengePortal !== 'merchant';
+
+    if (!merchantDashboardVisible) return;
+    const intent = pendingMerchantAuthIntentRef.current;
+    if (!intent) return;
+    pendingMerchantAuthIntentRef.current = null;
+    const curLang = languageRef.current;
+    if (intent === 'register') {
+      showAuthToastRef.current(
+        'success',
+        curLang === 'en'
+          ? 'Account created successfully! Welcome to your dashboard.'
+          : 'অ্যাকাউন্ট সফলভাবে তৈরি হয়েছে! ড্যাশবোর্ডে স্বাগতম।'
+      );
+    } else if (intent === 'login' || intent === 'google') {
+      showAuthToastRef.current(
+        'success',
+        curLang === 'en' ? 'Signed in successfully!' : 'লগইন সফল হয়েছে!'
+      );
+    }
+  }, [
+    resolved.portal,
+    firebaseUser,
+    verifyState,
+    portalSession?.merchantAllowed,
+    totpChallengePortal,
+  ]);
+
+  // Strip ?mode=login|register|reset when already verified in merchant dashboard
+  useEffect(() => {
+    if (
+      resolved.portal === 'merchant' &&
+      verifyState === 'verified' &&
+      portalSession?.merchantAllowed &&
+      locationState.search.includes('mode=')
+    ) {
+      navigateToRef.current(buildTenantPrefixedPath('/login', urlTenantSlug), true);
+    }
+  }, [
+    resolved.portal,
+    verifyState,
+    portalSession?.merchantAllowed,
+    locationState.search,
+    urlTenantSlug,
+  ]);
+
+  // Immediate in-tab force logout whenever any API response returns 401 SESSION_REVOKED
+  useEffect(() => {
+    if (!firebaseUser || verifyState !== 'verified') return;
+    if (resolved.portal !== 'admin' && resolved.portal !== 'merchant') return;
+    const targetPortal: AuthPortalScope = resolved.portal;
+    let handled = false;
+    const onRevoked = (ev: Event) => {
+      if (handled) return;
+      handled = true;
+      const detail = (ev as CustomEvent<{ messageBn?: string; messageEn?: string }>).detail;
+      const isEn = languageRef.current === 'en';
+      const msg = isEn
+        ? detail?.messageEn || 'This device session has been revoked. Please log in again.'
+        : detail?.messageBn || 'এই ডিভাইসের সেশন বাতিল করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।';
+      if (targetPortal === 'admin') {
+        setAdminExternalError(msg);
+      } else {
+        setMerchantExternalError(msg);
+        showAuthToastRef.current('error', msg);
+      }
+      void logoutAccount(targetPortal).catch(() => {});
+    };
+    window.addEventListener(SESSION_REVOKED_WINDOW_EVENT, onRevoked);
+    return () => window.removeEventListener(SESSION_REVOKED_WINDOW_EVENT, onRevoked);
+  }, [firebaseUser, verifyState, resolved.portal]);
 
   // Periodic active-session heartbeat to enforce idle timeouts & remote revocations
   useEffect(() => {
     if (!firebaseUser || verifyState !== 'verified') return;
     if (resolved.portal !== 'admin' && resolved.portal !== 'merchant') return;
+    const targetPortal: AuthPortalScope = resolved.portal;
     const timer = setInterval(() => {
       if (!navigator.onLine) return;
-      void heartbeatSessionApi().then(async (res) => {
+      void heartbeatSessionApi(targetPortal).then(async (res) => {
         if (res.revoked || res.idleExpired) {
+          const isEn = languageRef.current === 'en';
           const msg = res.idleExpired
-            ? 'দীর্ঘ সময় নিষ্ক্রিয় থাকায় আপনার সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার লগইন করুন।'
-            : 'এই ডিভাইসের সেশন বাতিল করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।';
-          if (resolved.portal === 'admin') setAdminExternalError(msg);
-          else setMerchantExternalError(msg);
-          await logoutAccount().catch(() => {});
+            ? isEn
+              ? 'Your session expired due to inactivity. Please log in again.'
+              : 'দীর্ঘ সময় নিষ্ক্রিয় থাকায় আপনার সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার লগইন করুন।'
+            : isEn
+              ? 'This device session has been revoked. Please log in again.'
+              : 'এই ডিভাইসের সেশন বাতিল করা হয়েছে। অনুগ্রহ করে আবার লগইন করুন।';
+          if (targetPortal === 'admin') {
+            setAdminExternalError(msg);
+          } else {
+            setMerchantExternalError(msg);
+            showAuthToastRef.current('error', msg);
+          }
+          await logoutAccount(targetPortal).catch(() => {});
         }
       });
     }, 3 * 60_000);
@@ -894,6 +1063,39 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
       return <PublicRechargePage token={resolved.rechargeToken} maintenance={maintenance} />;
     }
 
+    // 1a-ii. Public Guest Plan Checkout (/checkout/:planId)
+    if (resolved.portal === 'checkout' && resolved.checkoutPlanId) {
+      return (
+        <PublicPlanCheckoutPage
+          planId={resolved.checkoutPlanId}
+          plans={plans}
+          plansLoading={plansLoading}
+          initialReturnRef={resolved.paymentReturnRef}
+          onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
+          onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}
+          onOpenLogin={() => navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug))}
+          onCompleteToDashboard={(toastMsg) => {
+            if (toastMsg) showAuthToast('success', toastMsg);
+            navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
+          }}
+        />
+      );
+    }
+
+    // 1a-iii. Public Paid-But-Unclaimed Payment Recovery (/claim)
+    if (resolved.portal === 'claim') {
+      return (
+        <PublicClaimPaymentPage
+          onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
+          onOpenLogin={() => navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug))}
+          onClaimCompleteToDashboard={(toastMsg) => {
+            showAuthToast('success', toastMsg);
+            navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
+          }}
+        />
+      );
+    }
+
     // 1b. Admin Staff Invite Acceptance Page (/admin/invite/:token)
     if (resolved.adminInviteToken) {
       return (
@@ -980,7 +1182,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
               email={firebaseUser.email || ''}
               onVerified={() => setTotpChallengePortal(null)}
               onCancelSignOut={() => {
-                void logoutAccount().finally(() => {
+                void logoutAccount('admin').finally(() => {
                   setTotpChallengePortal(null);
                   navigateTo(buildTenantPrefixedPath('/admin', urlTenantSlug), true);
                 });
@@ -1007,6 +1209,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
         return (
           <AdminPanel
+            key={`admin:${effectiveAdminUser.uid}`}
             adminUser={effectiveAdminUser}
             portalSession={portalSession}
             plans={plans}
@@ -1058,6 +1261,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
               pendingMerchantAuthIntentRef.current = intent;
             }}
             onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
+            onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}
             onSyncModeUrl={(mode) => {
               const target =
                 mode === 'register'
@@ -1072,24 +1276,9 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
       }
 
       if (verifyState === 'verified' && portalSession?.merchantAllowed) {
-        const effectiveMerchantUser: UserProfile = userProfile ?? {
-          uid: firebaseUser.uid,
-          name:
-            firebaseUser.displayName ||
-            (firebaseUser.email ? firebaseUser.email.split('@')[0] : '') ||
-            'ব্যবহারকারী',
-          email: firebaseUser.email || '',
-          role: 'customer',
-          isActive: true,
-          planId: null,
-          planName: null,
-          smsBalance: 0,
-          totalCreditsGiven: 0,
-          totalSent: 0,
-          totalPending: 0,
-          createdAt: null,
-          updatedAt: null,
-        };
+        const effectiveMerchantUser: UserProfile =
+          userProfile ??
+          buildFallbackMerchantProfile(firebaseUser, undefined, null, effectiveTenantId);
 
         if (totpChallengePortal === 'merchant') {
           return (
@@ -1098,7 +1287,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
               email={firebaseUser.email || effectiveMerchantUser.email}
               onVerified={() => setTotpChallengePortal(null)}
               onCancelSignOut={() => {
-                void logoutAccount().finally(() => {
+                void logoutAccount('merchant').finally(() => {
                   setTotpChallengePortal(null);
                   navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
                 });
@@ -1109,6 +1298,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 
         return (
           <CustomerPanel
+            key={`merchant:${effectiveMerchantUser.uid}`}
             user={effectiveMerchantUser}
             plans={plans}
             plansLoading={plansLoading}
@@ -1152,6 +1342,7 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             pendingMerchantAuthIntentRef.current = intent;
           }}
           onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
+          onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}
           onSyncModeUrl={(mode) => {
             const target =
               mode === 'register'
@@ -1184,6 +1375,18 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
             navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug));
           }
         }}
+        onSelectPlan={(planId) => {
+          if (firebaseUser && userProfile) {
+            navigateTo(
+              buildTenantPrefixedPath(`/login/plans?plan=${encodeURIComponent(planId)}`, urlTenantSlug)
+            );
+          } else {
+            navigateTo(
+              buildTenantPrefixedPath(`/checkout/${encodeURIComponent(planId)}`, urlTenantSlug)
+            );
+          }
+        }}
+        onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}
         onEnterPanel={() => navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug))}
         onNavigateStatus={() => navigateTo(buildTenantPrefixedPath('/status', urlTenantSlug))}
         onNavigateDocs={() => navigateTo(buildTenantPrefixedPath('/docs', urlTenantSlug))}
@@ -1245,16 +1448,53 @@ function SendXApp({ authReady, firebaseUser }: SendXAppProps) {
 }
 
 export default function App() {
-  const [authReady, setAuthReady] = useState(false);
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [locationState, setLocationState] = useState(() => ({
+    pathname: typeof window !== 'undefined' ? window.location.pathname : '/',
+    search: typeof window !== 'undefined' ? window.location.search : '',
+  }));
+
+  const navigateTo = useCallback((to: string, replace: boolean = false) => {
+    const url = new URL(to, window.location.origin);
+    const nextPath = url.pathname + url.search;
+    const currentPath = window.location.pathname + window.location.search;
+    if (nextPath !== currentPath) {
+      if (replace) {
+        window.history.replaceState({}, '', nextPath);
+      } else {
+        window.history.pushState({}, '', nextPath);
+      }
+    }
+    setLocationState({ pathname: url.pathname, search: url.search });
+  }, []);
 
   useEffect(() => {
-    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
-      setFirebaseUser(fbUser);
-      setAuthReady(true);
+    const onPopState = () => {
+      setLocationState({
+        pathname: window.location.pathname,
+        search: window.location.search,
+      });
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const [merchantAuthReady, setMerchantAuthReady] = useState(false);
+  const [merchantUser, setMerchantUser] = useState<User | null>(null);
+  const [adminAuthReady, setAdminAuthReady] = useState(false);
+  const [adminUser, setAdminUser] = useState<User | null>(null);
+
+  useEffect(() => {
+    const unsubMerchant = onAuthStateChanged(merchantAuth, (fbUser) => {
+      setMerchantUser(fbUser);
+      setMerchantAuthReady(true);
+    });
+    const unsubAdmin = onAuthStateChanged(adminAuth, (fbUser) => {
+      setAdminUser(fbUser);
+      setAdminAuthReady(true);
     });
     return () => {
-      unsubAuth();
+      unsubMerchant();
+      unsubAdmin();
     };
   }, []);
 
@@ -1268,10 +1508,27 @@ export default function App() {
       });
   }, []);
 
+  const resolved = resolvePortalFromLocation(locationState.pathname, locationState.search);
+  const activeAuthPortal: AuthPortalScope =
+    resolved.portal === 'admin' || resolved.portal === 'setup' ? 'admin' : 'merchant';
+
+  // Synchronously align the active portal auth/db context before rendering children
+  setActiveAuthPortal(activeAuthPortal);
+
+  const authReady = activeAuthPortal === 'admin' ? adminAuthReady : merchantAuthReady;
+  const firebaseUser = activeAuthPortal === 'admin' ? adminUser : merchantUser;
+
   return (
     <ErrorBoundary>
-      <PreferencesProvider uid={firebaseUser?.uid ?? null}>
-        <SendXApp authReady={authReady} firebaseUser={firebaseUser} />
+      <PreferencesProvider uid={firebaseUser?.uid ?? null} portal={activeAuthPortal}>
+        <SendXApp
+          authReady={authReady}
+          firebaseUser={firebaseUser}
+          activeAuthPortal={activeAuthPortal}
+          locationState={locationState}
+          resolved={resolved}
+          navigateTo={navigateTo}
+        />
       </PreferencesProvider>
     </ErrorBoundary>
   );

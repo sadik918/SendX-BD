@@ -48,7 +48,13 @@ export function clearPortalOfflineStorageAndSw(
           key.startsWith(SNAPSHOT_PREFIX) ||
           key.startsWith(DRAFT_PREFIX);
         if (!isOfflineKey) continue;
-        if (portal === 'all' || key.includes(portal) || (uid && key.includes(uid))) {
+        if (portal === 'all') {
+          toRemove.push(key);
+        } else if (uid) {
+          if (key.includes(uid)) {
+            toRemove.push(key);
+          }
+        } else if (key.includes(portal)) {
           toRemove.push(key);
         }
       }

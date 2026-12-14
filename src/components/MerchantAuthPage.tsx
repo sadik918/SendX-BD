@@ -1,11 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, CheckCircle2, Eye, EyeOff, Info, KeyRound } from 'lucide-react';
+import type { FirebaseError } from 'firebase/app';
+import {
+  GoogleAuthProvider,
+  linkWithCredential,
+  signInWithEmailAndPassword,
+  type AuthCredential,
+} from 'firebase/auth';
+import { ArrowLeft, CheckCircle2, Eye, EyeOff, Info, KeyRound, Link2, ReceiptText } from 'lucide-react';
 import {
   ApiUnavailableError,
   getActiveUiLanguage,
   getFriendlyApiErrorMessage,
   isLikelyRawParseOrNetworkError,
 } from '../config/apiConfig';
+import { merchantAuth } from '../lib/firebase';
+import { syncAccountProvidersApi } from '../services/featureService';
 import {
   loginGoogleOnly,
   loginOnlyCredentials,
@@ -17,6 +26,7 @@ import {
   LoginLockoutError,
   loginPrecheckApi,
   recordLoginFailureApi,
+  setStoredSessionId,
 } from '../services/prompt11Service';
 import type { PublicSiteContent } from '../types/models';
 import {
@@ -46,6 +56,7 @@ interface MerchantAuthPageProps {
   onNotifyToast?: (kind: 'success' | 'error', message: string) => void;
   onBeginAuthIntent?: (intent: 'login' | 'register' | 'google') => void;
   onNavigateHome: () => void;
+  onNavigateClaim?: () => void;
   onSyncModeUrl: (mode: 'login' | 'register' | 'reset') => void;
 }
 
@@ -175,6 +186,7 @@ export function MerchantAuthPage({
   onNotifyToast,
   onBeginAuthIntent,
   onNavigateHome,
+  onNavigateClaim,
   onSyncModeUrl,
 }: MerchantAuthPageProps) {
   const { edition } = useBrand();
@@ -197,6 +209,11 @@ export function MerchantAuthPage({
   const [error, setError] = useState<string | null>(externalError);
   const [offerLoginOnExists, setOfferLoginOnExists] = useState(false);
   const [resetSentNotice, setResetSentNotice] = useState<string | null>(null);
+  const [pendingGoogleLink, setPendingGoogleLink] = useState<{
+    email: string;
+    credential: AuthCredential;
+  } | null>(null);
+  const [pendingLinkPassword, setPendingLinkPassword] = useState('');
   const [attemptedSubmit, setAttemptedSubmit] = useState(false);
   const [touched, setTouched] = useState<{
     name: boolean;
@@ -303,6 +320,7 @@ export function MerchantAuthPage({
         setResetSentNotice(noticeMsg);
         onNotifyToast?.('success', noticeMsg);
       } else if (effectiveMode === 'register') {
+        setStoredSessionId('', 'merchant');
         onBeginAuthIntent?.('register');
         await withAuthTimeout(
           (async () => {
@@ -318,6 +336,7 @@ export function MerchantAuthPage({
           language
         );
       } else {
+        setStoredSessionId('', 'merchant');
         onBeginAuthIntent?.('login');
         await withAuthTimeout(
           (async () => {
@@ -328,7 +347,7 @@ export function MerchantAuthPage({
               language,
             });
             try {
-              await loginOnlyCredentials(trimmedEmail, password);
+              await loginOnlyCredentials(trimmedEmail, password, 'merchant');
             } catch (loginErr) {
               const rec = await recordLoginFailureApi({
                 email: trimmedEmail,
@@ -366,14 +385,77 @@ export function MerchantAuthPage({
     setError(null);
     setOfferLoginOnExists(false);
     setResetSentNotice(null);
+    setPendingGoogleLink(null);
+    setPendingLinkPassword('');
     onClearExternalError?.();
+    setStoredSessionId('', 'merchant');
     onBeginAuthIntent?.('google');
     setSubmitting(true);
     try {
-      await withAuthTimeout(loginGoogleOnly(), AUTH_FLOW_TIMEOUT_MS, language);
+      await withAuthTimeout(loginGoogleOnly('merchant'), AUTH_FLOW_TIMEOUT_MS, language);
+    } catch (err) {
+      const code = String((err as { code?: unknown })?.code ?? '');
+      if (code === 'auth/account-exists-with-different-credential') {
+        const pendingCred = GoogleAuthProvider.credentialFromError(err as FirebaseError);
+        const existingEmail = String(
+          (err as { customData?: { email?: string } })?.customData?.email || email.trim()
+        )
+          .trim()
+          .toLowerCase();
+        if (pendingCred && existingEmail) {
+          setPendingGoogleLink({ email: existingEmail, credential: pendingCred });
+          setEmail(existingEmail);
+          onRememberEmail?.(existingEmail);
+          setError(null);
+          return;
+        }
+      }
+      const mapped = mapPortalAuthError(err, language);
+      setError(mapped);
+      onNotifyToast?.('error', mapped);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleConfirmPendingGoogleLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingGoogleLink || submitting) return;
+    if (pendingLinkPassword.length < 6) {
+      setError(tr('আপনার বর্তমান পাসওয়ার্ড লিখুন।', 'Enter your existing account password.'));
+      return;
+    }
+    setError(null);
+    setSubmitting(true);
+    setStoredSessionId('', 'merchant');
+    onBeginAuthIntent?.('google');
+    try {
+      await withAuthTimeout(
+        (async () => {
+          const signedIn = await signInWithEmailAndPassword(
+            merchantAuth,
+            pendingGoogleLink.email,
+            pendingLinkPassword
+          );
+          await linkWithCredential(signedIn.user, pendingGoogleLink.credential);
+          await syncAccountProvidersApi('merchant').catch(() => null);
+        })(),
+        AUTH_FLOW_TIMEOUT_MS,
+        language
+      );
+      setPendingGoogleLink(null);
+      setPendingLinkPassword('');
+      onNotifyToast?.(
+        'success',
+        tr(
+          'Google অ্যাকাউন্ট একই অ্যাকাউন্টে যুক্ত হয়েছে — এখন থেকে পাসওয়ার্ড বা Google দুটিতেই লগইন করতে পারবেন।',
+          'Google linked to your existing account — you can now sign in with either method.'
+        )
+      );
     } catch (err) {
       const mapped = mapPortalAuthError(err, language);
       setError(mapped);
+      setPendingLinkPassword('');
       onNotifyToast?.('error', mapped);
     } finally {
       setSubmitting(false);
@@ -536,6 +618,9 @@ export function MerchantAuthPage({
                   value={name}
                   onChange={(e) => {
                     setName(e.target.value);
+                    if (error) setError(null);
+                    if (offerLoginOnExists) setOfferLoginOnExists(false);
+                    onClearExternalError?.();
                     if (!touched.name) setTouched((t) => ({ ...t, name: true }));
                   }}
                   onBlur={() => setTouched((t) => ({ ...t, name: true }))}
@@ -567,6 +652,10 @@ export function MerchantAuthPage({
                 value={email}
                 onChange={(e) => {
                   setEmail(e.target.value);
+                  if (error) setError(null);
+                  if (offerLoginOnExists) setOfferLoginOnExists(false);
+                  if (resetSentNotice) setResetSentNotice(null);
+                  onClearExternalError?.();
                   if (!touched.email) setTouched((t) => ({ ...t, email: true }));
                 }}
                 onBlur={() => setTouched((t) => ({ ...t, email: true }))}
@@ -602,6 +691,8 @@ export function MerchantAuthPage({
                   value={phone}
                   onChange={(e) => {
                     setPhone(e.target.value);
+                    if (error) setError(null);
+                    onClearExternalError?.();
                     if (!touched.phone) setTouched((t) => ({ ...t, phone: true }));
                   }}
                   onBlur={() => setTouched((t) => ({ ...t, phone: true }))}
@@ -649,6 +740,9 @@ export function MerchantAuthPage({
                     value={password}
                     onChange={(e) => {
                       setPassword(e.target.value);
+                      if (error) setError(null);
+                      if (offerLoginOnExists) setOfferLoginOnExists(false);
+                      onClearExternalError?.();
                       if (!touched.password) setTouched((t) => ({ ...t, password: true }));
                     }}
                     onBlur={() => setTouched((t) => ({ ...t, password: true }))}
@@ -720,6 +814,8 @@ export function MerchantAuthPage({
                     checked={acceptedTerms}
                     onChange={(e) => {
                       setAcceptedTerms(e.target.checked);
+                      if (error) setError(null);
+                      onClearExternalError?.();
                       setTouched((t) => ({ ...t, terms: true }));
                     }}
                     data-testid="merchant-terms-checkbox"
@@ -862,9 +958,85 @@ export function MerchantAuthPage({
                 >
                   {tr('Google দিয়ে চালিয়ে যান', 'Continue with Google')}
                 </button>
+
+                {onNavigateClaim && (
+                  <div className="pt-1 text-center">
+                    <button
+                      type="button"
+                      onClick={onNavigateClaim}
+                      data-testid="merchant-auth-claim-link"
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0E6B5C] hover:underline cursor-pointer"
+                    >
+                      <ReceiptText className="w-3.5 h-3.5" />
+                      {tr(
+                        'পেমেন্ট করেছি, অ্যাকাউন্ট পাইনি? এখানে ক্লেইম করুন',
+                        'Paid already but no account? Claim here'
+                      )}
+                    </button>
+                  </div>
+                )}
               </>
             )}
           </form>
+
+          {pendingGoogleLink && (
+            <form
+              onSubmit={handleConfirmPendingGoogleLink}
+              data-testid="pending-google-link-box"
+              className="rounded-2xl bg-[#FFFDF8] border-2 border-[#E9A426] p-4 space-y-3"
+            >
+              <div className="flex items-start gap-2 text-[#122622]">
+                <Link2 className="w-4 h-4 text-[#0E6B5C] shrink-0 mt-0.5" />
+                <div className="space-y-1 text-xs leading-relaxed">
+                  <p className="font-bold text-sm text-[#122622]">
+                    {tr(
+                      'একই ইমেইলে অ্যাকাউন্ট পাওয়া গেছে — Google যুক্ত করুন',
+                      'Existing Account Found — Link Google Once'
+                    )}
+                  </p>
+                  <p className="text-[#4E5E59]">
+                    {tr(
+                      `${pendingGoogleLink.email} ইমেইলে আগে থেকেই পাসওয়ার্ড অ্যাকাউন্ট আছে। নিরাপত্তার জন্য একবার পাসওয়ার্ড নিশ্চিত করুন — Google স্বয়ংক্রিয়ভাবে এই একই অ্যাকাউন্টে (ওয়ালেট, প্ল্যান ও API key সহ) যুক্ত হয়ে যাবে।`,
+                      `${pendingGoogleLink.email} already has a password account. Confirm your password once to automatically link Google to the exact same account.`
+                    )}
+                  </p>
+                </div>
+              </div>
+              <input
+                type="password"
+                value={pendingLinkPassword}
+                onChange={(e) => setPendingLinkPassword(e.target.value)}
+                placeholder={tr('আপনার বর্তমান পাসওয়ার্ড লিখুন', 'Enter your existing password')}
+                minLength={6}
+                required
+                data-testid="pending-google-link-password"
+                className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-white border border-[#D8D1C5] text-sm text-[#122622]"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  data-testid="pending-google-link-submit"
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  {submitting
+                    ? tr('লিংক করা হচ্ছে...', 'Linking...')
+                    : tr('পাসওয়ার্ড নিশ্চিত করে Google যুক্ত করুন', 'Confirm Password & Link Google')}
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setPendingGoogleLink(null);
+                    setPendingLinkPassword('');
+                  }}
+                  className="min-h-[40px] px-3 py-2 rounded-xl border border-[#D8D1C5] bg-white text-xs font-semibold text-[#5A6A65] cursor-pointer"
+                >
+                  {tr('বাতিল', 'Cancel')}
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       </main>
 

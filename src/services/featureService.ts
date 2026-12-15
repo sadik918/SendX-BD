@@ -679,24 +679,57 @@ export async function createPublicPlanCheckoutApi(payload: {
   buyerName: string;
   buyerPhone: string;
   buyerEmail: string;
+  idempotencyKey?: string;
+  retryReference?: string;
 }): Promise<PublicPlanCheckoutCreateResponse> {
   const res = await apiFetch('/api/public/plan-checkout', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
     body: JSON.stringify(payload),
   });
-  const data = (await res.json()) as Partial<PublicPlanCheckoutCreateResponse> & {
+  const data = (await res.json().catch(() => ({}))) as Partial<PublicPlanCheckoutCreateResponse> & {
     ok?: boolean;
     errorCode?: string;
     message?: string;
+    messageBn?: string;
+    warningBn?: string;
+    error?: string;
+    purchaseId?: string;
+    canRetry?: boolean;
   };
+  const errMsg =
+    (typeof data.message === 'string' && data.message.trim()) ||
+    (typeof data.messageBn === 'string' && data.messageBn.trim()) ||
+    (typeof data.warningBn === 'string' && data.warningBn.trim()) ||
+    (typeof data.error === 'string' && data.error.trim()) ||
+    'PayVerify পেমেন্ট সেশন তৈরি করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।';
+
   if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'পেমেন্ট শুরু করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।');
+    const err = new Error(errMsg) as Error & {
+      errorCode?: string;
+      reference?: string;
+      purchaseId?: string;
+    };
+    if (typeof data.errorCode === 'string') err.errorCode = data.errorCode;
+    if (typeof data.reference === 'string') err.reference = data.reference;
+    if (typeof data.purchaseId === 'string') err.purchaseId = data.purchaseId;
+    throw err;
   }
+
+  const checkoutUrl = typeof data.checkoutUrl === 'string' ? data.checkoutUrl.trim() : '';
+  if (!/^https?:\/\//i.test(checkoutUrl)) {
+    const err = new Error(
+      (typeof data.warningBn === 'string' && data.warningBn.trim()) ||
+        'PayVerify পেমেন্ট লিংক তৈরি হয়নি। পেমেন্ট সেটিংস যাচাই করে আবার চেষ্টা করুন।'
+    ) as Error & { reference?: string };
+    if (typeof data.reference === 'string') err.reference = data.reference;
+    throw err;
+  }
+
   return {
     ok: true,
     reference: String(data.reference || ''),
-    checkoutUrl: String(data.checkoutUrl || ''),
+    checkoutUrl,
     claimToken: String(data.claimToken || ''),
     amountBdt: Number(data.amountBdt || 0),
     smsCount: Number(data.smsCount || 0),

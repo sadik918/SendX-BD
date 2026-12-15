@@ -33,7 +33,13 @@ import { PURCHASE_EXPIRY_MS } from '../utils/paymentApiRules';
 import { buildTenantPrefixedPath } from '../utils/portalRules';
 import { evaluateTenantBoundary, normalizeTenantId } from '../utils/prompt13Rules';
 import {
+  buildCheckoutDedupeSignature,
+  canReuseFailedCheckoutRecord,
+  hasRealPendingCheckoutSession,
+} from '../utils/checkoutSessionRules';
+import {
   createPayVerifyCheckout,
+  readSavedPayVerifyConfig,
   type BackendServiceContext,
   type ServerFirebaseConfig,
 } from './paymentAndApiRoutes';
@@ -41,6 +47,7 @@ import { lookupFirebaseTokenUser } from './portalAuthRoutes';
 import { writeAdminAudit } from './prompt05Routes';
 import { requireAdminActorOrSend } from './prompt09Routes';
 import { getTenantSettingDoc, resolveRequestTenantContext } from './prompt13Routes';
+import { APP_ENVIRONMENT } from '../config/firebaseConfig';
 
 // =============================================================================
 // Helpers: Rate Limiting, HMAC Claim Tokens, IDs
@@ -563,15 +570,105 @@ export function registerFeatureRoutes(params: {
       const amountBdt = Number(plan.priceBdt || 0);
       const planName = String(plan.name || planId);
 
-      const secretDocId = scopedTid ? `tenant_${scopedTid}_payverify` : 'payverify';
-      const [secretSnap, pubPayment, existingAccount] = await Promise.all([
-        getDoc(doc(db, 'serverSecrets', secretDocId)),
+      const [savedPv, pubPayment, existingAccount] = await Promise.all([
+        readSavedPayVerifyConfig(db, scopedTid),
         getTenantSettingDoc(db, scopedTid, 'paymentPublic'),
         checkExistingCustomerAccount(db, buyerEmail, buyerPhone),
       ]);
 
-      const purchaseId = randomDocId('pur');
-      const reference = generateGuestReference();
+      const cleanIdempotencyKey =
+        typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim().slice(0, 80) : '';
+      const cleanRetryReference =
+        typeof req.body?.retryReference === 'string' ? req.body.retryReference.trim().slice(0, 64) : '';
+      const dedupeSignature = buildCheckoutDedupeSignature({
+        scopeId: `guest:${buyerEmail.toLowerCase()}`,
+        type: 'plan',
+        planId: String(plan.id || planId),
+      });
+
+      const recentGuestSnap = await getDocs(
+        query(collection(db, 'purchases'), where('buyerEmail', '==', buyerEmail), limit(15))
+      ).catch(() => null);
+
+      const nowMs = Date.now();
+      let reusableFailedGuest: { id: string; reference: string; attemptCount: number } | null = null;
+      if (recentGuestSnap && !recentGuestSnap.empty) {
+        for (const d of recentGuestSnap.docs) {
+          const data = d.data();
+          const expMs = toMillisSafe(data.expiresAt) ?? 0;
+          const docRef = typeof data.reference === 'string' ? data.reference.trim() : '';
+          const docIdem = typeof data.idempotencyKey === 'string' ? data.idempotencyKey.trim() : '';
+          const docSig = typeof data.dedupeSignature === 'string' ? data.dedupeSignature.trim() : '';
+          const matchesIntent =
+            (cleanIdempotencyKey && docIdem === cleanIdempotencyKey) ||
+            (cleanRetryReference && docRef === cleanRetryReference) ||
+            (docSig && docSig === dedupeSignature);
+
+          if (
+            matchesIntent &&
+            hasRealPendingCheckoutSession(
+              {
+                status: typeof data.status === 'string' ? data.status : null,
+                checkoutUrl: typeof data.checkoutUrl === 'string' ? data.checkoutUrl : null,
+                expiresAtMs: expMs,
+              },
+              nowMs
+            )
+          ) {
+            res.status(200).json({
+              ok: true,
+              reused: true,
+              purchaseId: d.id,
+              reference: docRef,
+              planId: String(plan.id || planId),
+              planName,
+              smsCount,
+              amountBdt,
+              status: 'payment_pending',
+              expiresAtMs: expMs,
+              checkoutUrl: String(data.checkoutUrl),
+              warningBn: null,
+              payVerifyConfigured: savedPv.isCompleteForCheckout,
+              paymentInstructionsBn:
+                pubPayment && typeof pubPayment.instructionsBn === 'string'
+                  ? pubPayment.instructionsBn
+                  : null,
+              existingAccount,
+            });
+            return;
+          }
+
+          if (
+            !reusableFailedGuest &&
+            docRef &&
+            canReuseFailedCheckoutRecord(
+              {
+                status: typeof data.status === 'string' ? data.status : null,
+                reference: docRef,
+                idempotencyKey: docIdem || null,
+                dedupeSignature: docSig || null,
+                updatedAtMs: toMillisSafe(data.updatedAt) ?? toMillisSafe(data.createdAt) ?? 0,
+              },
+              {
+                retryReference: cleanRetryReference || null,
+                idempotencyKey: cleanIdempotencyKey || null,
+                dedupeSignature,
+                nowMs,
+              }
+            )
+          ) {
+            reusableFailedGuest = {
+              id: d.id,
+              reference: docRef,
+              attemptCount: Number(data.attemptCount || 1),
+            };
+          }
+        }
+      }
+
+      const purchaseId = reusableFailedGuest ? reusableFailedGuest.id : randomDocId('pur');
+      const reference = reusableFailedGuest ? reusableFailedGuest.reference : generateGuestReference();
+      const nextAttemptCount = reusableFailedGuest ? reusableFailedGuest.attemptCount + 1 : 1;
       const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
       const origin = resolveRequestOrigin(req);
       const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
@@ -583,26 +680,23 @@ export function registerFeatureRoutes(params: {
         scopedTid ? `?tenant=${encodeURIComponent(scopedTid)}` : ''
       }`;
 
-      const pvSecrets = secretSnap.exists() ? secretSnap.data() : {};
-      const pvBaseUrl = typeof pvSecrets.baseUrl === 'string' ? pvSecrets.baseUrl.trim() : '';
-      const pvStoreId = typeof pvSecrets.storeId === 'string' ? pvSecrets.storeId.trim() : '';
-      const pvStoreKey = typeof pvSecrets.storeKey === 'string' ? pvSecrets.storeKey.trim() : '';
-
       const pvResult = await createPayVerifyCheckout({
-        baseUrl: pvBaseUrl,
-        storeId: pvStoreId,
-        storeKey: pvStoreKey,
+        baseUrl: savedPv.baseUrl,
+        storeId: savedPv.storeId,
+        storeKey: savedPv.storeKey,
         reference,
         amountBdt,
         customerName: buyerName,
         customerEmail: buyerEmail,
+        customerPhone: buyerPhone,
         returnUrl,
         webhookUrl,
         description: `${planName} (${smsCount} SMS)`,
       });
 
-      await setDoc(doc(db, 'purchases', purchaseId), {
+      const baseGuestDoc: Record<string, unknown> = {
         tenantId: scopedTid,
+        environment: APP_ENVIRONMENT,
         reference,
         userId: null,
         userName: buyerName,
@@ -615,17 +709,14 @@ export function registerFeatureRoutes(params: {
         planName,
         smsCount,
         amountBdt,
-        status: 'payment_pending',
         source: 'guest_checkout',
         websiteId: null,
         websiteName: null,
-        checkoutUrl: pvResult.checkoutUrl,
         transactionId: null,
         submittedTrxId: null,
         webhookVerified: false,
         paidAmountBdt: null,
         paidAt: null,
-        expiresAt: Timestamp.fromMillis(expiresAtMs),
         claimExpiresAtMs: null,
         claimedByUserId: null,
         claimedAt: null,
@@ -638,9 +729,60 @@ export function registerFeatureRoutes(params: {
         manualMarkReason: null,
         manualMarkedBy: null,
         manualMarkedByName: null,
-        createdAt: serverTimestamp(),
+        idempotencyKey: cleanIdempotencyKey || null,
+        dedupeSignature,
+        attemptCount: nextAttemptCount,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (!reusableFailedGuest) {
+        baseGuestDoc.createdAt = serverTimestamp();
+      }
+
+      if (!pvResult.checkoutUrl) {
+        const failureCode = pvResult.errorCode || 'PAYVERIFY_CHECKOUT_FAILED';
+        const failureReasonBn =
+          pvResult.errorBn ||
+          pvResult.warningBn ||
+          'PayVerify পেমেন্ট সেশন তৈরি করা যায়নি। একটু পর আবার চেষ্টা করুন।';
+
+        await setDoc(
+          doc(db, 'purchases', purchaseId),
+          {
+            ...baseGuestDoc,
+            status: 'failed',
+            checkoutUrl: null,
+            expiresAt: null,
+            failureCode,
+            failureReasonBn,
+            failureHttpStatus: pvResult.httpStatus,
+          },
+          { merge: true }
+        );
+
+        res.status(pvResult.isConfigError ? 422 : 502).json({
+          ok: false,
+          errorCode: failureCode,
+          message: failureReasonBn,
+          purchaseId,
+          reference,
+          canRetry: true,
+        });
+        return;
+      }
+
+      await setDoc(
+        doc(db, 'purchases', purchaseId),
+        {
+          ...baseGuestDoc,
+          status: 'payment_pending',
+          checkoutUrl: pvResult.checkoutUrl,
+          expiresAt: Timestamp.fromMillis(expiresAtMs),
+          failureCode: null,
+          failureReasonBn: null,
+          failureHttpStatus: null,
+        },
+        { merge: true }
+      );
 
       res.status(201).json({
         ok: true,
@@ -653,8 +795,8 @@ export function registerFeatureRoutes(params: {
         status: 'payment_pending',
         expiresAtMs,
         checkoutUrl: pvResult.checkoutUrl,
-        warningBn: pvResult.warningBn,
-        payVerifyConfigured: Boolean(pvBaseUrl && pvStoreKey),
+        warningBn: null,
+        payVerifyConfigured: savedPv.isCompleteForCheckout,
         paymentInstructionsBn:
           pubPayment && typeof pubPayment.instructionsBn === 'string'
             ? pubPayment.instructionsBn
@@ -916,19 +1058,97 @@ export function registerFeatureRoutes(params: {
       const amountBdt = Number(plan.priceBdt || 0);
       const planName = String(plan.name || planId);
 
-      const secretDocId = scopedTid ? `tenant_${scopedTid}_payverify` : 'payverify';
-      const [secretSnap, existingAccount] = await Promise.all([
-        getDoc(doc(db, 'serverSecrets', secretDocId)),
+      const [savedPv, existingAccount] = await Promise.all([
+        readSavedPayVerifyConfig(db, scopedTid),
         checkExistingCustomerAccount(db, buyerEmail, buyerPhone),
       ]);
 
-      const pvSecrets = secretSnap.exists() ? secretSnap.data() : {};
-      const pvBaseUrl = typeof pvSecrets.baseUrl === 'string' ? pvSecrets.baseUrl.trim() : '';
-      const pvStoreId = typeof pvSecrets.storeId === 'string' ? pvSecrets.storeId.trim() : '';
-      const pvStoreKey = typeof pvSecrets.storeKey === 'string' ? pvSecrets.storeKey.trim() : '';
+      const cleanIdempotencyKey =
+        typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim().slice(0, 80) : '';
+      const cleanRetryReference =
+        typeof req.body?.retryReference === 'string' ? req.body.retryReference.trim().slice(0, 64) : '';
+      const dedupeSignature = buildCheckoutDedupeSignature({
+        scopeId: `guest:${buyerEmail.toLowerCase()}`,
+        type: 'plan',
+        planId: String(plan.id || planId),
+      });
 
-      const purchaseId = randomDocId('pur');
-      const reference = generateGuestReference();
+      const recentPlanGuestSnap = await getDocs(
+        query(collection(db, 'purchases'), where('buyerEmail', '==', buyerEmail), limit(15))
+      ).catch(() => null);
+
+      const nowMs = Date.now();
+      let reusableFailedDoc: { id: string; reference: string; attemptCount: number } | null = null;
+      if (recentPlanGuestSnap && !recentPlanGuestSnap.empty) {
+        for (const d of recentPlanGuestSnap.docs) {
+          const data = d.data();
+          const expMs = toMillisSafe(data.expiresAt) ?? 0;
+          const docRef = typeof data.reference === 'string' ? data.reference.trim() : '';
+          const docIdem = typeof data.idempotencyKey === 'string' ? data.idempotencyKey.trim() : '';
+          const docSig = typeof data.dedupeSignature === 'string' ? data.dedupeSignature.trim() : '';
+          const matchesIntent =
+            (cleanIdempotencyKey && docIdem === cleanIdempotencyKey) ||
+            (cleanRetryReference && docRef === cleanRetryReference) ||
+            (docSig && docSig === dedupeSignature);
+
+          if (
+            matchesIntent &&
+            hasRealPendingCheckoutSession(
+              {
+                status: typeof data.status === 'string' ? data.status : null,
+                checkoutUrl: typeof data.checkoutUrl === 'string' ? data.checkoutUrl : null,
+                expiresAtMs: expMs,
+              },
+              nowMs
+            )
+          ) {
+            const claimToken = signClaimToken(d.id, buyerEmail.toLowerCase());
+            res.status(200).json({
+              ok: true,
+              reused: true,
+              reference: docRef,
+              checkoutUrl: String(data.checkoutUrl),
+              claimToken,
+              amountBdt,
+              smsCount,
+              planName,
+              planId: String(plan.id || planId),
+              existingAccount,
+            });
+            return;
+          }
+
+          if (
+            !reusableFailedDoc &&
+            docRef &&
+            canReuseFailedCheckoutRecord(
+              {
+                status: typeof data.status === 'string' ? data.status : null,
+                reference: docRef,
+                idempotencyKey: docIdem || null,
+                dedupeSignature: docSig || null,
+                updatedAtMs: toMillisSafe(data.updatedAt) ?? toMillisSafe(data.createdAt) ?? 0,
+              },
+              {
+                retryReference: cleanRetryReference || null,
+                idempotencyKey: cleanIdempotencyKey || null,
+                dedupeSignature,
+                nowMs,
+              }
+            )
+          ) {
+            reusableFailedDoc = {
+              id: d.id,
+              reference: docRef,
+              attemptCount: Number(data.attemptCount || 1),
+            };
+          }
+        }
+      }
+
+      const purchaseId = reusableFailedDoc ? reusableFailedDoc.id : randomDocId('pur');
+      const reference = reusableFailedDoc ? reusableFailedDoc.reference : generateGuestReference();
+      const nextAttemptCount = reusableFailedDoc ? reusableFailedDoc.attemptCount + 1 : 1;
       const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
       const origin = resolveRequestOrigin(req);
       const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
@@ -941,31 +1161,22 @@ export function registerFeatureRoutes(params: {
       }`;
 
       const pvResult = await createPayVerifyCheckout({
-        baseUrl: pvBaseUrl,
-        storeId: pvStoreId,
-        storeKey: pvStoreKey,
+        baseUrl: savedPv.baseUrl,
+        storeId: savedPv.storeId,
+        storeKey: savedPv.storeKey,
         reference,
         amountBdt,
         customerName: buyerName,
         customerEmail: buyerEmail,
+        customerPhone: buyerPhone,
         returnUrl,
         webhookUrl,
         description: `${planName} (${smsCount} SMS)`,
       });
 
-      if (!pvResult.checkoutUrl) {
-        res.status(502).json({
-          ok: false,
-          errorCode: 'PAYVERIFY_CHECKOUT_FAILED',
-          message: pvResult.warningBn || 'PayVerify পেমেন্ট লিংক তৈরি করা যায়নি। একটু পর আবার চেষ্টা করুন।',
-        });
-        return;
-      }
-
-      const claimToken = signClaimToken(purchaseId, buyerEmail.toLowerCase());
-
-      await setDoc(doc(db, 'purchases', purchaseId), {
+      const basePlanGuestDoc: Record<string, unknown> = {
         tenantId: scopedTid,
+        environment: APP_ENVIRONMENT,
         reference,
         userId: null,
         userName: buyerName,
@@ -978,17 +1189,14 @@ export function registerFeatureRoutes(params: {
         planName,
         smsCount,
         amountBdt,
-        status: 'payment_pending',
         source: 'guest_checkout',
         websiteId: null,
         websiteName: null,
-        checkoutUrl: pvResult.checkoutUrl,
         transactionId: null,
         submittedTrxId: null,
         webhookVerified: false,
         paidAmountBdt: null,
         paidAt: null,
-        expiresAt: Timestamp.fromMillis(expiresAtMs),
         claimExpiresAtMs: null,
         claimedByUserId: null,
         claimedAt: null,
@@ -1001,9 +1209,62 @@ export function registerFeatureRoutes(params: {
         manualMarkReason: null,
         manualMarkedBy: null,
         manualMarkedByName: null,
-        createdAt: serverTimestamp(),
+        idempotencyKey: cleanIdempotencyKey || null,
+        dedupeSignature,
+        attemptCount: nextAttemptCount,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (!reusableFailedDoc) {
+        basePlanGuestDoc.createdAt = serverTimestamp();
+      }
+
+      if (!pvResult.checkoutUrl) {
+        const failureCode = pvResult.errorCode || 'PAYVERIFY_CHECKOUT_FAILED';
+        const failureReasonBn =
+          pvResult.errorBn ||
+          pvResult.warningBn ||
+          'PayVerify পেমেন্ট লিংক তৈরি করা যায়নি। একটু পর আবার চেষ্টা করুন।';
+
+        await setDoc(
+          doc(db, 'purchases', purchaseId),
+          {
+            ...basePlanGuestDoc,
+            status: 'failed',
+            checkoutUrl: null,
+            expiresAt: null,
+            failureCode,
+            failureReasonBn,
+            failureHttpStatus: pvResult.httpStatus,
+          },
+          { merge: true }
+        );
+
+        res.status(pvResult.isConfigError ? 422 : 502).json({
+          ok: false,
+          errorCode: failureCode,
+          message: failureReasonBn,
+          purchaseId,
+          reference,
+          canRetry: true,
+        });
+        return;
+      }
+
+      const claimToken = signClaimToken(purchaseId, buyerEmail.toLowerCase());
+
+      await setDoc(
+        doc(db, 'purchases', purchaseId),
+        {
+          ...basePlanGuestDoc,
+          status: 'payment_pending',
+          checkoutUrl: pvResult.checkoutUrl,
+          expiresAt: Timestamp.fromMillis(expiresAtMs),
+          failureCode: null,
+          failureReasonBn: null,
+          failureHttpStatus: null,
+        },
+        { merge: true }
+      );
 
       res.status(201).json({
         ok: true,

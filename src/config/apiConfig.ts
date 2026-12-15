@@ -2,17 +2,24 @@
 // Single Source of Truth for API Base URLs, Failover & Resilient JSON Handling
 // =============================================================================
 
+import { APP_ENVIRONMENT } from './firebaseConfig';
+import {
+  DEFAULT_PRODUCTION_WORKER_URL,
+  resolveEnvironmentApiBaseUrls,
+  SENDX_ENV_HEADER,
+} from '../utils/environmentRules';
+
 export const FRIENDLY_API_UNAVAILABLE_BN = 'সার্ভার এখন পাওয়া যাচ্ছে না, একটু পরে চেষ্টা করুন।';
 export const FRIENDLY_API_UNAVAILABLE_EN =
   'Server is currently unavailable, please try again shortly.';
 
 /**
- * Ordered list of API base URLs.
+ * Ordered list of production API base URLs.
  * Primary: Cloudflare Worker.
  * Backup: Append Render backup URL here later (e.g. 'https://sendxbd-api.onrender.com').
  */
 export const DEFAULT_API_BASE_URLS: readonly string[] = [
-  'https://sendxbd.sadikulislam45974.workers.dev',
+  DEFAULT_PRODUCTION_WORKER_URL,
 ];
 
 export const API_FETCH_TIMEOUT_MS = 8_000;
@@ -58,37 +65,44 @@ export function parseApiBaseUrlList(rawList?: string | null): string[] {
 }
 
 function resolveConfiguredApiBaseUrls(): readonly string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  const add = (url: string) => {
-    const normalized = normalizeApiBaseUrl(url);
-    if (normalized && !seen.has(normalized)) {
-      seen.add(normalized);
-      out.push(normalized);
+  const collectList = (rawList?: string, rawSingle?: string): string[] => {
+    const out = parseApiBaseUrlList(rawList);
+    const single = normalizeApiBaseUrl(rawSingle);
+    if (single && !out.includes(single)) {
+      out.push(single);
     }
+    return out;
   };
+
+  let prodApiBaseUrls: string[] = [];
+  let testApiBaseUrls: string[] = [];
+  let genericApiBaseUrls: string[] = [];
 
   try {
     const meta = import.meta as unknown as { env?: Record<string, string | undefined> };
-    for (const u of parseApiBaseUrlList(meta?.env?.VITE_API_BASE_URLS)) {
-      add(u);
-    }
-    if (meta?.env?.VITE_API_BASE_URL) {
-      add(meta.env.VITE_API_BASE_URL);
-    }
+    prodApiBaseUrls = collectList(meta?.env?.VITE_PROD_API_BASE_URLS, meta?.env?.VITE_PROD_API_BASE_URL);
+    testApiBaseUrls = collectList(meta?.env?.VITE_TEST_API_BASE_URLS, meta?.env?.VITE_TEST_API_BASE_URL);
+    genericApiBaseUrls = collectList(meta?.env?.VITE_API_BASE_URLS, meta?.env?.VITE_API_BASE_URL);
   } catch {
     // Non-Vite runtime (e.g. Node unit tests)
   }
 
-  for (const fallback of DEFAULT_API_BASE_URLS) {
-    add(fallback);
-  }
+  const isBrowser = typeof window !== 'undefined' && Boolean(window.location);
+  const hostname = isBrowser ? window.location.hostname : '';
 
-  return Object.freeze(out);
+  return resolveEnvironmentApiBaseUrls({
+    env: APP_ENVIRONMENT,
+    isBrowser,
+    hostname,
+    prodApiBaseUrls,
+    testApiBaseUrls,
+    genericApiBaseUrls,
+    defaultProdApiBaseUrls: DEFAULT_API_BASE_URLS,
+  });
 }
 
 export const API_BASE_URLS: readonly string[] = resolveConfiguredApiBaseUrls();
-export const API_BASE_URL: string = API_BASE_URLS[0] ?? DEFAULT_API_BASE_URLS[0];
+export const API_BASE_URL: string = API_BASE_URLS[0] ?? '';
 
 export function getActiveUiLanguage(): 'bn' | 'en' {
   if (typeof document !== 'undefined') {
@@ -119,6 +133,14 @@ export function getPublicApiBaseUrl(fallbackOrigin?: string): string {
     return window.location.origin.replace(/\/+$/, '');
   }
   return '';
+}
+
+export function getDefaultPayVerifyWebhookUrl(): string {
+  const base = getPublicApiBaseUrl();
+  if (base) {
+    return `${base}/api/payments/payverify/webhook`;
+  }
+  return `${DEFAULT_PRODUCTION_WORKER_URL}/api/payments/payverify/webhook`;
 }
 
 export function isStaticHostingWithoutApiBase(
@@ -308,13 +330,22 @@ export async function apiFetchWithOptions(
   let lastStatus: number | null = null;
   let lastValidGateway5xx: Response | null = null;
 
+  const mergedHeaders = new Headers(init?.headers);
+  if (!mergedHeaders.has(SENDX_ENV_HEADER)) {
+    mergedHeaders.set(SENDX_ENV_HEADER, APP_ENVIRONMENT);
+  }
+  const envTaggedInit: RequestInit = {
+    ...init,
+    headers: mergedHeaders,
+  };
+
   for (let i = 0; i < candidateTargets.length; i++) {
     const target = candidateTargets[i];
     const hasMoreBases = i < candidateTargets.length - 1;
 
     let res: Response;
     try {
-      res = await fetchWithTimeout(target, init, timeoutMs, fetchImpl);
+      res = await fetchWithTimeout(target, envTaggedInit, timeoutMs, fetchImpl);
     } catch {
       continue;
     }

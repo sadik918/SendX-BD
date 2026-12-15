@@ -22,8 +22,12 @@ import {
   type UnclaimedPaymentDateFilter,
   type UnclaimedPaymentRow,
 } from '../../utils/checkoutRecoveryRules';
+import type { AdminActorSession } from '../../types/models';
 import { formatBdtAmount } from '../../utils/paymentClientUtils';
+import type { AdminTabId } from '../../utils/portalRules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
+import { AdminActionButton, AdminSegmentedControl } from './AdminActionUI';
+import { AdminBillingNavStrip } from './AdminBillingNavStrip';
 
 interface AdminUnclaimedPaymentsProps {
   items: readonly UnclaimedPaymentRow[];
@@ -31,6 +35,8 @@ interface AdminUnclaimedPaymentsProps {
   errorMsg: string | null;
   onRetry: () => Promise<void> | void;
   onShowToast: (msg: string, type?: 'success' | 'error') => void;
+  actorSession?: AdminActorSession;
+  onNavigateTab?: (tab: AdminTabId) => void;
   nowMs?: number;
 }
 
@@ -49,6 +55,8 @@ export function AdminUnclaimedPayments({
   errorMsg,
   onRetry,
   onShowToast,
+  actorSession,
+  onNavigateTab,
   nowMs,
 }: AdminUnclaimedPaymentsProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -135,16 +143,22 @@ export function AdminUnclaimedPayments({
           </div>
         </div>
 
-        <button
-          type="button"
+        <AdminActionButton
+          variant="secondary"
+          icon={<RefreshCw className={retrying || loading ? 'animate-spin' : ''} />}
+          loading={retrying || loading}
           onClick={handleRefresh}
-          disabled={retrying || loading}
-          className="btn-secondary-teal min-h-[40px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer"
         >
-          <RefreshCw className={`w-4 h-4 ${retrying || loading ? 'animate-spin' : ''}`} />
-          <span>রিফ্রেশ</span>
-        </button>
+          রিফ্রেশ
+        </AdminActionButton>
       </div>
+
+      {/* Cross-Navigation Strip */}
+      <AdminBillingNavStrip
+        activeTab="unclaimed_payments"
+        actorSession={actorSession}
+        onNavigateTab={onNavigateTab}
+      />
 
       {/* Real Firestore Error Banner */}
       {errorMsg && (
@@ -158,15 +172,14 @@ export function AdminUnclaimedPayments({
               {errorMsg}
             </p>
           </div>
-          <button
-            type="button"
+          <AdminActionButton
+            variant="danger"
+            icon={<RefreshCw />}
+            loading={retrying}
             onClick={handleRefresh}
-            disabled={retrying}
-            className="min-h-[40px] px-4 py-2 rounded-xl bg-[#9B1C1C] hover:bg-[#7F1D1D] text-white text-sm font-semibold inline-flex items-center gap-2 shrink-0 disabled:opacity-60 cursor-pointer"
           >
-            <RefreshCw className={`w-4 h-4 ${retrying ? 'animate-spin' : ''}`} />
-            <span>আবার চেষ্টা করুন</span>
-          </button>
+            আবার চেষ্টা করুন
+          </AdminActionButton>
         </div>
       )}
 
@@ -195,36 +208,16 @@ export function AdminUnclaimedPayments({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2" role="group" aria-label="তারিখ ফিল্টার">
-            {DATE_FILTER_OPTIONS.map((opt) => {
-              const active = dateFilter === opt.id;
-              const countVal = counts[opt.id];
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setDateFilter(opt.id)}
-                  aria-pressed={active}
-                  className={`min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-[#0E6B5C] text-white dark:bg-[#2FBF9B] dark:text-[#0B1F1C] shadow-xs'
-                      : 'bg-[#FAF6F0] dark:bg-[#1A3B35] border border-[#E6DDD0] dark:border-[#24544B] text-[#1A2E2A] dark:text-[#D9ECE6] hover:bg-[#F1EAE0] dark:hover:bg-[#214B43]'
-                  }`}
-                >
-                  <span>{opt.label}</span>
-                  <span
-                    className={`px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${
-                      active
-                        ? 'bg-white/20 text-white dark:bg-[#0B1F1C]/20 dark:text-[#0B1F1C]'
-                        : 'bg-[#E6DDD0] dark:bg-[#14302B] text-[#44544F] dark:text-[#B9CFC8]'
-                    }`}
-                  >
-                    {formatNumber(countVal)}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          <AdminSegmentedControl<UnclaimedPaymentDateFilter>
+            ariaLabel="তারিখ ফিল্টার"
+            value={dateFilter}
+            onChange={setDateFilter}
+            options={DATE_FILTER_OPTIONS.map((opt) => ({
+              value: opt.id,
+              label: opt.label,
+              badge: formatNumber(counts[opt.id]),
+            }))}
+          />
         </div>
       </div>
 
@@ -244,16 +237,17 @@ export function AdminUnclaimedPayments({
           <p className="text-sm font-semibold text-[#5C6B66] dark:text-[#B9CFC8]">
             খোঁজা বা ফিল্টারের সাথে কোনো অদাবিকৃত পেমেন্ট মেলেনি।
           </p>
-          <button
-            type="button"
-            onClick={() => {
-              setSearchQuery('');
-              setDateFilter('all');
-            }}
-            className="btn-secondary-teal min-h-[38px] px-4 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
-          >
-            সব দেখান
-          </button>
+          <div className="flex justify-center">
+            <AdminActionButton
+              variant="secondary"
+              onClick={() => {
+                setSearchQuery('');
+                setDateFilter('all');
+              }}
+            >
+              সব দেখান
+            </AdminActionButton>
+          </div>
         </div>
       ) : (
         <div className="space-y-4">
@@ -396,23 +390,18 @@ export function AdminUnclaimedPayments({
 
                   {/* Actions: Copy Info, Call (tel:), WhatsApp — NO Delete */}
                   <div className="pt-3 border-t border-[#EDE5D8] dark:border-[#24544B] flex flex-wrap items-center gap-2.5">
-                    <button
-                      type="button"
+                    <AdminActionButton
+                      variant="primary"
+                      icon={isCopied ? <Check /> : <Copy />}
                       onClick={() => handleCopyInfo(row)}
-                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] dark:bg-[#2FBF9B] dark:hover:bg-[#4AD4B2] text-white dark:text-[#0B1F1C] text-xs sm:text-sm font-bold inline-flex items-center gap-2 transition-colors cursor-pointer"
                     >
-                      {isCopied ? (
-                        <Check className="w-4 h-4 shrink-0" />
-                      ) : (
-                        <Copy className="w-4 h-4 shrink-0" />
-                      )}
-                      <span>{isCopied ? 'কপি হয়েছে' : 'তথ্য কপি করুন'}</span>
-                    </button>
+                      {isCopied ? 'কপি হয়েছে' : 'তথ্য কপি করুন'}
+                    </AdminActionButton>
 
                     {normalizedPhone && (
                       <a
                         href={`tel:${normalizedPhone}`}
-                        className="btn-secondary-teal min-h-[40px] px-4 py-2 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-2"
+                        className="admin-btn admin-btn-secondary"
                       >
                         <Phone className="w-4 h-4 shrink-0" />
                         <span>কল করুন</span>
@@ -424,7 +413,7 @@ export function AdminUnclaimedPayments({
                         href={whatsappUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="min-h-[40px] px-4 py-2 rounded-xl bg-[#E7F6EF] hover:bg-[#D4EFE2] dark:bg-[#153D31] dark:hover:bg-[#1B4E3F] border border-[#B8E3CD] dark:border-[#2A7861] text-[#0B564A] dark:text-[#5EE6B4] text-xs sm:text-sm font-bold inline-flex items-center gap-2 transition-colors"
+                        className="admin-btn admin-btn-secondary"
                       >
                         <MessageCircle className="w-4 h-4 shrink-0" />
                         <span>WhatsApp</span>

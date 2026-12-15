@@ -44,6 +44,7 @@ import {
 } from '../../utils/prompt09Rules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import { AdminActionButton, AdminSegmentedControl } from './AdminActionUI';
 
 interface AdminReportsProps {
   actorSession?: AdminActorSession;
@@ -298,15 +299,14 @@ export function AdminReports({
             ফলাফল: {formatNumber(filteredMessages.length)} / {formatNumber(messages.length)}টি
           </span>
           {canExport && filteredMessages.length > 0 && (
-            <button
-              type="button"
+            <AdminActionButton
+              variant="secondary"
+              icon={<Download />}
               onClick={() => void handleExportCsv()}
               data-testid="admin-reports-csv-export"
-              className="btn-secondary-teal min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5"
             >
-              <Download className="w-3.5 h-3.5" />
               CSV ডাউনলোড
-            </button>
+            </AdminActionButton>
           )}
         </div>
       </div>
@@ -359,33 +359,16 @@ export function AdminReports({
             <h2 className="text-lg font-bold text-[#122622]">প্রকৃত পরিসংখ্যান</h2>
           </div>
 
-          <div
-            role="group"
-            aria-label="পরিসংখ্যানের সময়সীমা"
-            className="inline-flex rounded-xl bg-[#FAF6F0] p-1 border border-[#E8E2D9]"
-          >
-            {(
-              [
-                { id: 'today', label: 'আজ' },
-                { id: '7d', label: '৭ দিন' },
-                { id: '30d', label: '৩০ দিন' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setAnalyticsRange(opt.id)}
-                data-testid={`analytics-range-${opt.id}`}
-                className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
-                  analyticsRange === opt.id
-                    ? 'bg-white brand-text shadow-xs'
-                    : 'text-[#5A6A65] hover:text-[#122622]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <AdminSegmentedControl
+            ariaLabel="পরিসংখ্যানের সময়সীমা"
+            value={analyticsRange}
+            onChange={setAnalyticsRange}
+            options={[
+              { value: 'today', label: 'আজ', testId: 'analytics-range-today' },
+              { value: '7d', label: '৭ দিন', testId: 'analytics-range-7d' },
+              { value: '30d', label: '৩০ দিন', testId: 'analytics-range-30d' },
+            ]}
+          />
         </div>
 
         <div className={`grid grid-cols-2 ${singleUserMode ? 'lg:grid-cols-2' : 'lg:grid-cols-4'} gap-3`}>
@@ -563,29 +546,17 @@ export function AdminReports({
 
         {/* Breakdown Tabs (Device / SIM / Recipient Prefix / Message Type) */}
         <div className="space-y-3">
-          <div className="flex flex-wrap gap-2">
-            {(
-              [
-                { id: 'device', label: 'ফোন অনুযায়ী' },
-                { id: 'sim', label: 'SIM অনুযায়ী' },
-                { id: 'prefix', label: 'অপারেটর প্রিফিক্স' },
-                { id: 'type', label: 'বার্তার ধরন' },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setIntelBreakdownTab(tab.id)}
-                className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-semibold cursor-pointer ${
-                  intelBreakdownTab === tab.id
-                    ? 'bg-[#0E6B5C] text-white'
-                    : 'bg-[#FAF6F0] border border-[#E5DED3] text-[#44544F]'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+          <AdminSegmentedControl
+            ariaLabel="ডেলিভারি বিশ্লেষণ ধরন"
+            value={intelBreakdownTab}
+            onChange={setIntelBreakdownTab}
+            options={[
+              { value: 'device', label: 'ফোন অনুযায়ী' },
+              { value: 'sim', label: 'SIM অনুযায়ী' },
+              { value: 'prefix', label: 'অপারেটর প্রিফিক্স' },
+              { value: 'type', label: 'বার্তার ধরন' },
+            ]}
+          />
 
           {intelBreakdownTab === 'prefix' && (
             <p className="text-[11px] text-[#5A6A65] bg-[#FAF6F0] px-3 py-2 rounded-xl border border-[#ECE5DA]">
@@ -919,15 +890,14 @@ export function AdminReports({
             className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-xl bg-white border border-[#D8D1C5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0E6B5C]"
           />
         </div>
-        <button
-          type="button"
+        <AdminActionButton
+          variant="secondary"
+          icon={<Filter />}
           data-testid="mobile-report-filter-btn"
           onClick={() => setMobileFilterOpen(true)}
-          className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 shrink-0"
         >
-          <Filter className="w-4 h-4" />
           ফিল্টার{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
-        </button>
+        </AdminActionButton>
       </div>
 
       {/* Desktop Inline Filter Bar */}
@@ -1014,14 +984,14 @@ export function AdminReports({
                 />
               </div>
               {(activeFilterCount > 0 || phoneSearch) && (
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="secondary"
+                  iconOnly
+                  icon={<RotateCcw />}
                   onClick={resetFilters}
                   aria-label="ফিল্টার রিসেট করুন"
-                  className="btn-secondary-teal min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center shrink-0"
-                >
-                  <RotateCcw className="w-4 h-4" />
-                </button>
+                  title="ফিল্টার রিসেট করুন"
+                />
               )}
             </div>
           </div>
@@ -1264,20 +1234,12 @@ export function AdminReports({
           </div>
 
           <div className="flex justify-between gap-2.5 pt-2">
-            <button
-              type="button"
-              onClick={resetFilters}
-              className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold"
-            >
+            <AdminActionButton variant="quiet" icon={<RotateCcw />} onClick={resetFilters}>
               রিসেট
-            </button>
-            <button
-              type="button"
-              onClick={() => setMobileFilterOpen(false)}
-              className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold cursor-pointer"
-            >
+            </AdminActionButton>
+            <AdminActionButton variant="primary" onClick={() => setMobileFilterOpen(false)}>
               প্রয়োগ করুন
-            </button>
+            </AdminActionButton>
           </div>
         </div>
       </Modal>

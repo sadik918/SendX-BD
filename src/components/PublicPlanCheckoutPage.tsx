@@ -336,9 +336,16 @@ export function PublicPlanCheckoutPage({
     };
   }, [viewMode, activeReference, statusOrder, pollStartMs, checkCheckoutStatus]);
 
+  const inFlightCheckoutRef = useRef(false);
+  const retryGuestSessionRef = useRef<{
+    intentKey: string;
+    idempotencyKey: string;
+    retryReference?: string;
+  } | null>(null);
+
   const handleStartPayment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (formBusy || !selectedPlan) return;
+    if (inFlightCheckoutRef.current || formBusy || !selectedPlan) return;
     setErrorMsg(null);
 
     const validation = validateGuestCheckoutInput({
@@ -352,6 +359,16 @@ export function PublicPlanCheckoutPage({
       return;
     }
 
+    const intentKey = `${selectedPlan.id}:${validation.data.buyerEmail.toLowerCase()}`;
+    if (!retryGuestSessionRef.current || retryGuestSessionRef.current.intentKey !== intentKey) {
+      retryGuestSessionRef.current = {
+        intentKey,
+        idempotencyKey: `guest_${selectedPlan.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      };
+    }
+    const attemptSession = retryGuestSessionRef.current;
+
+    inFlightCheckoutRef.current = true;
     setFormBusy(true);
     try {
       const created = await createPublicPlanCheckoutApi({
@@ -359,7 +376,16 @@ export function PublicPlanCheckoutPage({
         buyerName: validation.data.buyerName,
         buyerPhone: validation.data.buyerPhone,
         buyerEmail: validation.data.buyerEmail,
+        idempotencyKey: attemptSession.idempotencyKey,
+        retryReference: attemptSession.retryReference,
       });
+
+      if (!created.checkoutUrl || !/^https?:\/\//i.test(created.checkoutUrl.trim())) {
+        setErrorMsg('PayVerify পেমেন্ট লিংক পাওয়া যায়নি। একটু পর আবার চেষ্টা করুন।');
+        return;
+      }
+
+      retryGuestSessionRef.current = null;
 
       const sessionObj: StoredGuestCheckoutSession = {
         reference: created.reference,
@@ -379,21 +405,27 @@ export function PublicPlanCheckoutPage({
       setActiveOrder(sessionObj);
       setKnownExistingAccount(Boolean(created.existingAccount));
 
-      if (created.checkoutUrl && /^https?:\/\//i.test(created.checkoutUrl.trim())) {
-        setViewMode('redirecting');
-        try {
-          window.location.assign(created.checkoutUrl.trim());
-        } catch {
-          // Direct link remains visible on redirecting view
-        }
-      } else {
-        setErrorMsg('PayVerify পেমেন্ট লিংক পাওয়া যায়নি। একটু পর আবার চেষ্টা করুন।');
+      setViewMode('redirecting');
+      try {
+        window.location.assign(created.checkoutUrl.trim());
+      } catch {
+        // Direct link remains visible on redirecting view
       }
     } catch (err) {
+      const maybeRef =
+        typeof err === 'object' && err !== null && 'reference' in err
+          ? String((err as { reference?: unknown }).reference || '')
+          : '';
+      if (maybeRef && retryGuestSessionRef.current) {
+        retryGuestSessionRef.current.retryReference = maybeRef;
+      }
       setErrorMsg(
-        err instanceof Error ? err.message : 'পেমেন্ট শুরু করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : 'পেমেন্ট শুরু করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'
       );
     } finally {
+      inFlightCheckoutRef.current = false;
       setFormBusy(false);
     }
   };

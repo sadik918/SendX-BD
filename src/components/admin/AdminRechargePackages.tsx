@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
+  Coins,
   Package,
   Pencil,
   Plus,
@@ -15,11 +16,19 @@ import {
   adminToggleRechargePackageActiveApi,
   adminUpdateRechargePackageApi,
 } from '../../services/firestoreService';
-import type { RechargePackageRecord } from '../../types/models';
+import type { AdminActorSession, RechargePackageRecord } from '../../types/models';
 import { validateRechargePackageInput } from '../../utils/adminAccountingRules';
 import { formatBdtAmount } from '../../utils/paymentClientUtils';
+import type { AdminTabId } from '../../utils/portalRules';
+import { canActorAccessTab } from '../../utils/prompt09Rules';
 import { formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import {
+  AdminActionButton,
+  AdminConfirmDialog,
+  AdminSwitch,
+} from './AdminActionUI';
+import { AdminBillingNavStrip } from './AdminBillingNavStrip';
 import { useOffline } from '../OfflineContext';
 
 interface AdminRechargePackagesProps {
@@ -27,6 +36,8 @@ interface AdminRechargePackagesProps {
   loading: boolean;
   errorMsg?: string | null;
   tenantId?: string | null;
+  actorSession?: AdminActorSession;
+  onNavigateTab?: (tab: AdminTabId) => void;
   onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -44,6 +55,8 @@ export function AdminRechargePackages({
   loading,
   errorMsg = null,
   tenantId = null,
+  actorSession,
+  onNavigateTab,
   onShowToast,
 }: AdminRechargePackagesProps) {
   const { isOnline, getBlockedMessage } = useOffline();
@@ -217,16 +230,34 @@ export function AdminRechargePackages({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl sm:text-3xl font-bold text-[#1A2E2A]">রিচার্জ প্যাকেজ</h1>
-        <button
-          type="button"
-          data-testid="add-recharge-package-btn"
-          onClick={openCreateModal}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-4 h-4" />
-          নতুন প্যাকেজ
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onNavigateTab && (!actorSession || canActorAccessTab(actorSession, 'recharge_payments')) && (
+            <AdminActionButton
+              variant="secondary"
+              icon={<Coins />}
+              data-testid="recharge-packages-go-payments-btn"
+              onClick={() => onNavigateTab('recharge_payments')}
+            >
+              রিচার্জ পেমেন্ট
+            </AdminActionButton>
+          )}
+          <AdminActionButton
+            variant="primary"
+            icon={<Plus />}
+            data-testid="add-recharge-package-btn"
+            onClick={openCreateModal}
+          >
+            নতুন প্যাকেজ যোগ করুন
+          </AdminActionButton>
+        </div>
       </div>
+
+      {/* Cross-Navigation Strip */}
+      <AdminBillingNavStrip
+        activeTab="recharge_packages"
+        actorSession={actorSession}
+        onNavigateTab={onNavigateTab}
+      />
 
       {/* Compact Single-Row Summary Strip (Label + Value only) */}
       <section className="card-surface overflow-hidden">
@@ -282,14 +313,13 @@ export function AdminRechargePackages({
           </span>
           <p className="text-base font-bold text-[#1A2E2A]">কোনো প্যাকেজ নেই।</p>
           <div>
-            <button
-              type="button"
+            <AdminActionButton
+              variant="primary"
+              icon={<Plus />}
               onClick={openCreateModal}
-              className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
             >
-              <Plus className="w-4 h-4" />
               নতুন প্যাকেজ যোগ করুন
-            </button>
+            </AdminActionButton>
           </div>
         </div>
       ) : (
@@ -380,47 +410,35 @@ export function AdminRechargePackages({
                       >
                         {isActive ? 'চালু' : 'বন্ধ'}
                       </span>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={isActive}
-                        aria-label={`${pkg.name} ${isActive ? 'বন্ধ করুন' : 'চালু করুন'}`}
-                        data-testid={`toggle-recharge-pkg-${pkg.id}`}
+                      <AdminSwitch
+                        checked={isActive}
                         disabled={isBusy}
-                        onClick={() => void handleToggleActive(pkg)}
-                        className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C] ${
-                          isActive ? 'bg-[#0E6B5C]' : 'bg-[#C9C2B6]'
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
-                            isActive ? 'translate-x-6' : 'translate-x-1'
-                          }`}
-                        />
-                      </button>
+                        testId={`toggle-recharge-pkg-${pkg.id}`}
+                        ariaLabel={`${pkg.name} ${isActive ? 'বন্ধ করুন' : 'চালু করুন'}`}
+                        onChange={() => void handleToggleActive(pkg)}
+                      />
                     </div>
 
                     <div className="flex items-center gap-2">
-                      <button
-                        type="button"
+                      <AdminActionButton
+                        variant="secondary"
+                        icon={<Pencil />}
                         disabled={isBusy}
                         data-testid={`edit-recharge-pkg-${pkg.id}`}
                         onClick={() => openEditModal(pkg)}
-                        className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#0E6B5C]/30 text-[#0E6B5C] hover:bg-[#EEF6F4] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                       >
-                        <Pencil className="w-3.5 h-3.5" />
                         সম্পাদনা
-                      </button>
-                      <button
-                        type="button"
+                      </AdminActionButton>
+                      <AdminActionButton
+                        variant="danger"
+                        icon={<Trash2 />}
+                        iconOnly
                         disabled={isBusy}
                         data-testid={`delete-recharge-pkg-${pkg.id}`}
                         onClick={() => setDeleteTarget(pkg)}
                         aria-label={`${pkg.name} মুছুন`}
-                        className="min-h-[40px] min-w-[40px] px-2.5 rounded-xl border border-[#F0C8C8] text-[#9B1C1C] hover:bg-[#FDF2F2] inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                        title={`${pkg.name} মুছুন`}
+                      />
                     </div>
                   </div>
                 </div>
@@ -543,22 +561,11 @@ export function AdminRechargePackages({
 
           <div className="flex items-center justify-between px-3.5 py-3 rounded-xl bg-[#FAF6F0] border border-[#E6DDD0]">
             <span className="text-sm font-semibold text-[#1A2E2A]">চালু / বন্ধ</span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={form.isActive}
-              aria-label="প্যাকেজ চালু বা বন্ধ"
-              onClick={() => setForm((prev) => ({ ...prev, isActive: !prev.isActive }))}
-              className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
-                form.isActive ? 'bg-[#0E6B5C]' : 'bg-[#C9C2B6]'
-              }`}
-            >
-              <span
-                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
-                  form.isActive ? 'translate-x-6' : 'translate-x-1'
-                }`}
-              />
-            </button>
+            <AdminSwitch
+              checked={form.isActive}
+              ariaLabel="প্যাকেজ চালু বা বন্ধ"
+              onChange={(next) => setForm((prev) => ({ ...prev, isActive: next }))}
+            />
           </div>
 
           {formErr && (
@@ -571,61 +578,48 @@ export function AdminRechargePackages({
           )}
 
           <div className="flex justify-end gap-2.5 pt-2">
-            <button
-              type="button"
+            <AdminActionButton
+              variant="quiet"
               disabled={saving}
               onClick={() => setFormOpen(false)}
-              className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
             >
               বাতিল
-            </button>
-            <button
+            </AdminActionButton>
+            <AdminActionButton
               type="submit"
-              disabled={saving}
+              variant="primary"
+              loading={saving}
+              loadingLabel="সংরক্ষণ হচ্ছে..."
               data-testid="save-recharge-package-btn"
-              className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
             >
-              {saving ? 'সংরক্ষণ হচ্ছে...' : editingPkg ? 'আপডেট করুন' : 'সংরক্ষণ করুন'}
-            </button>
+              {editingPkg ? 'আপডেট করুন' : 'সংরক্ষণ করুন'}
+            </AdminActionButton>
           </div>
         </form>
       </Modal>
 
-      {/* Delete Confirmation Modal */}
-      <Modal
+      {/* Delete Confirmation Dialog */}
+      <AdminConfirmDialog
         open={deleteTarget !== null}
         title="প্যাকেজ মুছে ফেলবেন?"
-        onClose={() => !deleting && setDeleteTarget(null)}
-      >
-        {deleteTarget && (
-          <div className="space-y-4">
-            <p className="text-sm text-[#2A3A35] leading-relaxed">
+        tone="danger"
+        confirmLabel="হ্যাঁ, মুছুন"
+        loadingLabel="মুছে ফেলা হচ্ছে..."
+        cancelLabel="বাতিল"
+        confirmTestId="confirm-delete-recharge-pkg-btn"
+        loading={deleting}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+        description={
+          deleteTarget ? (
+            <>
               <strong data-no-translate="true">{deleteTarget.name}</strong> (
               {formatNumber(deleteTarget.smsCount)} SMS · ৳{formatBdtAmount(deleteTarget.priceBdt)})
               স্থায়ীভাবে মুছে ফেলা হবে।
-            </p>
-            <div className="flex justify-end gap-2.5 pt-1">
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => setDeleteTarget(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
-              >
-                বাতিল
-              </button>
-              <button
-                type="button"
-                disabled={deleting}
-                data-testid="confirm-delete-recharge-pkg-btn"
-                onClick={() => void handleConfirmDelete()}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#9B1C1C] hover:bg-[#7F1616] text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
-              >
-                {deleting ? 'মুছে ফেলা হচ্ছে...' : 'হ্যাঁ, মুছুন'}
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+            </>
+          ) : null
+        }
+      />
     </div>
   );
 }

@@ -8,7 +8,8 @@ import {
 } from 'firebase/auth';
 import { getFirestore, setLogLevel, type Firestore } from 'firebase/firestore';
 import { getStorage, type FirebaseStorage } from 'firebase/storage';
-import firebaseConfig from '../config/firebaseConfig';
+import firebaseConfig, { APP_ENVIRONMENT } from '../config/firebaseConfig';
+import { getEnvironmentPortalAppName } from '../utils/environmentRules';
 import {
   getPortalFirebaseAppName,
   resolveAuthPortalScopeFromPath,
@@ -26,7 +27,7 @@ function initNamedPortalApp(portal: AuthPortalScope): {
   db: Firestore;
   storage: FirebaseStorage;
 } {
-  const appName = getPortalFirebaseAppName(portal);
+  const appName = getEnvironmentPortalAppName(getPortalFirebaseAppName(portal), APP_ENVIRONMENT);
   const existing = getApps().find((a) => a.name === appName);
   const app = existing ?? initializeApp(firebaseConfig, appName);
 

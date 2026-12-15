@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  AlertTriangle,
   BookOpen,
   Check,
   CheckCircle2,
@@ -9,6 +8,7 @@ import {
   Palette,
   Plus,
   RotateCcw,
+  Save,
   ShieldCheck,
   Trash2,
   Upload,
@@ -38,7 +38,7 @@ import { DEFAULT_DEVELOPER_DOCS_CMS } from '../../utils/prompt12Rules';
 import { formatDateTime } from '../../utils/smsUtils';
 import { useBrand } from '../BrandContext';
 import { BrandWordmark } from '../BrandWordmark';
-import { Modal } from '../Modal';
+import { AdminActionButton, AdminConfirmDialog } from './AdminActionUI';
 
 interface AdminBrandingProps {
   editionAudits: EditionAuditRecord[];
@@ -135,6 +135,7 @@ export function AdminBranding({
   const [refundText, setRefundText] = useState(publicSiteContent.refundText);
   const [savingCms, setSavingCms] = useState(false);
   const [cmsFeedback, setCmsFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [confirmRemoveFaqIdx, setConfirmRemoveFaqIdx] = useState<number | null>(null);
 
   // Developer Docs CMS state (/docs)
   const [devIntroBn, setDevIntroBn] = useState(DEFAULT_DEVELOPER_DOCS_CMS.introBn);
@@ -144,6 +145,7 @@ export function AdminBranding({
   const [devDocsFeedback, setDevDocsFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
   );
+  const [confirmRemoveDevFaqIdx, setConfirmRemoveDevFaqIdx] = useState<number | null>(null);
 
   useEffect(() => {
     setBrandName(branding.brandName);
@@ -383,15 +385,14 @@ export function AdminBranding({
     <div className="space-y-8">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">ব্র্যান্ডিং ও এডিশন</h1>
-        <button
-          type="button"
+        <AdminActionButton
+          variant="secondary"
+          icon={<RotateCcw />}
           onClick={() => setResetModalOpen(true)}
           data-testid="reset-branding-btn"
-          className="min-h-[42px] px-4 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm font-semibold text-[#4E5E59] hover:bg-[#FAF6F0] inline-flex items-center gap-2 cursor-pointer"
         >
-          <RotateCcw className="w-4 h-4" />
           আসল ব্র্যান্ডে ফিরুন
-        </button>
+        </AdminActionButton>
       </div>
 
       {/* Honest No-Masking Note */}
@@ -516,9 +517,9 @@ export function AdminBranding({
                 </div>
               </div>
 
-              <label className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#F5EFE6] inline-flex items-center gap-1.5 cursor-pointer">
-                <Upload className="w-3.5 h-3.5 brand-text" />
-                {previewLogoUrl ? 'পরিবর্তন করুন' : 'লোগো আপলোড'}
+              <label className="admin-btn admin-btn-secondary cursor-pointer">
+                <Upload className="w-4 h-4" />
+                <span>{previewLogoUrl ? 'পরিবর্তন করুন' : 'লোগো আপলোড'}</span>
                 <input
                   type="file"
                   accept="image/png,image/jpeg,image/webp"
@@ -686,14 +687,16 @@ export function AdminBranding({
           )}
 
           <div className="flex justify-end">
-            <button
+            <AdminActionButton
               type="submit"
-              disabled={savingBrand}
+              variant="primary"
+              icon={<Save />}
+              loading={savingBrand}
+              loadingLabel="সংরক্ষণ হচ্ছে..."
               data-testid="save-branding-btn"
-              className="min-h-[46px] px-6 py-2.5 rounded-xl brand-bg text-white font-semibold text-sm disabled:opacity-60 cursor-pointer"
             >
-              {savingBrand ? 'সংরক্ষণ হচ্ছে...' : 'ব্র্যান্ডিং সংরক্ষণ করুন'}
-            </button>
+              ব্র্যান্ডিং সংরক্ষণ করুন
+            </AdminActionButton>
           </div>
         </form>
       </div>
@@ -731,14 +734,16 @@ export function AdminBranding({
               সম্পূর্ণ মাল্টি-কাস্টমার SMS প্ল্যাটফর্ম — পাবলিক রেজিস্ট্রেশন, প্ল্যান বিক্রি, ওয়ালেট ব্যালেন্স, PayVerify পেমেন্ট ও রিচার্জ লিংক চালু থাকে।
             </p>
             {edition.mode !== 'provider' && (
-              <button
-                type="button"
-                onClick={() => setPendingEditionTarget('provider')}
-                data-testid="switch-to-provider-btn"
-                className="mt-2 min-h-[40px] px-4 py-1.5 rounded-xl brand-bg text-white text-xs font-semibold cursor-pointer"
-              >
-                Provider মোডে ফিরুন
-              </button>
+              <div className="pt-2">
+                <AdminActionButton
+                  variant="primary"
+                  icon={<ShieldCheck />}
+                  onClick={() => setPendingEditionTarget('provider')}
+                  data-testid="switch-to-provider-btn"
+                >
+                  Provider মোডে ফিরুন
+                </AdminActionButton>
+              </div>
             )}
           </div>
 
@@ -759,14 +764,16 @@ export function AdminBranding({
               শুধুমাত্র মালিকের নিজস্ব ওয়েবসাইটের জন্য — পাবলিক রেজিস্ট্রেশন, প্ল্যান, ওয়ালেট ও রিচার্জ বন্ধ থাকে; মালিকের SMS ওয়ালেট ছাড়াই শুধু SIM স্টক অনুযায়ী যায়।
             </p>
             {edition.mode !== 'single_user' && (
-              <button
-                type="button"
-                onClick={() => setPendingEditionTarget('single_user')}
-                data-testid="switch-to-single-user-btn"
-                className="mt-2 min-h-[40px] px-4 py-1.5 rounded-xl border border-[var(--brand-primary)] brand-text bg-white text-xs font-semibold hover:bg-[var(--brand-soft)] cursor-pointer"
-              >
-                Single-User মোড চালু করুন
-              </button>
+              <div className="pt-2">
+                <AdminActionButton
+                  variant="secondary"
+                  icon={<ShieldCheck />}
+                  onClick={() => setPendingEditionTarget('single_user')}
+                  data-testid="switch-to-single-user-btn"
+                >
+                  Single-User মোড চালু করুন
+                </AdminActionButton>
+              </div>
             )}
           </div>
         </div>
@@ -811,15 +818,14 @@ export function AdminBranding({
             <FileText className="w-5 h-5 brand-text" />
             <h2 className="text-xl font-bold text-[#122622]">পাবলিক FAQ ও নীতিমালা (CMS)</h2>
           </div>
-          <button
-            type="button"
+          <AdminActionButton
+            variant="secondary"
+            icon={<Plus />}
             onClick={handleAddFaq}
             data-testid="cms-add-faq-btn"
-            className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-[#D8D1C5] bg-white text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
           >
-            <Plus className="w-3.5 h-3.5 brand-text" />
             নতুন প্রশ্ন যোগ করুন
-          </button>
+          </AdminActionButton>
         </div>
 
         <form onSubmit={handleSaveCms} className="space-y-5">
@@ -833,15 +839,14 @@ export function AdminBranding({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-[#5A6A65]">প্রশ্ন #{idx + 1}</span>
                   {faqs.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveFaq(idx)}
-                      aria-label="প্রশ্ন মুছুন"
-                      className="min-h-[32px] px-2.5 rounded-lg text-xs font-semibold text-[#9B1C1C] hover:bg-[#FDF2F2] inline-flex items-center gap-1 cursor-pointer"
+                    <AdminActionButton
+                      variant="danger"
+                      icon={<Trash2 />}
+                      onClick={() => setConfirmRemoveFaqIdx(idx)}
+                      aria-label={`প্রশ্ন #${idx + 1} মুছুন`}
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
                       মুছুন
-                    </button>
+                    </AdminActionButton>
                   )}
                 </div>
                 <input
@@ -922,14 +927,16 @@ export function AdminBranding({
           )}
 
           <div className="flex justify-end">
-            <button
+            <AdminActionButton
               type="submit"
-              disabled={savingCms}
+              variant="primary"
+              icon={<Save />}
+              loading={savingCms}
+              loadingLabel="সংরক্ষণ হচ্ছে..."
               data-testid="save-public-cms-btn"
-              className="min-h-[44px] px-6 py-2.5 rounded-xl brand-bg text-white font-semibold text-sm disabled:opacity-60 cursor-pointer"
             >
-              {savingCms ? 'সংরক্ষণ হচ্ছে...' : 'পাবলিক কন্টেন্ট সংরক্ষণ করুন'}
-            </button>
+              পাবলিক কন্টেন্ট সংরক্ষণ করুন
+            </AdminActionButton>
           </div>
         </form>
       </section>
@@ -941,15 +948,14 @@ export function AdminBranding({
             <BookOpen className="w-5 h-5 brand-text" />
             <h2 className="text-xl font-bold text-[#122622]">ডেভেলপার ডক্স কন্টেন্ট (/docs)</h2>
           </div>
-          <button
-            type="button"
+          <AdminActionButton
+            variant="secondary"
+            icon={<Plus />}
             onClick={handleAddDevFaq}
             data-testid="cms-add-dev-faq-btn"
-            className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-[#D8D1C5] bg-white text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
           >
-            <Plus className="w-3.5 h-3.5 brand-text" />
             ডক্স FAQ যোগ করুন
-          </button>
+          </AdminActionButton>
         </div>
 
         <form onSubmit={handleSaveDevDocs} className="space-y-4">
@@ -993,14 +999,14 @@ export function AdminBranding({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-[#5A6A65]">ডক্স প্রশ্ন #{idx + 1}</span>
                   {devFaqs.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveDevFaq(idx)}
-                      className="min-h-[30px] px-2.5 rounded-lg text-xs font-semibold text-[#9B1C1C] hover:bg-[#FDF2F2] inline-flex items-center gap-1 cursor-pointer"
+                    <AdminActionButton
+                      variant="danger"
+                      icon={<Trash2 />}
+                      onClick={() => setConfirmRemoveDevFaqIdx(idx)}
+                      aria-label={`ডক্স প্রশ্ন #${idx + 1} মুছুন`}
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
                       মুছুন
-                    </button>
+                    </AdminActionButton>
                   )}
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
@@ -1055,105 +1061,127 @@ export function AdminBranding({
           )}
 
           <div className="flex justify-end">
-            <button
+            <AdminActionButton
               type="submit"
-              disabled={savingDevDocs}
+              variant="primary"
+              icon={<Save />}
+              loading={savingDevDocs}
+              loadingLabel="সংরক্ষণ হচ্ছে..."
               data-testid="save-developer-docs-cms-btn"
-              className="min-h-[44px] px-6 py-2.5 rounded-xl brand-bg text-white font-semibold text-sm disabled:opacity-60 cursor-pointer"
             >
-              {savingDevDocs ? 'সংরক্ষণ হচ্ছে...' : 'ডেভেলপার ডক্স সংরক্ষণ করুন'}
-            </button>
+              ডেভেলপার ডক্স সংরক্ষণ করুন
+            </AdminActionButton>
           </div>
         </form>
       </section>
 
-      {/* Reset Branding Confirmation Modal */}
-      <Modal
+      {/* Reset Branding Confirmation Dialog */}
+      <AdminConfirmDialog
         open={resetModalOpen}
         title="আসল ব্র্যান্ডে ফিরে যাবেন?"
+        tone="warning"
+        confirmLabel="হ্যাঁ, আসল ব্র্যান্ডে ফিরুন"
+        loadingLabel="ফিরানো হচ্ছে..."
+        cancelLabel="বাতিল"
+        confirmTestId="confirm-reset-branding-btn"
+        loading={resetting}
         onClose={() => !resetting && setResetModalOpen(false)}
-      >
-        <div className="space-y-5">
-          <p className="text-sm text-[#3B4B46] leading-relaxed">
+        onConfirm={() => void handleConfirmResetBrand()}
+        description={
+          <>
             এটি ব্র্যান্ডের নাম <strong>SendX BD</strong>, রঙ <strong>Deep Teal</strong>-এ ফিরিয়ে নেবে এবং আপলোড করা কাস্টম লোগো সরিয়ে দেবে। আপনার অন্যান্য কোনো ডেটা পরিবর্তন হবে না।
-          </p>
-          <div className="flex justify-end gap-2.5">
-            <button
-              type="button"
-              disabled={resetting}
-              onClick={() => setResetModalOpen(false)}
-              className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
-            >
-              বাতিল
-            </button>
-            <button
-              type="button"
-              disabled={resetting}
-              onClick={() => void handleConfirmResetBrand()}
-              data-testid="confirm-reset-branding-btn"
-              className="min-h-[44px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
-            >
-              {resetting ? 'ফিরানো হচ্ছে...' : 'হ্যাঁ, আসল ব্র্যান্ডে ফিরুন'}
-            </button>
-          </div>
-        </div>
-      </Modal>
+          </>
+        }
+      />
 
-      {/* Edition Switch Confirmation Modal */}
-      <Modal
+      {/* Edition Switch Confirmation Dialog */}
+      <AdminConfirmDialog
         open={Boolean(pendingEditionTarget)}
         title={
           pendingEditionTarget === 'single_user'
             ? 'Single-User মোডে পরিবর্তন করবেন?'
             : 'Provider (সাধারণ) মোডে ফিরবেন?'
         }
+        tone="warning"
+        confirmLabel="নিশ্চিত করুন"
+        loadingLabel="পরিবর্তন হচ্ছে..."
+        cancelLabel="বাতিল"
+        confirmTestId="confirm-edition-switch-btn"
+        loading={switchingEdition}
         onClose={() => !switchingEdition && setPendingEditionTarget(null)}
-      >
-        {pendingEditionTarget && (
-          <div className="space-y-4">
-            <div className="rounded-xl bg-[#FFF8EB] border border-[#F3D79B] p-4 flex items-start gap-2.5 text-sm text-[#7A4F00]">
-              <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
-              <div className="space-y-1.5 leading-relaxed">
-                {pendingEditionTarget === 'single_user' ? (
-                  <>
-                    <p>Single-User মোড চালু করলে:</p>
-                    <ul className="list-disc pl-4 space-y-1 text-xs">
-                      <li>পাবলিক রেজিস্ট্রেশন, প্ল্যান ও রিচার্জ লিংক বন্ধ থাকবে।</li>
-                      <li>সাধারণ গ্রাহক অ্যাকাউন্টগুলো লগইন বা SMS পাঠাতে পারবে না।</li>
-                      <li>আপনি নিজের ওয়েবসাইট ও API Key দিয়ে ওয়ালেট ব্যালেন্স ছাড়াই (SIM স্টক অনুযায়ী) SMS পাঠাতে পারবেন।</li>
-                      <li>কোনো গ্রাহক, ওয়ালেট বা রিপোর্ট ডেটা মুছে যাবে না — যেকোনো সময় Provider মোডে ফিরতে পারবেন।</li>
-                    </ul>
-                  </>
-                ) : (
-                  <p>
-                    Provider মোডে ফিরলে পাবলিক রেজিস্ট্রেশন, প্ল্যান বিক্রি, PayVerify পেমেন্ট, রিচার্জ লিংক এবং সংরক্ষিত সব গ্রাহক অ্যাকাউন্ট পুনরায় সক্রিয় হবে।
-                  </p>
-                )}
-              </div>
+        onConfirm={() => void handleConfirmEditionSwitch()}
+        description={
+          pendingEditionTarget === 'single_user' ? (
+            <div className="space-y-1.5">
+              <p>Single-User মোড চালু করলে:</p>
+              <ul className="list-disc pl-4 space-y-1 text-xs">
+                <li>পাবলিক রেজিস্ট্রেশন, প্ল্যান ও রিচার্জ লিংক বন্ধ থাকবে।</li>
+                <li>সাধারণ গ্রাহক অ্যাকাউন্টগুলো লগইন বা SMS পাঠাতে পারবে না।</li>
+                <li>আপনি নিজের ওয়েবসাইট ও API Key দিয়ে ওয়ালেট ব্যালেন্স ছাড়াই (SIM স্টক অনুযায়ী) SMS পাঠাতে পারবেন।</li>
+                <li>কোনো গ্রাহক, ওয়ালেট বা রিপোর্ট ডেটা মুছে যাবে না — যেকোনো সময় Provider মোডে ফিরতে পারবেন।</li>
+              </ul>
             </div>
+          ) : (
+            <>
+              Provider মোডে ফিরলে পাবলিক রেজিস্ট্রেশন, প্ল্যান বিক্রি, PayVerify পেমেন্ট, রিচার্জ লিংক এবং সংরক্ষিত সব গ্রাহক অ্যাকাউন্ট পুনরায় সক্রিয় হবে।
+            </>
+          )
+        }
+      />
 
-            <div className="flex justify-end gap-2.5">
-              <button
-                type="button"
-                disabled={switchingEdition}
-                onClick={() => setPendingEditionTarget(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
-              >
-                বাতিল
-              </button>
-              <button
-                type="button"
-                disabled={switchingEdition}
-                onClick={() => void handleConfirmEditionSwitch()}
-                data-testid="confirm-edition-switch-btn"
-                className="min-h-[44px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
-              >
-                {switchingEdition ? 'পরিবর্তন হচ্ছে...' : 'নিশ্চিত করুন'}
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+      {/* Confirm Remove Public FAQ */}
+      <AdminConfirmDialog
+        open={confirmRemoveFaqIdx !== null}
+        title="প্রশ্নটি মুছে ফেলবেন?"
+        tone="danger"
+        confirmLabel="হ্যাঁ, মুছুন"
+        cancelLabel="বাতিল"
+        onClose={() => setConfirmRemoveFaqIdx(null)}
+        onConfirm={() => {
+          if (confirmRemoveFaqIdx !== null) {
+            handleRemoveFaq(confirmRemoveFaqIdx);
+            setConfirmRemoveFaqIdx(null);
+          }
+        }}
+        description={
+          confirmRemoveFaqIdx !== null ? (
+            <>
+              প্রশ্ন #{confirmRemoveFaqIdx + 1}
+              {faqs[confirmRemoveFaqIdx]?.question
+                ? ` (“${faqs[confirmRemoveFaqIdx].question.slice(0, 60)}”)`
+                : ''}{' '}
+              তালিকা থেকে সরানো হবে। পরিবর্তন কার্যকর করতে পরে “পাবলিক কন্টেন্ট সংরক্ষণ করুন” চাপুন।
+            </>
+          ) : null
+        }
+      />
+
+      {/* Confirm Remove Developer FAQ */}
+      <AdminConfirmDialog
+        open={confirmRemoveDevFaqIdx !== null}
+        title="ডক্স প্রশ্নটি মুছে ফেলবেন?"
+        tone="danger"
+        confirmLabel="হ্যাঁ, মুছুন"
+        cancelLabel="বাতিল"
+        onClose={() => setConfirmRemoveDevFaqIdx(null)}
+        onConfirm={() => {
+          if (confirmRemoveDevFaqIdx !== null) {
+            handleRemoveDevFaq(confirmRemoveDevFaqIdx);
+            setConfirmRemoveDevFaqIdx(null);
+          }
+        }}
+        description={
+          confirmRemoveDevFaqIdx !== null ? (
+            <>
+              ডক্স প্রশ্ন #{confirmRemoveDevFaqIdx + 1}
+              {devFaqs[confirmRemoveDevFaqIdx]?.questionBn
+                ? ` (“${devFaqs[confirmRemoveDevFaqIdx].questionBn.slice(0, 60)}”)`
+                : ''}{' '}
+              তালিকা থেকে সরানো হবে। পরিবর্তন কার্যকর করতে পরে “ডেভেলপার ডক্স সংরক্ষণ করুন” চাপুন।
+            </>
+          ) : null
+        }
+      />
     </div>
   );
 }

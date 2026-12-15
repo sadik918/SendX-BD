@@ -1,6 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import { Download, Search, X } from 'lucide-react';
-import type { PurchaseRecord, UserProfile } from '../../types/models';
+import {
+  CheckCircle2,
+  Download,
+  Package,
+  Plus,
+  RotateCcw,
+  Search,
+  X,
+} from 'lucide-react';
+import type {
+  AdminActorSession,
+  AdminAuditRecord,
+  PaymentAuditRecord,
+  PlanRecord,
+  PurchaseRecord,
+  RechargePackageRecord,
+  UserProfile,
+} from '../../types/models';
 import {
   buildAdminRechargePaymentRows,
   buildRechargePaymentsCsv,
@@ -10,13 +26,33 @@ import {
   type RechargeAccountingStatus,
   type RechargeAccountingStatusFilter,
 } from '../../utils/adminAccountingRules';
+import {
+  isPurchaseManuallyMarkable,
+  isPurchaseReversible,
+} from '../../utils/adminManualOrderRules';
 import { formatBdtAmount } from '../../utils/paymentClientUtils';
+import type { AdminTabId } from '../../utils/portalRules';
+import { canActorAccessTab, canActorPerformPermission } from '../../utils/prompt09Rules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
+import { AdminActionButton, AdminSegmentedControl } from './AdminActionUI';
+import { AdminBillingNavStrip } from './AdminBillingNavStrip';
+import { AdminManualActivityLog } from './AdminManualActivityLog';
+import { AdminManualMarkPaidModal } from './AdminManualMarkPaidModal';
+import { AdminManualOrderModal } from './AdminManualOrderModal';
+import { AdminManualReverseModal } from './AdminManualReverseModal';
 
 interface AdminRechargePaymentsProps {
   purchases: PurchaseRecord[];
   users: UserProfile[];
+  actorSession?: AdminActorSession;
+  plans?: PlanRecord[];
+  rechargePackages?: RechargePackageRecord[];
+  topUpRateBdt?: number;
+  tenantId?: string | null;
+  paymentAudits?: PaymentAuditRecord[];
+  adminAudits?: AdminAuditRecord[];
   nowMs?: number;
+  onNavigateTab?: (tab: AdminTabId) => void;
   onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -60,12 +96,29 @@ function getStatusClass(bucket: RechargeAccountingStatus): string {
 export function AdminRechargePayments({
   purchases,
   users,
+  actorSession,
+  plans = [],
+  rechargePackages = [],
+  topUpRateBdt = 0.3,
+  tenantId = null,
+  paymentAudits = [],
+  adminAudits = [],
   nowMs = Date.now(),
+  onNavigateTab,
   onShowToast,
 }: AdminRechargePaymentsProps) {
   const [search, setSearch] = useState('');
   const [dateFilter, setDateFilter] = useState<AccountingDateFilter>('all');
   const [statusFilter, setStatusFilter] = useState<RechargeAccountingStatusFilter>('all');
+
+  const [manualOrderOpen, setManualOrderOpen] = useState(false);
+  const [markPaidTarget, setMarkPaidTarget] = useState<PurchaseRecord | null>(null);
+  const [reverseTarget, setReverseTarget] = useState<PurchaseRecord | null>(null);
+
+  const canManual = !actorSession || canActorPerformPermission(actorSession, 'manualMarkPaid');
+  const canOpenPackages = Boolean(
+    onNavigateTab && (!actorSession || canActorAccessTab(actorSession, 'recharge_packages'))
+  );
 
   const allRechargeRows = useMemo(
     () => buildAdminRechargePaymentRows(purchases, users),
@@ -101,17 +154,46 @@ export function AdminRechargePayments({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl sm:text-3xl font-bold text-[#1A2E2A]">রিচার্জ পেমেন্ট</h1>
-        <button
-          type="button"
-          data-testid="recharge-payments-export-csv"
-          disabled={filteredRows.length === 0}
-          onClick={handleExportCsv}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <Download className="w-4 h-4" />
-          CSV ডাউনলোড
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {canManual && (
+            <AdminActionButton
+              variant="primary"
+              icon={<Plus />}
+              data-testid="recharge-manual-order-btn"
+              onClick={() => setManualOrderOpen(true)}
+            >
+              ম্যানুয়াল অর্ডার তৈরি করুন
+            </AdminActionButton>
+          )}
+          {canOpenPackages && (
+            <AdminActionButton
+              variant="secondary"
+              icon={<Package />}
+              data-testid="recharge-payments-go-packages-btn"
+              onClick={() => onNavigateTab?.('recharge_packages')}
+            >
+              রিচার্জ প্যাকেজ
+            </AdminActionButton>
+          )}
+          <AdminActionButton
+            variant="secondary"
+            icon={<Download />}
+            data-testid="recharge-payments-export-csv"
+            disabled={filteredRows.length === 0}
+            disabledReason="ডাউনলোড করার মতো কোনো রেকর্ড নেই"
+            onClick={handleExportCsv}
+          >
+            CSV ডাউনলোড
+          </AdminActionButton>
+        </div>
       </div>
+
+      {/* Cross-Navigation Strip */}
+      <AdminBillingNavStrip
+        activeTab="recharge_payments"
+        actorSession={actorSession}
+        onNavigateTab={onNavigateTab}
+      />
 
       {/* Distinct Split Accounting Header: Left Revenue Band, Right Top-Up vs Package Split */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
@@ -202,41 +284,27 @@ export function AdminRechargePayments({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#FAF6F0] border border-[#E6DDD0]">
-            {DATE_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setDateFilter(opt.id)}
-                data-testid={`recharge-date-filter-${opt.id}`}
-                className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                  dateFilter === opt.id
-                    ? 'bg-[#0E6B5C] text-white'
-                    : 'text-[#5C6B66] hover:text-[#1A2E2A]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <AdminSegmentedControl<AccountingDateFilter>
+            ariaLabel="তারিখ ফিল্টার"
+            value={dateFilter}
+            onChange={setDateFilter}
+            options={DATE_OPTIONS.map((opt) => ({
+              value: opt.id,
+              label: opt.label,
+              testId: `recharge-date-filter-${opt.id}`,
+            }))}
+          />
 
-          <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#FAF6F0] border border-[#E6DDD0]">
-            {STATUS_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setStatusFilter(opt.id)}
-                data-testid={`recharge-status-filter-${opt.id}`}
-                className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                  statusFilter === opt.id
-                    ? 'bg-[#0E6B5C] text-white'
-                    : 'text-[#5C6B66] hover:text-[#1A2E2A]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <AdminSegmentedControl<RechargeAccountingStatusFilter>
+            ariaLabel="অবস্থা ফিল্টার"
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={STATUS_OPTIONS.map((opt) => ({
+              value: opt.id,
+              label: opt.label,
+              testId: `recharge-status-filter-${opt.id}`,
+            }))}
+          />
         </div>
       </section>
 
@@ -252,48 +320,113 @@ export function AdminRechargePayments({
         <section className="card-surface overflow-hidden">
           {/* Mobile Card List */}
           <div className="md:hidden divide-y divide-[#EFE9DF]">
-            {filteredRows.map((row) => (
-              <div key={row.id} className="p-4 space-y-2.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div data-no-translate="true" className="text-sm font-bold text-[#1A2E2A] truncate">
-                      {row.merchantName}
+            {filteredRows.map((row) => {
+              const markable = canManual && isPurchaseManuallyMarkable(row.purchase);
+              const reversible = canManual && isPurchaseReversible(row.purchase);
+              const smsText =
+                row.smsCount < 0
+                  ? `-${formatNumber(Math.abs(row.smsCount))} SMS`
+                  : `+${formatNumber(row.smsCount)} SMS`;
+              const amountText =
+                row.amountBdt < 0
+                  ? `-৳${formatBdtAmount(Math.abs(row.amountBdt))}`
+                  : `৳${formatBdtAmount(row.amountBdt)}`;
+
+              return (
+                <div key={row.id} className="p-4 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span data-no-translate="true" className="text-sm font-bold text-[#1A2E2A] truncate">
+                          {row.merchantName}
+                        </span>
+                        {row.isManual && (
+                          <span className="marigold-badge px-1.5 py-0.5 rounded text-[10px] font-bold">
+                            ম্যানুয়াল
+                          </span>
+                        )}
+                      </div>
+                      <div data-no-translate="true" className="text-xs text-[#5C6B66] truncate">
+                        {[row.merchantPhone, row.merchantEmail].filter(Boolean).join(' · ') || '—'}
+                      </div>
                     </div>
-                    <div data-no-translate="true" className="text-xs text-[#5C6B66] truncate">
-                      {[row.merchantPhone, row.merchantEmail].filter(Boolean).join(' · ') || '—'}
+                    <div className="text-right shrink-0 tabular-nums">
+                      <div
+                        className={`text-base font-bold ${
+                          row.amountBdt < 0 ? 'text-[#9B1C1C]' : 'text-[#1A2E2A]'
+                        }`}
+                      >
+                        {amountText}
+                      </div>
+                      <div className={`text-xs ${getStatusClass(row.statusBucket)}`}>
+                        {row.statusLabelBn}
+                      </div>
                     </div>
                   </div>
-                  <div className="text-right shrink-0 tabular-nums">
-                    <div className="text-base font-bold text-[#1A2E2A]">
-                      ৳{formatBdtAmount(row.amountBdt)}
-                    </div>
-                    <div className={`text-xs ${getStatusClass(row.statusBucket)}`}>
-                      {row.statusLabelBn}
-                    </div>
+
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#5C6B66] tabular-nums">
+                    <span
+                      data-no-translate={row.rechargeType === 'package' ? 'true' : undefined}
+                      className={`font-semibold ${
+                        row.isReversal
+                          ? 'text-[#9B1C1C]'
+                          : row.rechargeType === 'package'
+                            ? 'text-[#9A5E06]'
+                            : 'text-[#0E6B5C]'
+                      }`}
+                    >
+                      {row.kindLabelBn}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={`font-bold ${
+                        row.smsCount < 0 ? 'text-[#9B1C1C]' : 'text-[#0E6B5C]'
+                      }`}
+                    >
+                      {smsText}
+                    </span>
+                    {row.paymentMethod && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{row.paymentMethod}</span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span>{row.dateMs ? formatDateTime(new Date(row.dateMs)) : '—'}</span>
                   </div>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#5C6B66] tabular-nums">
-                  <span
-                    data-no-translate={row.rechargeType === 'package' ? 'true' : undefined}
-                    className={`font-semibold ${
-                      row.rechargeType === 'package' ? 'text-[#9A5E06]' : 'text-[#0E6B5C]'
-                    }`}
-                  >
-                    {row.kindLabelBn}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-bold text-[#0E6B5C]">+{formatNumber(row.smsCount)} SMS</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{row.dateMs ? formatDateTime(new Date(row.dateMs)) : '—'}</span>
-                </div>
+                  <div className="flex items-center justify-between gap-2 text-xs font-mono text-[#5C6B66] tabular-nums">
+                    <span className="truncate">TrxID: {row.trxId || '—'}</span>
+                    {row.reference && <span className="shrink-0">{row.reference}</span>}
+                  </div>
 
-                <div className="flex items-center justify-between gap-2 text-xs font-mono text-[#5C6B66] tabular-nums">
-                  <span className="truncate">TrxID: {row.trxId || '—'}</span>
-                  {row.reference && <span className="shrink-0">{row.reference}</span>}
+                  {(markable || reversible) && (
+                    <div className="pt-2 border-t border-[#F0EAE1] flex flex-wrap items-center gap-2">
+                      {markable && (
+                        <AdminActionButton
+                          variant="secondary"
+                          icon={<CheckCircle2 />}
+                          data-testid={`recharge-mark-paid-${row.id}`}
+                          onClick={() => setMarkPaidTarget(row.purchase)}
+                        >
+                          পেইড চিহ্নিত
+                        </AdminActionButton>
+                      )}
+                      {reversible && (
+                        <AdminActionButton
+                          variant="danger"
+                          icon={<RotateCcw />}
+                          data-testid={`recharge-reverse-${row.id}`}
+                          onClick={() => setReverseTarget(row.purchase)}
+                        >
+                          রিভার্স এন্ট্রি
+                        </AdminActionButton>
+                      )}
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Desktop Table */}
@@ -304,56 +437,152 @@ export function AdminRechargePayments({
                   <th className="px-4 py-3 font-semibold whitespace-nowrap">তারিখ</th>
                   <th className="px-4 py-3 font-semibold whitespace-nowrap">মার্চেন্ট</th>
                   <th className="px-4 py-3 font-semibold whitespace-nowrap">ধরন</th>
-                  <th className="px-4 py-3 font-semibold text-right whitespace-nowrap">যোগকৃত SMS</th>
+                  <th className="px-4 py-3 font-semibold text-right whitespace-nowrap">SMS</th>
                   <th className="px-4 py-3 font-semibold text-right whitespace-nowrap">পরিমাণ</th>
-                  <th className="px-4 py-3 font-semibold whitespace-nowrap">TrxID</th>
+                  <th className="px-4 py-3 font-semibold whitespace-nowrap">TrxID / মাধ্যম</th>
                   <th className="px-4 py-3 font-semibold whitespace-nowrap">অবস্থা</th>
+                  {canManual && (
+                    <th className="px-4 py-3 font-semibold text-right whitespace-nowrap">কার্যক্রম</th>
+                  )}
                 </tr>
               </thead>
               <tbody>
-                {filteredRows.map((row) => (
-                  <tr key={row.id}>
-                    <td className="px-4 py-3.5 text-xs text-[#5C6B66] tabular-nums whitespace-nowrap">
-                      {row.dateMs ? formatDateTime(new Date(row.dateMs)) : '—'}
-                    </td>
-                    <td className="px-4 py-3.5 max-w-[230px]">
-                      <div data-no-translate="true" className="font-semibold text-[#1A2E2A] truncate">
-                        {row.merchantName}
-                      </div>
-                      <div data-no-translate="true" className="text-xs text-[#5C6B66] truncate">
-                        {[row.merchantPhone, row.merchantEmail].filter(Boolean).join(' · ') || '—'}
-                      </div>
-                    </td>
-                    <td
-                      data-no-translate={row.rechargeType === 'package' ? 'true' : undefined}
-                      className={`px-4 py-3.5 text-xs font-bold whitespace-nowrap ${
-                        row.rechargeType === 'package' ? 'text-[#9A5E06]' : 'text-[#0E6B5C]'
-                      }`}
-                    >
-                      {row.kindLabelBn}
-                    </td>
-                    <td className="px-4 py-3.5 text-right font-bold text-[#0E6B5C] tabular-nums whitespace-nowrap">
-                      +{formatNumber(row.smsCount)}
-                    </td>
-                    <td className="px-4 py-3.5 text-right font-bold text-[#1A2E2A] tabular-nums whitespace-nowrap">
-                      ৳{formatBdtAmount(row.amountBdt)}
-                    </td>
-                    <td className="px-4 py-3.5 font-mono text-xs text-[#4E5E59] whitespace-nowrap">
-                      <div>{row.trxId || '—'}</div>
-                      {row.reference && (
-                        <div className="text-[11px] text-[#7A8883]">{row.reference}</div>
+                {filteredRows.map((row) => {
+                  const markable = canManual && isPurchaseManuallyMarkable(row.purchase);
+                  const reversible = canManual && isPurchaseReversible(row.purchase);
+                  const smsText =
+                    row.smsCount < 0
+                      ? `-${formatNumber(Math.abs(row.smsCount))}`
+                      : `+${formatNumber(row.smsCount)}`;
+                  const amountText =
+                    row.amountBdt < 0
+                      ? `-৳${formatBdtAmount(Math.abs(row.amountBdt))}`
+                      : `৳${formatBdtAmount(row.amountBdt)}`;
+
+                  return (
+                    <tr key={row.id}>
+                      <td className="px-4 py-3.5 text-xs text-[#5C6B66] tabular-nums whitespace-nowrap">
+                        {row.dateMs ? formatDateTime(new Date(row.dateMs)) : '—'}
+                      </td>
+                      <td className="px-4 py-3.5 max-w-[230px]">
+                        <div className="flex items-center gap-1.5">
+                          <span data-no-translate="true" className="font-semibold text-[#1A2E2A] truncate">
+                            {row.merchantName}
+                          </span>
+                          {row.isManual && (
+                            <span className="marigold-badge px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0">
+                              ম্যানুয়াল
+                            </span>
+                          )}
+                        </div>
+                        <div data-no-translate="true" className="text-xs text-[#5C6B66] truncate">
+                          {[row.merchantPhone, row.merchantEmail].filter(Boolean).join(' · ') || '—'}
+                        </div>
+                      </td>
+                      <td
+                        data-no-translate={row.rechargeType === 'package' ? 'true' : undefined}
+                        className={`px-4 py-3.5 text-xs font-bold whitespace-nowrap ${
+                          row.isReversal
+                            ? 'text-[#9B1C1C]'
+                            : row.rechargeType === 'package'
+                              ? 'text-[#9A5E06]'
+                              : 'text-[#0E6B5C]'
+                        }`}
+                      >
+                        {row.kindLabelBn}
+                      </td>
+                      <td
+                        className={`px-4 py-3.5 text-right font-bold tabular-nums whitespace-nowrap ${
+                          row.smsCount < 0 ? 'text-[#9B1C1C]' : 'text-[#0E6B5C]'
+                        }`}
+                      >
+                        {smsText}
+                      </td>
+                      <td
+                        className={`px-4 py-3.5 text-right font-bold tabular-nums whitespace-nowrap ${
+                          row.amountBdt < 0 ? 'text-[#9B1C1C]' : 'text-[#1A2E2A]'
+                        }`}
+                      >
+                        {amountText}
+                      </td>
+                      <td className="px-4 py-3.5 font-mono text-xs text-[#4E5E59] whitespace-nowrap">
+                        <div>{row.trxId || row.paymentMethod || '—'}</div>
+                        <div className="text-[11px] text-[#7A8883]">
+                          {[row.paymentMethod && row.trxId ? row.paymentMethod : '', row.reference]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </div>
+                      </td>
+                      <td className={`px-4 py-3.5 text-xs whitespace-nowrap ${getStatusClass(row.statusBucket)}`}>
+                        {row.statusLabelBn}
+                      </td>
+                      {canManual && (
+                        <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                          {markable ? (
+                            <AdminActionButton
+                              variant="secondary"
+                              icon={<CheckCircle2 />}
+                              data-testid={`recharge-mark-paid-${row.id}`}
+                              onClick={() => setMarkPaidTarget(row.purchase)}
+                            >
+                              পেইড চিহ্নিত
+                            </AdminActionButton>
+                          ) : reversible ? (
+                            <AdminActionButton
+                              variant="danger"
+                              icon={<RotateCcw />}
+                              data-testid={`recharge-reverse-${row.id}`}
+                              onClick={() => setReverseTarget(row.purchase)}
+                            >
+                              রিভার্স
+                            </AdminActionButton>
+                          ) : (
+                            <span className="text-xs text-[#8E9B96]">—</span>
+                          )}
+                        </td>
                       )}
-                    </td>
-                    <td className={`px-4 py-3.5 text-xs whitespace-nowrap ${getStatusClass(row.statusBucket)}`}>
-                      {row.statusLabelBn}
-                    </td>
-                  </tr>
-                ))}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         </section>
       )}
+
+      {/* Immutable Manual Activity Log */}
+      <AdminManualActivityLog
+        paymentAudits={paymentAudits}
+        adminAudits={adminAudits}
+        categoryFilter="recharge"
+      />
+
+      {/* Modals (Closed by default) */}
+      <AdminManualOrderModal
+        open={manualOrderOpen}
+        defaultCategory="recharge"
+        users={users}
+        plans={plans}
+        rechargePackages={rechargePackages}
+        topUpRateBdt={topUpRateBdt}
+        tenantId={tenantId}
+        onClose={() => setManualOrderOpen(false)}
+        onShowToast={onShowToast}
+      />
+
+      <AdminManualMarkPaidModal
+        purchase={markPaidTarget}
+        users={users}
+        onClose={() => setMarkPaidTarget(null)}
+        onShowToast={onShowToast}
+      />
+
+      <AdminManualReverseModal
+        purchase={reverseTarget}
+        onClose={() => setReverseTarget(null)}
+        onShowToast={onShowToast}
+      />
     </div>
   );
 }
+

@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  CheckoutRequestError,
   createCustomerCheckout,
   fetchPublicPurchaseStatus,
   type CheckoutCreateResult,
@@ -27,12 +28,14 @@ import type {
   PurchaseRequest,
   UserProfile,
 } from '../../types/models';
+import { hasRealPendingCheckoutSession } from '../../utils/checkoutSessionRules';
 import {
   formatBdtAmount,
   formatExpiryCountdown,
   getPurchaseStatusLabelBn,
   getPurchaseStatusLabelEn,
   isPurchaseExpired,
+  type PurchaseStatusV3,
 } from '../../utils/paymentClientUtils';
 import {
   buildPlanHistoryRows,
@@ -128,11 +131,13 @@ export function CustomerPlans({
 
   const activePendingPlanPurchases = useMemo(() => {
     return purchases.filter((p) => {
-      if (p.type !== 'plan' || p.status !== 'payment_pending') return false;
+      if (p.type !== 'plan') return false;
       const expMs =
         p.expiresAt && typeof p.expiresAt.toMillis === 'function' ? p.expiresAt.toMillis() : 0;
-      if (expMs > 0 && isPurchaseExpired(expMs, nowMs)) return false;
-      return true;
+      return hasRealPendingCheckoutSession(
+        { status: p.status, checkoutUrl: p.checkoutUrl, expiresAtMs: expMs },
+        nowMs
+      );
     });
   }, [purchases, nowMs]);
 
@@ -197,14 +202,16 @@ export function CustomerPlans({
     return () => window.clearInterval(interval);
   }, [returnReference, effectiveReturnState.meta.isTerminal, refreshReturnStatus]);
 
-  useEffect(() => {
-    if (!bannerError) return;
-    const timer = window.setTimeout(() => setBannerError(null), 8000);
-    return () => window.clearTimeout(timer);
-  }, [bannerError]);
+  const inFlightRef = useRef(false);
+  const retrySessionRef = useRef<{
+    planId: string;
+    idempotencyKey: string;
+    retryReference?: string;
+  } | null>(null);
 
   const executePlanCheckout = useCallback(
     async (plan: PlanRecord) => {
+      if (inFlightRef.current) return;
       setBannerError(null);
       if (!isOnline) {
         setBannerError({
@@ -213,9 +220,26 @@ export function CustomerPlans({
         });
         return;
       }
+
+      // Reuse the exact same idempotencyKey + retryReference when retrying the same plan
+      if (!retrySessionRef.current || retrySessionRef.current.planId !== plan.id) {
+        retrySessionRef.current = {
+          planId: plan.id,
+          idempotencyKey: `plan_${plan.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        };
+      }
+      const attemptSession = retrySessionRef.current;
+
+      inFlightRef.current = true;
       setSubmittingPlanId(plan.id);
       try {
-        const res = await createCustomerCheckout({ type: 'plan', planId: plan.id });
+        const res = await createCustomerCheckout({
+          type: 'plan',
+          planId: plan.id,
+          idempotencyKey: attemptSession.idempotencyKey,
+          retryReference: attemptSession.retryReference,
+        });
+        retrySessionRef.current = null;
         setConfirmTarget(null);
         if (res.checkoutUrl) {
           setCheckoutModal(res);
@@ -225,22 +249,26 @@ export function CustomerPlans({
             message:
               res.warningBn ||
               tr(
-                'অনলাইন পেমেন্ট লিংক তৈরি করা যায়নি। অনুগ্রহ করে পেমেন্ট সেটিংস যাচাই করে আবার চেষ্টা করুন।',
-                'Could not create online payment link. Please verify payment settings and try again.'
+                'PayVerify পেমেন্ট লিংক তৈরি হয়নি। পেমেন্ট সেটিংস যাচাই করে আবার চেষ্টা করুন।',
+                'Could not create PayVerify payment link. Please verify payment settings and try again.'
               ),
             retryPlan: plan,
           });
         }
       } catch (err) {
+        if (err instanceof CheckoutRequestError && err.reference && retrySessionRef.current) {
+          retrySessionRef.current.retryReference = err.reference;
+        }
         setConfirmTarget(null);
         setBannerError({
           message:
-            err instanceof Error
+            err instanceof Error && err.message.trim()
               ? err.message
-              : tr('পেমেন্ট অর্ডার তৈরি করা যায়নি।', 'Could not create payment order.'),
+              : tr('পেমেন্ট সেশন তৈরি করা যায়নি।', 'Could not create payment session.'),
           retryPlan: plan,
         });
       } finally {
+        inFlightRef.current = false;
         setSubmittingPlanId(null);
       }
     },
@@ -277,9 +305,8 @@ export function CustomerPlans({
     tr,
   ]);
 
-  const statusLabel = (
-    st: 'payment_pending' | 'paid' | 'paid_unclaimed' | 'expired' | 'amount_mismatch' | 'refunded'
-  ) => (language === 'en' ? getPurchaseStatusLabelEn(st) : getPurchaseStatusLabelBn(st));
+  const statusLabel = (st: PurchaseStatusV3) =>
+    language === 'en' ? getPurchaseStatusLabelEn(st) : getPurchaseStatusLabelBn(st);
 
   return (
     <div className="space-y-7" data-testid="merchant-plans-tab">
@@ -486,7 +513,7 @@ export function CustomerPlans({
                     <div className="text-sm font-bold text-[#0E6B5C] dark:text-[#2FBF9B] tabular-nums">
                       ৳{formatBdtAmount(p.amountBdt)} · {formatNumber(p.smsCount)} SMS
                     </div>
-                    {p.checkoutUrl ? (
+                    {p.checkoutUrl && (
                       <a
                         href={p.checkoutUrl}
                         target="_blank"
@@ -496,10 +523,6 @@ export function CustomerPlans({
                         {tr('পেমেন্ট পেজে যান', 'Go to Payment Page')}
                         <ExternalLink className="w-3.5 h-3.5" />
                       </a>
-                    ) : (
-                      <span className="text-xs font-semibold text-[#9A5E06] dark:text-[#FCD34D]">
-                        {tr('পেমেন্ট লিংক অপেক্ষমাণ', 'Payment link pending')}
-                      </span>
                     )}
                   </div>
                 </div>
@@ -678,7 +701,9 @@ export function CustomerPlans({
                 const statusPillClass =
                   effectiveStatus === 'paid'
                     ? 'status-pill-success'
-                    : effectiveStatus === 'amount_mismatch' || effectiveStatus === 'refunded'
+                    : effectiveStatus === 'amount_mismatch' ||
+                        effectiveStatus === 'refunded' ||
+                        effectiveStatus === 'failed'
                       ? 'status-pill-danger'
                       : effectiveStatus === 'expired'
                         ? 'status-pill-neutral'
@@ -753,7 +778,9 @@ export function CustomerPlans({
                       const statusPillClass =
                         effectiveStatus === 'paid'
                           ? 'status-pill-success'
-                          : effectiveStatus === 'amount_mismatch' || effectiveStatus === 'refunded'
+                          : effectiveStatus === 'amount_mismatch' ||
+                              effectiveStatus === 'refunded' ||
+                              effectiveStatus === 'failed'
                             ? 'status-pill-danger'
                             : effectiveStatus === 'expired'
                               ? 'status-pill-neutral'

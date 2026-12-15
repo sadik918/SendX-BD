@@ -65,6 +65,23 @@ import {
   CLAIM_WINDOW_MS,
   normalizeTrxId,
 } from '../utils/checkoutRecoveryRules';
+import {
+  buildCheckoutDedupeSignature,
+  buildPayVerifySessionEndpoints,
+  canReuseFailedCheckoutRecord,
+  extractPayVerifyCheckoutUrl,
+  getPayVerifyConfigMissingError,
+  hasRealPendingCheckoutSession,
+  mapPayVerifyHttpFailureToBangla,
+  mergeSavedPayVerifyConfig,
+  type ResolvedPayVerifyConfig,
+} from '../utils/checkoutSessionRules';
+import { APP_ENVIRONMENT } from '../config/firebaseConfig';
+import {
+  isEnvironmentHeaderMismatch,
+  isPurchaseEnvironmentMismatch,
+  SENDX_ENV_HEADER,
+} from '../utils/environmentRules';
 import { analyzeSmsText } from '../utils/smsUtils';
 import {
   DEFAULT_BRAND_NAME,
@@ -78,6 +95,15 @@ import {
 import { lookupFirebaseTokenUser } from './portalAuthRoutes';
 import { buildTenantPrefixedPath, isSessionRevokedByTimestamp } from '../utils/portalRules';
 import { validateMandatoryReason } from '../utils/prompt09Rules';
+import {
+  buildManualOrderReference,
+  isPurchaseManual,
+  isPurchaseManuallyMarkable,
+  validateManualMarkPaidInput,
+  validateManualOrderInput,
+  validateManualReverseInput,
+} from '../utils/adminManualOrderRules';
+import type { PlanRecord, PurchaseRecord, RechargePackageRecord } from '../types/models';
 import { writeAdminAudit } from './prompt05Routes';
 import { enforceAbusePreSendCheck } from './prompt08Routes';
 import { requireAdminActorOrSend } from './prompt09Routes';
@@ -608,8 +634,30 @@ export async function dispatchCustomerDeliveryWebhook(
 }
 
 // =============================================================================
-// PayVerify Checkout Session Helper
+// PayVerify Saved Config Reader & Checkout Session Helper
 // =============================================================================
+
+export async function readSavedPayVerifyConfig(
+  db: Firestore,
+  tenantId: string | null
+): Promise<ResolvedPayVerifyConfig> {
+  const secretDocId = tenantId ? `tenant_${tenantId}_payverify` : 'payverify';
+  const [secretSnap, cfgData] = await Promise.all([
+    getDoc(doc(db, 'serverSecrets', secretDocId)).catch(() => null),
+    getTenantSettingDoc(db, tenantId, 'paymentConfig').catch(() => null),
+  ]);
+  const secretData = secretSnap && secretSnap.exists() ? secretSnap.data() : null;
+  return mergeSavedPayVerifyConfig(secretData, cfgData);
+}
+
+export interface PayVerifyCheckoutResult {
+  checkoutUrl: string | null;
+  warningBn: string | null;
+  errorCode: string | null;
+  errorBn: string | null;
+  httpStatus: number | null;
+  isConfigError: boolean;
+}
 
 export async function createPayVerifyCheckout(params: {
   baseUrl: string;
@@ -619,99 +667,178 @@ export async function createPayVerifyCheckout(params: {
   amountBdt: number;
   customerName: string;
   customerEmail: string;
+  customerPhone?: string;
   returnUrl: string;
   webhookUrl: string;
   description: string;
-}): Promise<{ checkoutUrl: string | null; warningBn: string | null }> {
-  const urlCheck = validateSafeExternalUrl(params.baseUrl);
-  const cleanStoreId = (params.storeId ?? '').trim();
-  const cleanStoreKey = params.storeKey.trim();
+}): Promise<PayVerifyCheckoutResult> {
+  const mergedCfg = mergeSavedPayVerifyConfig(
+    {
+      baseUrl: params.baseUrl,
+      storeId: params.storeId,
+      storeKey: params.storeKey,
+    },
+    null
+  );
 
-  if (!urlCheck.valid || !cleanStoreId || !cleanStoreKey) {
+  const missingErr = getPayVerifyConfigMissingError(mergedCfg);
+  if (missingErr) {
     return {
       checkoutUrl: null,
-      warningBn:
-        'অনলাইন পেমেন্ট গেটওয়ে এখনও সম্পূর্ণভাবে কনফিগার করা হয়নি। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত হয়েছে — পেমেন্ট সম্পন্ন না হওয়া পর্যন্ত SMS ব্যালেন্স যোগ হবে না।',
+      warningBn: missingErr.errorBn,
+      errorCode: missingErr.errorCode,
+      errorBn: missingErr.errorBn,
+      httpStatus: null,
+      isConfigError: true,
     };
   }
 
-  const endpoint = `${urlCheck.normalized}/api/checkout`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 9000);
+  const urlCheck = validateSafeExternalUrl(mergedCfg.baseUrl);
+  if (!urlCheck.valid) {
+    const msg =
+      urlCheck.reasonBn ||
+      'PayVerify Base URL সঠিক নয়। অ্যাডমিন প্যানেলের পেমেন্ট সেটিংস থেকে সঠিক HTTPS URL সংরক্ষণ করুন।';
+    return {
+      checkoutUrl: null,
+      warningBn: msg,
+      errorCode: 'PAYVERIFY_INVALID_BASE_URL',
+      errorBn: msg,
+      httpStatus: null,
+      isConfigError: true,
+    };
+  }
 
-  try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${cleanStoreKey}`,
-        'x-store-key': cleanStoreKey,
-        'x-store-id': cleanStoreId,
-      },
-      body: JSON.stringify({
-        storeId: cleanStoreId,
-        store_id: cleanStoreId,
-        reference: params.reference,
-        amount: params.amountBdt,
-        currency: 'BDT',
-        description: params.description,
-        customer_name: params.customerName,
-        customer_email: params.customerEmail,
-        return_url: params.returnUrl,
-        cancel_url: params.returnUrl,
-        webhook_url: params.webhookUrl,
-      }),
-      signal: controller.signal,
-    });
+  const cleanStoreId = mergedCfg.storeId;
+  const cleanStoreKey = mergedCfg.storeKey;
+  const endpoints = buildPayVerifySessionEndpoints(urlCheck.normalized);
 
-    if (!res.ok) {
+  const requestBody: Record<string, unknown> = {
+    store_id: cleanStoreId,
+    storeId: cleanStoreId,
+    reference: params.reference,
+    order_id: params.reference,
+    merchant_order_id: params.reference,
+    amount: params.amountBdt,
+    currency: 'BDT',
+    description: params.description,
+    customer_name: params.customerName,
+    customer_email: params.customerEmail,
+    return_url: params.returnUrl,
+    success_url: params.returnUrl,
+    cancel_url: params.returnUrl,
+    webhook_url: params.webhookUrl,
+    callback_url: params.webhookUrl,
+  };
+  if (params.customerPhone && params.customerPhone.trim()) {
+    requestBody.customer_phone = params.customerPhone.trim();
+  }
+
+  let lastHttpStatus: number | null = null;
+  let lastUpstreamBody: unknown = null;
+  let hadTimeout = false;
+
+  for (let i = 0; i < endpoints.length; i += 1) {
+    const endpoint = endpoints[i];
+    const hasNextFallback = i < endpoints.length - 1;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-store-key': cleanStoreKey,
+          'x-store-id': cleanStoreId,
+          Authorization: `Bearer ${cleanStoreKey}`,
+        },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      });
+
+      lastHttpStatus = res.status;
+
+      const contentType = res.headers.get('content-type') || '';
+      let parsedBody: unknown = null;
+      if (contentType.includes('application/json')) {
+        parsedBody = await res.json().catch(() => null);
+      } else {
+        const textBody = await res.text().catch(() => '');
+        try {
+          parsedBody = textBody ? JSON.parse(textBody) : null;
+        } catch {
+          parsedBody = textBody;
+        }
+      }
+      lastUpstreamBody = parsedBody;
+
+      if (!res.ok) {
+        if ((res.status === 404 || res.status === 405) && hasNextFallback) {
+          continue;
+        }
+        const mapped = mapPayVerifyHttpFailureToBangla({
+          httpStatus: res.status,
+          upstreamBody: parsedBody,
+        });
+        return {
+          checkoutUrl: null,
+          warningBn: mapped.errorBn,
+          errorCode: mapped.errorCode,
+          errorBn: mapped.errorBn,
+          httpStatus: res.status,
+          isConfigError: mapped.isConfigError,
+        };
+      }
+
+      const rawCheckoutUrl = extractPayVerifyCheckoutUrl(parsedBody, urlCheck.normalized);
+      if (rawCheckoutUrl) {
+        const checkOutValid = validateSafeExternalUrl(rawCheckoutUrl);
+        if (checkOutValid.valid) {
+          return {
+            checkoutUrl: checkOutValid.normalized,
+            warningBn: null,
+            errorCode: null,
+            errorBn: null,
+            httpStatus: res.status,
+            isConfigError: false,
+          };
+        }
+      }
+
+      const missingUrlMsg =
+        'PayVerify সেশন রেসপন্সে বৈধ পেমেন্ট লিংক (checkout_url) পাওয়া যায়নি। PayVerify কনফিগারেশন যাচাই করুন।';
       return {
         checkoutUrl: null,
-        warningBn: `অনলাইন পেমেন্ট সেশন তৈরি করা যায়নি (HTTP ${res.status})। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত আছে — একটু পর আবার চেষ্টা করুন।`,
+        warningBn: missingUrlMsg,
+        errorCode: 'PAYVERIFY_MISSING_CHECKOUT_URL',
+        errorBn: missingUrlMsg,
+        httpStatus: res.status,
+        isConfigError: false,
       };
-    }
-
-    const body = (await res.json()) as {
-      checkout_url?: string;
-      checkoutUrl?: string;
-      payment_url?: string;
-      paymentUrl?: string;
-      url?: string;
-      data?: { checkout_url?: string; payment_url?: string; url?: string };
-    };
-
-    const rawCheckoutUrl =
-      body.checkout_url ||
-      body.checkoutUrl ||
-      body.payment_url ||
-      body.paymentUrl ||
-      body.url ||
-      body.data?.checkout_url ||
-      body.data?.payment_url ||
-      body.data?.url ||
-      '';
-
-    if (rawCheckoutUrl) {
-      const checkOutValid = validateSafeExternalUrl(rawCheckoutUrl);
-      if (checkOutValid.valid) {
-        return { checkoutUrl: checkOutValid.normalized, warningBn: null };
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        hadTimeout = true;
       }
+      break;
+    } finally {
+      clearTimeout(timer);
     }
-
-    return {
-      checkoutUrl: null,
-      warningBn:
-        'পেমেন্ট গেটওয়ে থেকে পেমেন্ট লিংক পাওয়া যায়নি। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত আছে — অনুগ্রহ করে আবার চেষ্টা করুন।',
-    };
-  } catch {
-    return {
-      checkoutUrl: null,
-      warningBn:
-        'পেমেন্ট গেটওয়ে সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি। আপনার অর্ডার "পেমেন্ট বাকি" হিসেবে সংরক্ষিত আছে — পেমেন্ট যাচাই ছাড়া SMS যোগ হবে না।',
-    };
-  } finally {
-    clearTimeout(timer);
   }
+
+  const mapped = mapPayVerifyHttpFailureToBangla({
+    httpStatus: lastHttpStatus,
+    upstreamBody: lastUpstreamBody,
+    isTimeout: hadTimeout,
+  });
+  return {
+    checkoutUrl: null,
+    warningBn: mapped.errorBn,
+    errorCode: mapped.errorCode,
+    errorBn: mapped.errorBn,
+    httpStatus: lastHttpStatus,
+    isConfigError: mapped.isConfigError,
+  };
 }
 
 // =============================================================================
@@ -942,16 +1069,14 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const secretDocId = actor.tenantId ? `tenant_${actor.tenantId}_payverify` : 'payverify';
-      const [cfgData, pubData, secretSnap] = await Promise.all([
+      const [cfgData, pubData, savedPv] = await Promise.all([
         getTenantSettingDoc(db, actor.tenantId, 'paymentConfig'),
         getTenantSettingDoc(db, actor.tenantId, 'paymentPublic'),
-        getDoc(doc(db, 'serverSecrets', secretDocId)).catch(() => null),
+        readSavedPayVerifyConfig(db, actor.tenantId),
       ]);
 
       const cfg = cfgData ?? {};
       const pub = pubData ?? {};
-      const sec = secretSnap && secretSnap.exists() ? secretSnap.data() : {};
       const baseOrigin = await resolveCanonicalBaseUrlForRequest(req, getBackendService);
       const isNonWorkerHost =
         !baseOrigin ||
@@ -963,27 +1088,29 @@ export function registerPaymentAndApiRoutes(params: {
         actor.tenantId ? `?tenant=${encodeURIComponent(actor.tenantId)}` : ''
       }`;
 
-      const baseUrl =
-        typeof cfg.baseUrl === 'string' && cfg.baseUrl.trim()
-          ? cfg.baseUrl.trim()
-          : typeof sec.baseUrl === 'string'
-            ? sec.baseUrl.trim()
-            : '';
-      const rawStoreId =
-        typeof cfg.storeId === 'string' && cfg.storeId.trim()
-          ? cfg.storeId.trim()
-          : typeof sec.storeId === 'string' && sec.storeId.trim()
-            ? sec.storeId.trim()
-            : null;
+      const baseUrl = savedPv.baseUrl;
+      const rawStoreId = savedPv.storeId || null;
       const storeIdMasked =
         typeof cfg.storeIdMasked === 'string' && cfg.storeIdMasked.trim()
           ? cfg.storeIdMasked
           : rawStoreId
             ? maskSecretValue(rawStoreId)
             : null;
-      const storeKeyMasked = typeof cfg.storeKeyMasked === 'string' ? cfg.storeKeyMasked : null;
+      const storeKeyMasked =
+        typeof cfg.storeKeyMasked === 'string' && cfg.storeKeyMasked.trim()
+          ? cfg.storeKeyMasked
+          : savedPv.storeKey
+            ? maskSecretValue(savedPv.storeKey)
+            : null;
       const webhookSecretMasked =
-        typeof cfg.webhookSecretMasked === 'string' ? cfg.webhookSecretMasked : null;
+        typeof cfg.webhookSecretMasked === 'string' && cfg.webhookSecretMasked.trim()
+          ? cfg.webhookSecretMasked
+          : savedPv.webhookSecret
+            ? maskSecretValue(savedPv.webhookSecret)
+            : null;
+      const storeIdSaved = Boolean(savedPv.storeId);
+      const storeKeySaved = Boolean(savedPv.storeKey);
+      const webhookSecretSaved = Boolean(savedPv.webhookSecret);
       const lastTestOk = typeof cfg.lastTestOk === 'boolean' ? cfg.lastTestOk : null;
       const lastTestedAt =
         toIsoSafe(cfg.lastTestedAt) ||
@@ -994,9 +1121,9 @@ export function registerPaymentAndApiRoutes(params: {
 
       const payverifyConnected = isPayVerifyConnected({
         baseUrl,
-        storeIdSaved: Boolean(rawStoreId || storeIdMasked),
-        storeKeySaved: Boolean(storeKeyMasked),
-        webhookSecretSaved: Boolean(webhookSecretMasked),
+        storeIdSaved,
+        storeKeySaved,
+        webhookSecretSaved,
         lastTestOk,
       });
 
@@ -1006,10 +1133,13 @@ export function registerPaymentAndApiRoutes(params: {
           baseUrl,
           storeId: rawStoreId,
           storeIdMasked,
+          storeIdSaved,
           storeIdSavedAt: toIsoSafe(cfg.storeIdSavedAt),
           storeKeyMasked,
+          storeKeySaved,
           storeKeySavedAt: toIsoSafe(cfg.storeKeySavedAt),
           webhookSecretMasked,
+          webhookSecretSaved,
           webhookSecretSavedAt: toIsoSafe(cfg.webhookSecretSavedAt),
           lastTestOk,
           lastTestedAt,
@@ -1118,18 +1248,14 @@ export function registerPaymentAndApiRoutes(params: {
       const prevSecret = existingSecretSnap.exists() ? existingSecretSnap.data() : {};
       const prevCfg = existingCfgData ?? {};
 
+      const existingResolved = mergeSavedPayVerifyConfig(prevSecret, prevCfg);
+
       const merged = mergePayVerifySettingsUpdate({
         existing: {
-          baseUrl:
-            typeof prevSecret.baseUrl === 'string' && prevSecret.baseUrl.trim()
-              ? prevSecret.baseUrl.trim()
-              : typeof prevCfg.baseUrl === 'string'
-                ? prevCfg.baseUrl.trim()
-                : '',
-          storeId: typeof prevSecret.storeId === 'string' ? prevSecret.storeId.trim() : '',
-          storeKey: typeof prevSecret.storeKey === 'string' ? prevSecret.storeKey.trim() : '',
-          webhookSecret:
-            typeof prevSecret.webhookSecret === 'string' ? prevSecret.webhookSecret.trim() : '',
+          baseUrl: existingResolved.baseUrl,
+          storeId: existingResolved.storeId,
+          storeKey: existingResolved.storeKey,
+          webhookSecret: existingResolved.webhookSecret,
         },
         incoming: {
           baseUrl: validatedBaseUrl,
@@ -1261,10 +1387,13 @@ export function registerPaymentAndApiRoutes(params: {
               ? fresh.storeId.trim()
               : merged.storeId || null,
           storeIdMasked: fresh.storeIdMasked || null,
+          storeIdSaved: Boolean(merged.storeId),
           storeIdSavedAt: toIsoSafe(fresh.storeIdSavedAt),
           storeKeyMasked: fresh.storeKeyMasked || null,
+          storeKeySaved: Boolean(merged.storeKey),
           storeKeySavedAt: toIsoSafe(fresh.storeKeySavedAt),
           webhookSecretMasked: fresh.webhookSecretMasked || null,
+          webhookSecretSaved: Boolean(merged.webhookSecret),
           webhookSecretSavedAt: toIsoSafe(fresh.webhookSecretSavedAt),
           lastTestOk: typeof fresh.lastTestOk === 'boolean' ? fresh.lastTestOk : null,
           lastTestedAt: freshLastTestedAt,
@@ -1293,17 +1422,15 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const secretDocId = actor.tenantId ? `tenant_${actor.tenantId}_payverify` : 'payverify';
-      const [secretSnap, pubData] = await Promise.all([
-        getDoc(doc(db, 'serverSecrets', secretDocId)),
+      const [savedPv, pubData] = await Promise.all([
+        readSavedPayVerifyConfig(db, actor.tenantId),
         getTenantSettingDoc(db, actor.tenantId, 'paymentPublic'),
       ]);
-      const data = secretSnap.exists() ? secretSnap.data() : {};
 
-      const baseUrl = typeof data.baseUrl === 'string' ? data.baseUrl.trim() : '';
-      const storeId = typeof data.storeId === 'string' ? data.storeId.trim() : '';
-      const storeKey = typeof data.storeKey === 'string' ? data.storeKey.trim() : '';
-      const webhookSecret = typeof data.webhookSecret === 'string' ? data.webhookSecret.trim() : '';
+      const baseUrl = savedPv.baseUrl;
+      const storeId = savedPv.storeId;
+      const storeKey = savedPv.storeKey;
+      const webhookSecret = savedPv.webhookSecret;
 
       const nowIso = new Date().toISOString();
       const urlCheck = validateSafeExternalUrl(baseUrl);
@@ -1390,8 +1517,9 @@ export function registerPaymentAndApiRoutes(params: {
       };
       const probeUrls = [
         `${urlCheck.normalized}/api/stores/verify`,
+        `${urlCheck.normalized}/stores/verify`,
+        `${urlCheck.normalized}/session/verify`,
         `${urlCheck.normalized}/api/health`,
-        urlCheck.normalized,
       ];
 
       let authFailed = false;
@@ -1479,7 +1607,7 @@ export function registerPaymentAndApiRoutes(params: {
   });
 
   // ---------------------------------------------------------------------------
-  // B. SUPER ADMIN — Manual Mark-as-Paid (with mandatory reason & audit log)
+  // B. SUPER ADMIN — Manual Mark-as-Paid (with method, TrxID, note & audit log)
   // ---------------------------------------------------------------------------
   app.post('/api/admin/purchases/:purchaseId/mark-paid', async (req, res) => {
     const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
@@ -1488,22 +1616,27 @@ export function registerPaymentAndApiRoutes(params: {
     if (!actor) return;
 
     const purchaseId = String(req.params.purchaseId || '').trim();
-    const reasonCheck = validateMandatoryReason(req.body?.reason, 4);
-
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(purchaseId)) {
       res.status(400).json({ ok: false, errorCode: 'INVALID_ID', message: 'সঠিক অর্ডার ID নয়।' });
       return;
     }
 
-    if (!reasonCheck.ok) {
+    const parsed = validateManualMarkPaidInput({
+      paymentMethod: req.body?.paymentMethod,
+      trxId: req.body?.trxId,
+      note: req.body?.note,
+      reason: req.body?.reason,
+      targetUserId: req.body?.targetUserId,
+    });
+    if (!parsed.ok) {
       res.status(400).json({
         ok: false,
-        errorCode: 'REASON_REQUIRED',
-        message: reasonCheck.errorBn,
+        errorCode: 'VALIDATION_FAILED',
+        message: parsed.errorBn,
       });
       return;
     }
-    const reason = reasonCheck.value;
+    const { paymentMethod, trxId, note, reason, targetUserId: requestedUserId } = parsed.data;
 
     try {
       const { db, uid: svcUid } = await getBackendService();
@@ -1527,39 +1660,66 @@ export function registerPaymentAndApiRoutes(params: {
         return;
       }
 
-      const targetUserId = String(preData.userId);
+      const targetUserId = String(preData.userId || '').trim() || requestedUserId || '';
+      if (!targetUserId) {
+        res.status(400).json({
+          ok: false,
+          errorCode: 'MERCHANT_REQUIRED',
+          message: 'এই অতিথি অর্ডারটির জন্য একটি নিবন্ধিত মার্চেন্ট অ্যাকাউন্ট নির্বাচন করুন।',
+        });
+        return;
+      }
+
       const userRef = doc(db, 'users', targetUserId);
       const adminName = actor.name;
-
       const ledgerRef = doc(db, 'wallets', targetUserId, 'ledger', randomDocId('man'));
       const auditRef = doc(db, 'paymentAudits', randomDocId('aud'));
 
       const txResult = await runTransaction(db, async (tx) => {
         const [pSnap, uSnap] = await Promise.all([tx.get(purchaseRef), tx.get(userRef)]);
         if (!pSnap.exists()) throw new Error('NOT_FOUND');
-        const p = pSnap.data();
+        const p = pSnap.data() as Partial<PurchaseRecord>;
 
-        if (p.status === 'paid') {
-          return { alreadyPaid: true, smsCount: Number(p.smsCount || 0) };
+        if (p.status === 'paid' || p.status === 'paid_unclaimed') {
+          return { alreadyPaid: true, notMarkable: false, smsCount: Number(p.smsCount || 0) };
+        }
+        if (!isPurchaseManuallyMarkable({ status: p.status ?? 'expired', isReversal: p.isReversal })) {
+          return { alreadyPaid: false, notMarkable: true, smsCount: 0 };
         }
         if (!uSnap.exists()) throw new Error('USER_NOT_FOUND');
 
         const u = uSnap.data();
-        const smsCount = Number(p.smsCount || 0);
+        const userTid = normalizeTenantId(u.tenantId);
+        if (!evaluateTenantBoundary(actor.tenantId, userTid).allowed) {
+          throw new Error('TENANT_MISMATCH');
+        }
+
+        const smsCount = Math.max(0, Math.floor(Number(p.smsCount || 0)));
         const amountBdt = Number(p.amountBdt || 0);
         const prevBalance = Number(u.smsBalance || 0);
         const nextBalance = prevBalance + smsCount;
         const nextTotalGiven = Number(u.totalCreditsGiven || 0) + smsCount;
+        const effectiveTrx = trxId || (typeof p.transactionId === 'string' && p.transactionId.trim() ? p.transactionId.trim() : null);
 
-        tx.update(purchaseRef, {
+        const purchaseUpdate: Record<string, unknown> = {
           status: 'paid',
+          isManual: true,
+          paymentMethod,
+          transactionId: effectiveTrx,
           paidAmountBdt: amountBdt,
           paidAt: serverTimestamp(),
+          manualNote: note,
           manualMarkReason: reason,
           manualMarkedBy: actor.uid,
           manualMarkedByName: adminName,
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (!String(p.userId || '').trim()) {
+          purchaseUpdate.userId = targetUserId;
+          purchaseUpdate.userName = String(u.name || p.buyerName || '');
+          purchaseUpdate.userEmail = String(u.email || p.buyerEmail || '');
+        }
+        tx.update(purchaseRef, purchaseUpdate);
 
         const userUpdate: Record<string, unknown> = {
           smsBalance: nextBalance,
@@ -1572,33 +1732,50 @@ export function registerPaymentAndApiRoutes(params: {
         }
         tx.update(userRef, userUpdate);
 
-        tx.set(ledgerRef, {
-          tenantId: purchaseTid,
-          userId: targetUserId,
-          type: 'credit',
-          amount: smsCount,
-          balanceAfter: nextBalance,
-          reason: `ম্যানুয়াল পেমেন্ট নিশ্চিত (${p.reference})`.slice(0, 200),
-          createdBy: svcUid,
-          createdAt: serverTimestamp(),
-        });
+        if (smsCount > 0) {
+          tx.set(ledgerRef, {
+            tenantId: purchaseTid,
+            userId: targetUserId,
+            type: 'credit',
+            amount: smsCount,
+            balanceAfter: nextBalance,
+            reason: `ম্যানুয়াল পেমেন্ট নিশ্চিত (${String(p.reference || purchaseId)})`.slice(0, 200),
+            createdBy: svcUid,
+            createdAt: serverTimestamp(),
+          });
+        }
 
+        const orderCategory: 'plan' | 'recharge' = p.type === 'plan' ? 'plan' : 'recharge';
         tx.set(auditRef, {
           tenantId: purchaseTid,
           purchaseId,
-          reference: String(p.reference),
+          reference: String(p.reference || purchaseId),
           userId: targetUserId,
-          userName: String(p.userName || u.name || ''),
+          userName: String(p.userName || u.name || p.buyerName || ''),
           smsCount,
           amountBdt,
           reason,
+          action: 'manual_mark_paid',
+          orderCategory,
+          paymentMethod,
+          trxId: effectiveTrx,
+          note,
           adminUid: actor.uid,
           adminName,
           adminEmail: actor.email,
           createdAt: serverTimestamp(),
         });
 
-        return { alreadyPaid: false, smsCount, prevBalance, balanceAfter: nextBalance };
+        return {
+          alreadyPaid: false,
+          notMarkable: false,
+          smsCount,
+          amountBdt,
+          prevBalance,
+          balanceAfter: nextBalance,
+          merchantName: String(u.name || p.userName || p.buyerName || 'মার্চেন্ট'),
+          prevStatus: String(p.status || 'payment_pending'),
+        };
       });
 
       if (txResult.alreadyPaid) {
@@ -1609,17 +1786,25 @@ export function registerPaymentAndApiRoutes(params: {
         });
         return;
       }
+      if (txResult.notMarkable) {
+        res.status(409).json({
+          ok: false,
+          errorCode: 'NOT_MARKABLE',
+          message: 'এই অর্ডারটি ম্যানুয়ালি পরিশোধিত চিহ্নিত করা যাবে না।',
+        });
+        return;
+      }
 
       await writeAdminAudit(db, {
         tenantId: actor.tenantId,
         category: 'money',
         action: 'manual_mark_paid',
-        detailBn: `${String(preData.userName || 'গ্রাহক')}-এর ${String(preData.reference || purchaseId)} অর্ডারে ${txResult.smsCount} SMS ম্যানুয়ালি পরিশোধিত চিহ্নিত করা হয়েছে।`,
+        detailBn: `${txResult.merchantName}-এর ${String(preData.reference || purchaseId)} অর্ডারে ${txResult.smsCount} SMS (${paymentMethod}${trxId ? ` · ${trxId}` : ''}) ম্যানুয়ালি পরিশোধিত চিহ্নিত করা হয়েছে।`,
         reason,
         targetId: purchaseId,
         targetLabel: String(preData.reference || purchaseId),
-        beforeValue: `অপেক্ষমাণ (ব্যালেন্স ${txResult.prevBalance} SMS)`,
-        afterValue: `পরিশোধিত ৳${Number(preData.amountBdt || 0)} (ব্যালেন্স ${txResult.balanceAfter} SMS)`,
+        beforeValue: `${txResult.prevStatus} (ব্যালেন্স ${txResult.prevBalance} SMS)`,
+        afterValue: `পরিশোধিত ৳${txResult.amountBdt} (ব্যালেন্স ${txResult.balanceAfter} SMS)`,
         actorRole: actor.isOwner ? 'owner' : 'staff',
         adminUid: actor.uid,
         adminName,
@@ -1631,7 +1816,11 @@ export function registerPaymentAndApiRoutes(params: {
         message: `${txResult.smsCount} SMS গ্রাহকের ওয়ালেটে যোগ হয়েছে এবং অডিট লগ সংরক্ষিত হয়েছে।`,
         ...txResult,
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && err.message === 'USER_NOT_FOUND') {
+        res.status(404).json({ ok: false, errorCode: 'USER_NOT_FOUND', message: 'মার্চেন্ট অ্যাকাউন্ট পাওয়া যায়নি।' });
+        return;
+      }
       res.status(500).json({
         ok: false,
         errorCode: 'MANUAL_MARK_FAILED',
@@ -1641,21 +1830,538 @@ export function registerPaymentAndApiRoutes(params: {
   });
 
   // ---------------------------------------------------------------------------
-  // C. CUSTOMER CHECKOUT (Plan or Custom Top-Up via PayVerify)
+  // B2. SUPER ADMIN — Create Manual Order (Idempotent, credits strictly once)
   // ---------------------------------------------------------------------------
+  app.post('/api/admin/manual-orders', async (req, res) => {
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'manualMarkPaid',
+    });
+    if (!actor) return;
+
+    try {
+      const { db, uid: svcUid } = await getBackendService();
+      const [plansSnap, pkgsSnap, pubPayData] = await Promise.all([
+        getDocs(query(collection(db, 'plans'), limit(100))),
+        getDocs(query(collection(db, 'rechargePackages'), limit(200))),
+        getTenantSettingDoc(db, actor.tenantId, 'paymentPublic'),
+      ]);
+
+      const plans: PlanRecord[] = plansSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<PlanRecord, 'id'>),
+      }));
+      const packages: RechargePackageRecord[] = pkgsSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<RechargePackageRecord, 'id'>),
+      }));
+      const topUpRateBdt =
+        pubPayData && Number(pubPayData.topUpRateBdt) > 0
+          ? Number(pubPayData.topUpRateBdt)
+          : DEFAULT_TOPUP_RATE_BDT;
+
+      const parsed = validateManualOrderInput(
+        {
+          userId: req.body?.userId,
+          orderType: req.body?.orderType,
+          planId: req.body?.planId,
+          planChangeType: req.body?.planChangeType,
+          packageId: req.body?.packageId,
+          smsCount: req.body?.smsCount,
+          amountBdt: req.body?.amountBdt,
+          priceOverrideReason: req.body?.priceOverrideReason,
+          paymentMethod: req.body?.paymentMethod,
+          trxId: req.body?.trxId,
+          note: req.body?.note,
+          idempotencyKey: req.body?.idempotencyKey,
+        },
+        { plans, packages, topUpRateBdt }
+      );
+
+      if (!parsed.ok) {
+        res.status(400).json({
+          ok: false,
+          errorCode: 'VALIDATION_FAILED',
+          message: parsed.errorBn,
+        });
+        return;
+      }
+
+      const data = parsed.data;
+      const purchaseId = `man_${data.idempotencyKey}`;
+      const reference = buildManualOrderReference(data.orderType, data.idempotencyKey);
+      const userRef = doc(db, 'users', data.userId);
+      const purchaseRef = doc(db, 'purchases', purchaseId);
+      const ledgerRef = doc(db, 'wallets', data.userId, 'ledger', `led_${data.idempotencyKey}`);
+      const auditRef = doc(db, 'paymentAudits', `aud_${data.idempotencyKey}`);
+      const adminName = actor.name;
+
+      const txResult = await runTransaction(db, async (tx) => {
+        const [existingSnap, uSnap] = await Promise.all([tx.get(purchaseRef), tx.get(userRef)]);
+        if (existingSnap.exists()) {
+          const prev = existingSnap.data();
+          return {
+            alreadyProcessed: true,
+            purchaseId,
+            reference: String(prev.reference || reference),
+            smsCount: Number(prev.smsCount || data.smsCount),
+            amountBdt: Number(prev.amountBdt || data.amountBdt),
+            merchantName: String(prev.userName || ''),
+            prevBalance: 0,
+            balanceAfter: 0,
+          };
+        }
+        if (!uSnap.exists()) throw new Error('USER_NOT_FOUND');
+
+        const u = uSnap.data();
+        const userTid = normalizeTenantId(u.tenantId);
+        if (!evaluateTenantBoundary(actor.tenantId, userTid).allowed) {
+          throw new Error('TENANT_MISMATCH');
+        }
+
+        const prevBalance = Number(u.smsBalance || 0);
+        const nextBalance = prevBalance + data.smsCount;
+        const nextTotalGiven = Number(u.totalCreditsGiven || 0) + data.smsCount;
+        const merchantName = String(u.name || 'মার্চেন্ট');
+        const merchantEmail = String(u.email || '');
+        const merchantPhone = typeof u.phone === 'string' ? u.phone : null;
+
+        tx.set(purchaseRef, {
+          tenantId: userTid,
+          environment: APP_ENVIRONMENT,
+          reference,
+          userId: data.userId,
+          userName: merchantName,
+          userEmail: merchantEmail,
+          buyerName: merchantName,
+          buyerPhone: merchantPhone,
+          buyerEmail: merchantEmail,
+          type: data.orderType,
+          planId: data.planId,
+          planName: data.planName,
+          packageId: data.packageId,
+          packageName: data.packageName,
+          changeType: data.planChangeType,
+          smsCount: data.smsCount,
+          amountBdt: data.amountBdt,
+          originalAmountBdt: data.defaultAmountBdt,
+          priceOverrideReason: data.priceOverrideReason,
+          status: 'paid',
+          source: 'manual',
+          isManual: true,
+          paymentMethod: data.paymentMethod,
+          manualNote: data.note,
+          idempotencyKey: data.idempotencyKey,
+          websiteId: null,
+          websiteName: null,
+          checkoutUrl: null,
+          transactionId: data.trxId,
+          paidAmountBdt: data.amountBdt,
+          paidAt: serverTimestamp(),
+          expiresAt: null,
+          manualMarkReason: data.effectiveReason,
+          manualMarkedBy: actor.uid,
+          manualMarkedByName: adminName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        const userUpdate: Record<string, unknown> = {
+          smsBalance: nextBalance,
+          totalCreditsGiven: nextTotalGiven,
+          updatedAt: serverTimestamp(),
+        };
+        if (data.orderType === 'plan' && data.planId && data.planName) {
+          userUpdate.planId = data.planId;
+          userUpdate.planName = data.planName;
+        }
+        tx.update(userRef, userUpdate);
+
+        tx.set(ledgerRef, {
+          tenantId: userTid,
+          userId: data.userId,
+          type: 'credit',
+          amount: data.smsCount,
+          balanceAfter: nextBalance,
+          reason: `ম্যানুয়াল ${data.orderType === 'plan' ? `প্ল্যান (${data.planName})` : data.orderType === 'package' ? `প্যাকেজ (${data.packageName})` : 'রিচার্জ'} — ${reference}`.slice(0, 200),
+          createdBy: svcUid,
+          createdAt: serverTimestamp(),
+        });
+
+        tx.set(auditRef, {
+          tenantId: userTid,
+          purchaseId,
+          reference,
+          userId: data.userId,
+          userName: merchantName,
+          smsCount: data.smsCount,
+          amountBdt: data.amountBdt,
+          reason: data.effectiveReason,
+          action: 'manual_order_created',
+          orderCategory: data.orderType === 'plan' ? 'plan' : 'recharge',
+          paymentMethod: data.paymentMethod,
+          trxId: data.trxId,
+          note: data.note || data.priceOverrideReason || null,
+          adminUid: actor.uid,
+          adminName,
+          adminEmail: actor.email,
+          createdAt: serverTimestamp(),
+        });
+
+        return {
+          alreadyProcessed: false,
+          purchaseId,
+          reference,
+          smsCount: data.smsCount,
+          amountBdt: data.amountBdt,
+          merchantName,
+          prevBalance,
+          balanceAfter: nextBalance,
+        };
+      });
+
+      if (!txResult.alreadyProcessed) {
+        const itemLabel =
+          data.orderType === 'plan'
+            ? `প্ল্যান (${data.planName})`
+            : data.orderType === 'package'
+              ? `প্যাকেজ (${data.packageName})`
+              : 'SMS টপ-আপ';
+        await writeAdminAudit(db, {
+          tenantId: actor.tenantId,
+          category: 'money',
+          action: 'manual_order_created',
+          detailBn: `${txResult.merchantName}-এর জন্য ম্যানুয়াল ${itemLabel} অর্ডার (${txResult.reference}) তৈরি করে ${txResult.smsCount} SMS যোগ করা হয়েছে (৳${txResult.amountBdt} · ${data.paymentMethod}).`,
+          reason: data.effectiveReason,
+          targetId: txResult.purchaseId,
+          targetLabel: txResult.reference,
+          beforeValue: `ব্যালেন্স ${txResult.prevBalance} SMS`,
+          afterValue: `৳${txResult.amountBdt} · ব্যালেন্স ${txResult.balanceAfter} SMS`,
+          actorRole: actor.isOwner ? 'owner' : 'staff',
+          adminUid: actor.uid,
+          adminName,
+          adminEmail: actor.email,
+        });
+      }
+
+      res.json({
+        ok: true,
+        alreadyProcessed: txResult.alreadyProcessed,
+        purchaseId: txResult.purchaseId,
+        reference: txResult.reference,
+        smsCount: txResult.smsCount,
+        amountBdt: txResult.amountBdt,
+        message: txResult.alreadyProcessed
+          ? 'এই ম্যানুয়াল অর্ডারটি ইতিমধ্যেই সম্পন্ন হয়েছে (দ্বিগুণ ক্রেডিট হয়নি)।'
+          : `ম্যানুয়াল অর্ডার (${txResult.reference}) তৈরি হয়েছে এবং ${txResult.smsCount} SMS ক্রেডিট করা হয়েছে।`,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === 'USER_NOT_FOUND') {
+        res.status(404).json({ ok: false, errorCode: 'USER_NOT_FOUND', message: 'মার্চেন্ট অ্যাকাউন্ট পাওয়া যায়নি।' });
+        return;
+      }
+      if (err instanceof Error && err.message === 'TENANT_MISMATCH') {
+        res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'মার্চেন্ট অ্যাকাউন্ট পাওয়া যায়নি।' });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        errorCode: 'MANUAL_ORDER_FAILED',
+        message: 'ম্যানুয়াল অর্ডার তৈরি করা সম্ভব হয়নি।',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // B3. SUPER ADMIN — Reverse a Manual Order (Immutable Reversing Entry, Never Delete)
+  // ---------------------------------------------------------------------------
+  app.post('/api/admin/purchases/:purchaseId/reverse', async (req, res) => {
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      permission: 'manualMarkPaid',
+    });
+    if (!actor) return;
+
+    const purchaseId = String(req.params.purchaseId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(purchaseId)) {
+      res.status(400).json({ ok: false, errorCode: 'INVALID_ID', message: 'সঠিক অর্ডার ID নয়।' });
+      return;
+    }
+
+    const parsed = validateManualReverseInput({ reason: req.body?.reason });
+    if (!parsed.ok) {
+      res.status(400).json({ ok: false, errorCode: 'REASON_REQUIRED', message: parsed.errorBn });
+      return;
+    }
+    const reason = parsed.reason;
+
+    try {
+      const { db, uid: svcUid } = await getBackendService();
+      const origRef = doc(db, 'purchases', purchaseId);
+      const preSnap = await getDoc(origRef);
+      if (!preSnap.exists()) {
+        res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'অর্ডারটি পাওয়া যায়নি।' });
+        return;
+      }
+      const preData = preSnap.data() as Partial<PurchaseRecord>;
+      const purchaseTid = normalizeTenantId(preData.tenantId);
+      if (!evaluateTenantBoundary(actor.tenantId, purchaseTid).allowed) {
+        await recordCrossTenantProbeAnd404(db, res, {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorTenantId: actor.tenantId,
+          targetResource: `purchases/${purchaseId}`,
+          targetTenantId: purchaseTid,
+        });
+        return;
+      }
+
+      const targetUserId = String(preData.userId || '').trim();
+      if (!targetUserId) {
+        res.status(400).json({ ok: false, errorCode: 'NO_USER', message: 'এই অর্ডারের সাথে কোনো মার্চেন্ট যুক্ত নেই।' });
+        return;
+      }
+
+      const reversalId = `rev_${purchaseId}`;
+      const reversalRef = doc(db, 'purchases', reversalId);
+      const userRef = doc(db, 'users', targetUserId);
+      const ledgerRef = doc(db, 'wallets', targetUserId, 'ledger', `led_rev_${purchaseId}`);
+      const auditRef = doc(db, 'paymentAudits', `aud_rev_${purchaseId}`);
+      const adminName = actor.name;
+
+      const txResult = await runTransaction(db, async (tx) => {
+        const [origSnap, revSnap, uSnap] = await Promise.all([
+          tx.get(origRef),
+          tx.get(reversalRef),
+          tx.get(userRef),
+        ]);
+        if (!origSnap.exists()) throw new Error('NOT_FOUND');
+        const orig = origSnap.data() as Partial<PurchaseRecord>;
+
+        if (orig.reversedById || revSnap.exists()) {
+          return { conflict: 'ALREADY_REVERSED' as const };
+        }
+        if (orig.isReversal) {
+          return { conflict: 'IS_REVERSAL' as const };
+        }
+        if (orig.status !== 'paid' || !isPurchaseManual({
+          isManual: orig.isManual,
+          source: orig.source ?? 'panel',
+          manualMarkedBy: orig.manualMarkedBy ?? null,
+          manualMarkReason: orig.manualMarkReason ?? null,
+        })) {
+          return { conflict: 'NOT_REVERSIBLE' as const };
+        }
+        if (!uSnap.exists()) throw new Error('USER_NOT_FOUND');
+
+        const u = uSnap.data();
+        const origSms = Math.max(0, Math.floor(Number(orig.smsCount || 0)));
+        const origAmount = Number(orig.paidAmountBdt ?? orig.amountBdt ?? 0);
+        const prevBalance = Math.max(0, Math.floor(Number(u.smsBalance || 0)));
+        const prevTotalGiven = Math.max(0, Math.floor(Number(u.totalCreditsGiven || 0)));
+        const debitedSms = Math.min(prevBalance, origSms);
+        const nextBalance = prevBalance - debitedSms;
+        const nextTotalGiven = Math.max(0, prevTotalGiven - origSms);
+        const origRefCode = String(orig.reference || purchaseId);
+        const reversalRefCode = `REV-${origRefCode}`.slice(0, 64);
+        const merchantName = String(u.name || orig.userName || 'মার্চেন্ট');
+
+        // Mark original as reversed/refunded (NEVER delete)
+        tx.update(origRef, {
+          status: 'refunded',
+          refundReason: reason,
+          refundedAt: serverTimestamp(),
+          reversedById: reversalId,
+          reversedByUid: actor.uid,
+          reversedByName: adminName,
+          reversedAt: serverTimestamp(),
+          reversalReason: reason,
+          updatedAt: serverTimestamp(),
+        });
+
+        // Create immutable reversing entry document
+        tx.set(reversalRef, {
+          tenantId: purchaseTid,
+          reference: reversalRefCode,
+          userId: targetUserId,
+          userName: merchantName,
+          userEmail: String(u.email || orig.userEmail || ''),
+          buyerName: merchantName,
+          buyerPhone: typeof u.phone === 'string' ? u.phone : orig.buyerPhone ?? null,
+          buyerEmail: String(u.email || orig.userEmail || ''),
+          type: orig.type || 'topup',
+          planId: orig.planId ?? null,
+          planName: orig.planName ?? null,
+          packageId: orig.packageId ?? null,
+          packageName: orig.packageName ?? null,
+          changeType: orig.changeType ?? null,
+          smsCount: -origSms,
+          amountBdt: -Math.abs(origAmount),
+          paidAmountBdt: -Math.abs(origAmount),
+          status: 'refunded',
+          source: 'manual',
+          isManual: true,
+          isReversal: true,
+          reversalOfPurchaseId: purchaseId,
+          reversalOfReference: origRefCode,
+          reversalReason: reason,
+          paymentMethod: orig.paymentMethod ?? null,
+          manualNote: reason,
+          websiteId: null,
+          websiteName: null,
+          checkoutUrl: null,
+          transactionId: orig.transactionId ?? null,
+          paidAt: serverTimestamp(),
+          expiresAt: null,
+          manualMarkReason: `রিভার্স এন্ট্রি (${origRefCode}): ${reason}`.slice(0, 240),
+          manualMarkedBy: actor.uid,
+          manualMarkedByName: adminName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        tx.update(userRef, {
+          smsBalance: nextBalance,
+          totalCreditsGiven: nextTotalGiven,
+          updatedAt: serverTimestamp(),
+        });
+
+        if (debitedSms > 0) {
+          tx.set(ledgerRef, {
+            tenantId: purchaseTid,
+            userId: targetUserId,
+            type: 'debit',
+            amount: debitedSms,
+            balanceAfter: nextBalance,
+            reason: `রিভার্স এন্ট্রি (${origRefCode}): ${reason}`.slice(0, 200),
+            createdBy: svcUid,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        const orderCategory: 'plan' | 'recharge' = orig.type === 'plan' ? 'plan' : 'recharge';
+        tx.set(auditRef, {
+          tenantId: purchaseTid,
+          purchaseId: reversalId,
+          reference: reversalRefCode,
+          reversalOfPurchaseId: purchaseId,
+          userId: targetUserId,
+          userName: merchantName,
+          smsCount: -origSms,
+          amountBdt: -Math.abs(origAmount),
+          reason,
+          action: 'manual_order_reversed',
+          orderCategory,
+          paymentMethod: orig.paymentMethod ?? null,
+          trxId: orig.transactionId ?? null,
+          note: reason,
+          adminUid: actor.uid,
+          adminName,
+          adminEmail: actor.email,
+          createdAt: serverTimestamp(),
+        });
+
+        return {
+          conflict: null,
+          reversalId,
+          reversalRefCode,
+          origRefCode,
+          origAmount,
+          origSms,
+          debitedSms,
+          prevBalance,
+          balanceAfter: nextBalance,
+          merchantName,
+        };
+      });
+
+      if (txResult.conflict === 'ALREADY_REVERSED') {
+        res.status(409).json({ ok: false, errorCode: 'ALREADY_REVERSED', message: 'এই অর্ডারটির রিভার্স এন্ট্রি ইতিমধ্যেই তৈরি করা হয়েছে।' });
+        return;
+      }
+      if (txResult.conflict === 'IS_REVERSAL' || txResult.conflict === 'NOT_REVERSIBLE') {
+        res.status(409).json({ ok: false, errorCode: 'NOT_REVERSIBLE', message: 'শুধুমাত্র পরিশোধিত ম্যানুয়াল অর্ডারেই রিভার্স এন্ট্রি করা যাবে।' });
+        return;
+      }
+
+      await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
+        category: 'money',
+        action: 'manual_order_reversed',
+        detailBn: `${txResult.merchantName}-এর ম্যানুয়াল অর্ডার ${txResult.origRefCode} (৳${txResult.origAmount})-এর বিপরীতে রিভার্স এন্ট্রি (${txResult.reversalRefCode}) তৈরি করা হয়েছে (${txResult.debitedSms} SMS সমন্বয়)।`,
+        reason,
+        targetId: txResult.reversalId,
+        targetLabel: txResult.reversalRefCode,
+        beforeValue: `পরিশোধিত ৳${txResult.origAmount} (ব্যালেন্স ${txResult.prevBalance} SMS)`,
+        afterValue: `রিভার্স এন্ট্রি (ব্যালেন্স ${txResult.balanceAfter} SMS)`,
+        actorRole: actor.isOwner ? 'owner' : 'staff',
+        adminUid: actor.uid,
+        adminName,
+        adminEmail: actor.email,
+      });
+
+      res.json({
+        ok: true,
+        reversalId: txResult.reversalId,
+        reference: txResult.reversalRefCode,
+        debitedSms: txResult.debitedSms,
+        message: `রিভার্স এন্ট্রি (${txResult.reversalRefCode}) সংরক্ষিত হয়েছে এবং ${txResult.debitedSms} SMS সমন্বয় করা হয়েছে।`,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === 'USER_NOT_FOUND') {
+        res.status(404).json({ ok: false, errorCode: 'USER_NOT_FOUND', message: 'মার্চেন্ট অ্যাকাউন্ট পাওয়া যায়নি।' });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        errorCode: 'REVERSE_FAILED',
+        message: 'রিভার্স এন্ট্রি তৈরি করা সম্ভব হয়নি।',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // C. CUSTOMER CHECKOUT (Plan, Custom Top-Up, or Recharge Package via PayVerify)
+  // ---------------------------------------------------------------------------
+  interface CheckoutExecutionOutcome {
+    statusCode: number;
+    body: Record<string, unknown>;
+  }
+  const inFlightMerchantCheckouts = new Map<string, Promise<CheckoutExecutionOutcome>>();
+
   async function executeCheckoutCreation(opts: {
     req: Request;
     res: Response;
     userId: string;
-    type: 'plan' | 'topup';
+    type: 'plan' | 'topup' | 'package';
     planId?: string;
+    packageId?: string;
     smsCountRaw?: unknown;
+    idempotencyKey?: string;
+    retryReference?: string;
     source: 'panel' | 'recharge_link';
     websiteId?: string | null;
     websiteName?: string | null;
     returnPath: string;
   }) {
-    const { req, res, userId, type, planId, smsCountRaw, source, websiteId, websiteName, returnPath } = opts;
+    const {
+      req,
+      res,
+      userId,
+      type,
+      planId,
+      packageId,
+      smsCountRaw,
+      idempotencyKey,
+      retryReference,
+      source,
+      websiteId,
+      websiteName,
+      returnPath,
+    } = opts;
+
+    const cleanIdempotencyKey =
+      typeof idempotencyKey === 'string' ? idempotencyKey.trim().slice(0, 80) : '';
+    const cleanRetryReference =
+      typeof retryReference === 'string' ? retryReference.trim().slice(0, 64) : '';
 
     try {
       const { db } = await getBackendService();
@@ -1697,10 +2403,9 @@ export function registerPaymentAndApiRoutes(params: {
         return;
       }
 
-      const secretDocId = userTenantId ? `tenant_${userTenantId}_payverify` : 'payverify';
-      const [pubData, secretSnap] = await Promise.all([
+      const [pubData, savedPv] = await Promise.all([
         getTenantSettingDoc(db, userTenantId, 'paymentPublic'),
-        getDoc(doc(db, 'serverSecrets', secretDocId)),
+        readSavedPayVerifyConfig(db, userTenantId),
       ]);
 
       const pub = pubData ?? {};
@@ -1713,6 +2418,8 @@ export function registerPaymentAndApiRoutes(params: {
       let amountBdt = 0;
       let resolvedPlanId: string | null = null;
       let resolvedPlanName: string | null = null;
+      let resolvedPackageId: string | null = null;
+      let resolvedPackageName: string | null = null;
       let description = '';
 
       if (type === 'plan') {
@@ -1726,11 +2433,62 @@ export function registerPaymentAndApiRoutes(params: {
           return;
         }
         const plan = planSnap.data();
+        if (plan.isActive === false) {
+          res.status(400).json({
+            ok: false,
+            errorCode: 'PLAN_INACTIVE',
+            message: 'এই প্ল্যানটি বর্তমানে সক্রিয় নয়।',
+          });
+          return;
+        }
         smsCount = Number(plan.smsCount || 0);
         amountBdt = Number(plan.priceBdt || 0);
-        resolvedPlanId = String(plan.id);
-        resolvedPlanName = String(plan.name);
+        resolvedPlanId = String(plan.id || planSnap.id);
+        resolvedPlanName = String(plan.name || resolvedPlanId);
         description = `${resolvedPlanName} (${smsCount} SMS)`;
+      } else if (type === 'package') {
+        if (!packageId || !/^[a-zA-Z0-9_-]{1,80}$/.test(packageId)) {
+          res.status(400).json({
+            ok: false,
+            errorCode: 'INVALID_PACKAGE',
+            message: 'সঠিক রিচার্জ প্যাকেজ নির্বাচন করুন।',
+          });
+          return;
+        }
+        const pkgSnap = await getDoc(doc(db, 'rechargePackages', packageId));
+        if (!pkgSnap.exists() || !evaluateTenantBoundary(userTenantId, pkgSnap.data().tenantId).allowed) {
+          res.status(404).json({
+            ok: false,
+            errorCode: 'PACKAGE_NOT_FOUND',
+            message: 'নির্বাচিত রিচার্জ প্যাকেজটি পাওয়া যায়নি।',
+          });
+          return;
+        }
+        const pkg = pkgSnap.data();
+        if (pkg.isActive === false) {
+          res.status(400).json({
+            ok: false,
+            errorCode: 'PACKAGE_INACTIVE',
+            message: 'এই রিচার্জ প্যাকেজটি বর্তমানে বন্ধ আছে।',
+          });
+          return;
+        }
+        smsCount = Math.floor(Number(pkg.smsCount || 0));
+        amountBdt = Number(pkg.priceBdt || 0);
+        if (!Number.isFinite(smsCount) || smsCount <= 0 || !Number.isFinite(amountBdt) || amountBdt <= 0) {
+          res.status(400).json({
+            ok: false,
+            errorCode: 'INVALID_PACKAGE_PRICING',
+            message: 'প্যাকেজটির SMS বা মূল্য সঠিক নয়। অ্যাডমিনের সাথে যোগাযোগ করুন।',
+          });
+          return;
+        }
+        resolvedPackageId = pkgSnap.id;
+        resolvedPackageName =
+          typeof pkg.name === 'string' && pkg.name.trim()
+            ? pkg.name.trim()
+            : `${smsCount} SMS প্যাকেজ`;
+        description = `${resolvedPackageName} (${smsCount} SMS)`;
       } else {
         const requestedSms = Math.floor(Number(smsCountRaw));
         if (!Number.isFinite(requestedSms) || requestedSms < minTopUpSms) {
@@ -1754,77 +2512,255 @@ export function registerPaymentAndApiRoutes(params: {
         description = `কাস্টম টপ-আপ (${smsCount} SMS)`;
       }
 
-      const purchaseId = randomDocId('pur');
-      const reference = generatePurchaseReference();
-      const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
-      const origin = await resolveCanonicalBaseUrlForRequest(req, getBackendService);
-      const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
-      const effectiveReturnPath = slugHdr
-        ? buildTenantPrefixedPath(returnPath, slugHdr)
-        : returnPath;
-      const returnUrl = `${origin}${effectiveReturnPath}${effectiveReturnPath.includes('?') ? '&' : '?'}payment=return&ref=${encodeURIComponent(reference)}`;
-      const webhookUrl = `${origin}/api/payments/payverify/webhook${
-        userTenantId ? `?tenant=${encodeURIComponent(userTenantId)}` : ''
-      }`;
-
-      const pvSecrets = secretSnap.exists() ? secretSnap.data() : {};
-      const pvBaseUrl = typeof pvSecrets.baseUrl === 'string' ? pvSecrets.baseUrl.trim() : '';
-      const pvStoreId = typeof pvSecrets.storeId === 'string' ? pvSecrets.storeId.trim() : '';
-      const pvStoreKey = typeof pvSecrets.storeKey === 'string' ? pvSecrets.storeKey.trim() : '';
-
-      const pvResult = await createPayVerifyCheckout({
-        baseUrl: pvBaseUrl,
-        storeId: pvStoreId,
-        storeKey: pvStoreKey,
-        reference,
-        amountBdt,
-        customerName: String(userData.name || 'Customer'),
-        customerEmail: String(userData.email || ''),
-        returnUrl,
-        webhookUrl,
-        description,
-      });
-
-      await setDoc(doc(db, 'purchases', purchaseId), {
-        tenantId: userTenantId,
-        reference,
-        userId,
-        userName: String(userData.name || ''),
-        userEmail: String(userData.email || ''),
+      const dedupeSignature = buildCheckoutDedupeSignature({
+        scopeId: userId,
         type,
         planId: resolvedPlanId,
-        planName: resolvedPlanName,
+        packageId: resolvedPackageId,
         smsCount,
-        amountBdt,
-        status: 'payment_pending',
-        source,
-        websiteId: websiteId ?? null,
-        websiteName: websiteName ?? null,
-        checkoutUrl: pvResult.checkoutUrl,
-        transactionId: null,
-        paidAmountBdt: null,
-        paidAt: null,
-        expiresAt: Timestamp.fromMillis(expiresAtMs),
-        manualMarkReason: null,
-        manualMarkedBy: null,
-        manualMarkedByName: null,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
+      const inFlightKey = `${userId}:${cleanIdempotencyKey || dedupeSignature}`;
 
-      res.status(201).json({
-        ok: true,
-        purchaseId,
-        reference,
-        type,
-        planName: resolvedPlanName,
-        smsCount,
-        amountBdt,
-        status: 'payment_pending',
-        expiresAtMs,
-        checkoutUrl: pvResult.checkoutUrl,
-        warningBn: pvResult.warningBn,
-      });
+      const existingFlight = inFlightMerchantCheckouts.get(inFlightKey);
+      if (existingFlight) {
+        const shared = await existingFlight;
+        res.status(shared.statusCode).json(shared.body);
+        return;
+      }
+
+      const runCheckout = async (): Promise<CheckoutExecutionOutcome> => {
+        const nowMs = Date.now();
+        const recentSnap = await getDocs(
+          query(collection(db, 'purchases'), where('userId', '==', userId), limit(30))
+        ).catch(() => null);
+
+        let reusableFailedDoc: {
+          id: string;
+          reference: string;
+          attemptCount: number;
+        } | null = null;
+
+        if (recentSnap && !recentSnap.empty) {
+          const docsSorted = recentSnap.docs
+            .map((d) => ({
+              id: d.id,
+              data: d.data(),
+              updatedAtMs: toMillisSafe(d.data().updatedAt) ?? toMillisSafe(d.data().createdAt) ?? 0,
+            }))
+            .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+
+          for (const entry of docsSorted) {
+            const d = entry.data;
+            const expMs = toMillisSafe(d.expiresAt) ?? 0;
+            const docRefStr = typeof d.reference === 'string' ? d.reference.trim() : '';
+            const docIdem = typeof d.idempotencyKey === 'string' ? d.idempotencyKey.trim() : '';
+            const docSig = typeof d.dedupeSignature === 'string' ? d.dedupeSignature.trim() : '';
+
+            // 1. If an unexpired PayVerify session with a REAL checkoutUrl already exists for this intent, reuse it!
+            const matchesActiveIntent =
+              (cleanIdempotencyKey && docIdem === cleanIdempotencyKey) ||
+              (cleanRetryReference && docRefStr === cleanRetryReference) ||
+              (docSig && docSig === dedupeSignature);
+
+            if (
+              matchesActiveIntent &&
+              hasRealPendingCheckoutSession(
+                {
+                  status: typeof d.status === 'string' ? d.status : null,
+                  checkoutUrl: typeof d.checkoutUrl === 'string' ? d.checkoutUrl : null,
+                  expiresAtMs: expMs,
+                },
+                nowMs
+              )
+            ) {
+              return {
+                statusCode: 200,
+                body: {
+                  ok: true,
+                  reused: true,
+                  purchaseId: entry.id,
+                  reference: docRefStr,
+                  type: d.type || type,
+                  planName: typeof d.planName === 'string' ? d.planName : resolvedPlanName,
+                  packageId: typeof d.packageId === 'string' ? d.packageId : resolvedPackageId,
+                  packageName: typeof d.packageName === 'string' ? d.packageName : resolvedPackageName,
+                  smsCount: Number(d.smsCount || smsCount),
+                  amountBdt: Number(d.amountBdt || amountBdt),
+                  status: 'payment_pending',
+                  expiresAtMs: expMs,
+                  checkoutUrl: String(d.checkoutUrl),
+                  warningBn: null,
+                },
+              };
+            }
+
+            // 2. If a previous failed session exists for this retry/intent, reuse the SAME purchaseId & reference!
+            if (
+              !reusableFailedDoc &&
+              docRefStr &&
+              canReuseFailedCheckoutRecord(
+                {
+                  status: typeof d.status === 'string' ? d.status : null,
+                  reference: docRefStr,
+                  idempotencyKey: docIdem || null,
+                  dedupeSignature: docSig || null,
+                  updatedAtMs: entry.updatedAtMs,
+                },
+                {
+                  retryReference: cleanRetryReference || null,
+                  idempotencyKey: cleanIdempotencyKey || null,
+                  dedupeSignature,
+                  nowMs,
+                }
+              )
+            ) {
+              reusableFailedDoc = {
+                id: entry.id,
+                reference: docRefStr,
+                attemptCount: Number(d.attemptCount || 1),
+              };
+            }
+          }
+        }
+
+        const purchaseId = reusableFailedDoc ? reusableFailedDoc.id : randomDocId('pur');
+        const reference = reusableFailedDoc ? reusableFailedDoc.reference : generatePurchaseReference();
+        const nextAttemptCount = reusableFailedDoc ? reusableFailedDoc.attemptCount + 1 : 1;
+        const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
+
+        const origin = await resolveCanonicalBaseUrlForRequest(req, getBackendService);
+        const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
+        const effectiveReturnPath = slugHdr
+          ? buildTenantPrefixedPath(returnPath, slugHdr)
+          : returnPath;
+        const returnUrl = `${origin}${effectiveReturnPath}${effectiveReturnPath.includes('?') ? '&' : '?'}payment=return&ref=${encodeURIComponent(reference)}`;
+        const webhookUrl = `${origin}/api/payments/payverify/webhook${
+          userTenantId ? `?tenant=${encodeURIComponent(userTenantId)}` : ''
+        }`;
+
+        const pvResult = await createPayVerifyCheckout({
+          baseUrl: savedPv.baseUrl,
+          storeId: savedPv.storeId,
+          storeKey: savedPv.storeKey,
+          reference,
+          amountBdt,
+          customerName: String(userData.name || 'Customer'),
+          customerEmail: String(userData.email || ''),
+          customerPhone: typeof userData.phone === 'string' ? userData.phone : undefined,
+          returnUrl,
+          webhookUrl,
+          description,
+        });
+
+        const baseRecord: Record<string, unknown> = {
+          tenantId: userTenantId,
+          environment: APP_ENVIRONMENT,
+          reference,
+          userId,
+          userName: String(userData.name || ''),
+          userEmail: String(userData.email || ''),
+          type,
+          planId: resolvedPlanId,
+          planName: resolvedPlanName,
+          packageId: resolvedPackageId,
+          packageName: resolvedPackageName,
+          smsCount,
+          amountBdt,
+          source,
+          websiteId: websiteId ?? null,
+          websiteName: websiteName ?? null,
+          transactionId: null,
+          paidAmountBdt: null,
+          paidAt: null,
+          manualMarkReason: null,
+          manualMarkedBy: null,
+          manualMarkedByName: null,
+          idempotencyKey: cleanIdempotencyKey || null,
+          dedupeSignature,
+          attemptCount: nextAttemptCount,
+          updatedAt: serverTimestamp(),
+        };
+        if (!reusableFailedDoc) {
+          baseRecord.createdAt = serverTimestamp();
+        }
+
+        // CRITICAL: Never create a fake "payment_pending" order or 30-min countdown timer if PayVerify failed!
+        if (!pvResult.checkoutUrl) {
+          const failureCode = pvResult.errorCode || 'PAYVERIFY_SESSION_FAILED';
+          const failureReasonBn =
+            pvResult.errorBn ||
+            pvResult.warningBn ||
+            'PayVerify পেমেন্ট সেশন তৈরি করা যায়নি। পেমেন্ট সেটিংস যাচাই করে আবার চেষ্টা করুন।';
+
+          await setDoc(
+            doc(db, 'purchases', purchaseId),
+            {
+              ...baseRecord,
+              status: 'failed',
+              checkoutUrl: null,
+              expiresAt: null,
+              failureCode,
+              failureReasonBn,
+              failureHttpStatus: pvResult.httpStatus,
+            },
+            { merge: true }
+          );
+
+          return {
+            statusCode: pvResult.isConfigError ? 422 : 502,
+            body: {
+              ok: false,
+              errorCode: failureCode,
+              message: failureReasonBn,
+              purchaseId,
+              reference,
+              canRetry: true,
+            },
+          };
+        }
+
+        await setDoc(
+          doc(db, 'purchases', purchaseId),
+          {
+            ...baseRecord,
+            status: 'payment_pending',
+            checkoutUrl: pvResult.checkoutUrl,
+            expiresAt: Timestamp.fromMillis(expiresAtMs),
+            failureCode: null,
+            failureReasonBn: null,
+            failureHttpStatus: null,
+          },
+          { merge: true }
+        );
+
+        return {
+          statusCode: 201,
+          body: {
+            ok: true,
+            purchaseId,
+            reference,
+            type,
+            planName: resolvedPlanName,
+            packageId: resolvedPackageId,
+            packageName: resolvedPackageName,
+            smsCount,
+            amountBdt,
+            status: 'payment_pending',
+            expiresAtMs,
+            checkoutUrl: pvResult.checkoutUrl,
+            warningBn: null,
+          },
+        };
+      };
+
+      const flightPromise = runCheckout();
+      inFlightMerchantCheckouts.set(inFlightKey, flightPromise);
+      try {
+        const outcome = await flightPromise;
+        res.status(outcome.statusCode).json(outcome.body);
+      } finally {
+        inFlightMerchantCheckouts.delete(inFlightKey);
+      }
     } catch {
       res.status(500).json({
         ok: false,
@@ -1841,16 +2777,24 @@ export function registerPaymentAndApiRoutes(params: {
       return;
     }
 
-    const type = req.body?.type === 'topup' ? 'topup' : 'plan';
+    const rawType = String(req.body?.type || '').trim().toLowerCase();
+    const type: 'plan' | 'topup' | 'package' =
+      rawType === 'topup' ? 'topup' : rawType === 'package' ? 'package' : 'plan';
+
     await executeCheckoutCreation({
       req,
       res,
       userId: user.uid,
       type,
       planId: typeof req.body?.planId === 'string' ? req.body.planId.trim() : undefined,
+      packageId: typeof req.body?.packageId === 'string' ? req.body.packageId.trim() : undefined,
       smsCountRaw: req.body?.smsCount,
+      idempotencyKey:
+        typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : undefined,
+      retryReference:
+        typeof req.body?.retryReference === 'string' ? req.body.retryReference.trim() : undefined,
       source: 'panel',
-      returnPath: '/login/plans',
+      returnPath: type === 'plan' ? '/login/plans' : '/login/recharge',
     });
   });
 
@@ -1995,6 +2939,26 @@ export function registerPaymentAndApiRoutes(params: {
       const purchaseData = purchaseDoc.data();
       const purchaseRef = purchaseDoc.ref;
       const purchaseDocTid = normalizeTenantId(purchaseData.tenantId);
+
+      // Strict TEST/PRODUCTION isolation: never allow cross-environment payment credit
+      const incomingWebhookEnv =
+        req.header(SENDX_ENV_HEADER) ||
+        (typeof req.body?.environment === 'string' ? req.body.environment : null);
+      if (
+        isEnvironmentHeaderMismatch(APP_ENVIRONMENT, incomingWebhookEnv) ||
+        isPurchaseEnvironmentMismatch(APP_ENVIRONMENT, purchaseData.environment)
+      ) {
+        await logRejection(
+          `পরিবেশ অমিল (সার্ভার: ${APP_ENVIRONMENT}, অর্ডার: ${String(purchaseData.environment || incomingWebhookEnv || 'unknown')})`
+        );
+        res.status(409).json({
+          ok: false,
+          errorCode: 'ENVIRONMENT_MISMATCH',
+          message: 'টেস্ট ও প্রোডাকশন পেমেন্ট একে অপরের অ্যাকাউন্টে ক্রেডিট করা যাবে না।',
+        });
+        return;
+      }
+
       const resolvedRef = String(purchaseData.reference || reference);
       const txKey = `tx_${sha256Hex(normalizedTrx || transactionId).slice(0, 48)}`;
       const processedTxRef = doc(db, 'processedTransactions', txKey);
@@ -2397,7 +3361,9 @@ export function registerPaymentAndApiRoutes(params: {
         return;
       }
 
-      const type = req.body?.type === 'topup' ? 'topup' : 'plan';
+      const rawType = String(req.body?.type || '').trim().toLowerCase();
+      const type: 'plan' | 'topup' | 'package' =
+        rawType === 'topup' ? 'topup' : rawType === 'package' ? 'package' : 'plan';
 
       await executeCheckoutCreation({
         req,
@@ -2405,7 +3371,12 @@ export function registerPaymentAndApiRoutes(params: {
         userId: String(siteData.userId),
         type,
         planId: typeof req.body?.planId === 'string' ? req.body.planId.trim() : undefined,
+        packageId: typeof req.body?.packageId === 'string' ? req.body.packageId.trim() : undefined,
         smsCountRaw: req.body?.smsCount,
+        idempotencyKey:
+          typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : undefined,
+        retryReference:
+          typeof req.body?.retryReference === 'string' ? req.body.retryReference.trim() : undefined,
         source: 'recharge_link',
         websiteId: siteDoc.id,
         websiteName: String(siteData.name),

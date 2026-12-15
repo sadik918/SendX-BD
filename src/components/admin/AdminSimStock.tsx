@@ -33,6 +33,7 @@ import { getDhakaYmd } from '../../utils/prompt09Rules';
 import { computeSimStockSummary, formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
+import { AdminActionButton, AdminConfirmDialog, AdminSwitch } from './AdminActionUI';
 
 interface AdminSimStockProps {
   adminUid: string;
@@ -104,6 +105,8 @@ export function AdminSimStock({
 
   const [actionNotice, setActionNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<SimStockEntry | null>(null);
+  const [dismissBundleTarget, setDismissBundleTarget] = useState<PendingPhoneBundleRecord | null>(null);
 
   // Alert settings state (Owner-only edit)
   const [editingSettings, setEditingSettings] = useState(false);
@@ -243,6 +246,7 @@ export function AdminSimStock({
     setActionNotice(null);
     try {
       const res = await adminDeleteSimStockApi(entry.id);
+      setDeleteConfirmTarget(null);
       setActionNotice({ ok: true, text: res.message });
     } catch (err) {
       setActionNotice({
@@ -299,6 +303,7 @@ export function AdminSimStock({
     setActionNotice(null);
     try {
       const res = await adminDismissPendingPhoneBundleApi(bundleId);
+      setDismissBundleTarget(null);
       setActionNotice({ ok: true, text: res.message });
     } catch (err) {
       setActionNotice({
@@ -353,18 +358,17 @@ export function AdminSimStock({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">SIM স্টক ও বান্ডেল খরচ</h1>
-        <button
-          type="button"
+        <AdminActionButton
+          variant="primary"
+          icon={<Plus />}
           onClick={() => {
             setAddError(null);
             setBoughtDate(getDhakaYmd());
             setAddModalOpen(true);
           }}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center gap-2 hover:bg-[#0B564A] transition-colors cursor-pointer"
         >
-          <Plus className="w-4 h-4" />
           বান্ডেল যোগ করুন
-        </button>
+        </AdminActionButton>
       </div>
 
       {actionNotice && (
@@ -427,24 +431,23 @@ export function AdminSimStock({
                     {formatDateTime(b.reportedAt)}
                   </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <AdminActionButton
+                    variant="primary"
+                    icon={<CheckCircle2 />}
                     disabled={busyId === b.id}
                     onClick={() => openConfirmPendingModal(b)}
-                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#0E6B5C] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#0B564A] cursor-pointer"
                   >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
                     যাচাই ও যোগ করুন
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busyId === b.id}
-                    onClick={() => void handleDismissPendingBundle(b.id)}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[#DFD8CC] bg-white text-xs font-semibold text-[#5A6A65] hover:bg-[#FAF6F0] cursor-pointer"
+                  </AdminActionButton>
+                  <AdminActionButton
+                    variant="quiet"
+                    icon={<X />}
+                    loading={busyId === b.id}
+                    onClick={() => setDismissBundleTarget(b)}
                   >
                     বাতিল
-                  </button>
+                  </AdminActionButton>
                 </div>
               </div>
             ))}
@@ -538,19 +541,18 @@ export function AdminSimStock({
             )}
           </div>
           {isOwner && !editingSettings && (
-            <button
-              type="button"
+            <AdminActionButton
+              variant="secondary"
+              icon={<Pencil />}
               data-testid="sim-alerts-edit-btn"
               onClick={() => {
                 setSettingsMsg(null);
                 setSettingsErr(null);
                 setEditingSettings(true);
               }}
-              className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#0E6B5C] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#0B564A] cursor-pointer"
             >
-              <Pencil className="w-3.5 h-3.5" />
               সম্পাদনা
-            </button>
+            </AdminActionButton>
           )}
         </div>
 
@@ -563,26 +565,14 @@ export function AdminSimStock({
             </div>
           </div>
 
-          <button
-            type="button"
-            role="switch"
-            aria-checked={hardStop}
-            aria-label="স্টক শেষ হলে পাঠানো বন্ধ"
-            data-testid="sim-hard-stop-switch"
+          <AdminSwitch
+            checked={hardStop}
+            onChange={(next) => setHardStop(next)}
             disabled={!editingSettings || savingSettings || !isOwner}
-            onClick={() => setHardStop((prev) => !prev)}
-            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
-              editingSettings && isOwner && !savingSettings
-                ? 'cursor-pointer'
-                : 'cursor-not-allowed opacity-60'
-            } ${hardStop ? 'bg-[#0E6B5C]' : 'bg-[#D2CBC0]'}`}
-          >
-            <span
-              className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-                hardStop ? 'translate-x-6' : 'translate-x-1'
-              }`}
-            />
-          </button>
+            disabledReason={!isOwner ? 'শুধুমাত্র মালিক পরিবর্তন করতে পারবেন' : 'আগে সম্পাদনা চাপুন'}
+            ariaLabel="স্টক শেষ হলে পাঠানো বন্ধ"
+            testId="sim-hard-stop-switch"
+          />
         </div>
 
         {/* Thresholds Form */}
@@ -665,22 +655,22 @@ export function AdminSimStock({
 
           {isOwner && editingSettings && (
             <div className="flex justify-end gap-2.5">
-              <button
-                type="button"
+              <AdminActionButton
+                variant="quiet"
                 disabled={savingSettings}
                 onClick={handleCancelThresholds}
-                className="min-h-[42px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={savingSettings}
-                className="min-h-[42px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+                variant="primary"
+                icon={<Check />}
+                loading={savingSettings}
+                loadingLabel="সংরক্ষণ হচ্ছে..."
               >
-                <Check className="w-4 h-4" />
-                {savingSettings ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
-              </button>
+                সংরক্ষণ করুন
+              </AdminActionButton>
             </div>
           )}
         </form>
@@ -753,25 +743,24 @@ export function AdminSimStock({
                           {entry.expiryDate}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
+                          <div className="inline-flex items-center gap-2">
+                            <AdminActionButton
+                              variant="secondary"
+                              icon={<Pencil />}
                               onClick={() => openEditModal(entry)}
                               aria-label={`${entry.simNumber} সম্পাদনা ও দাম`}
-                              className="min-h-[36px] px-2.5 inline-flex items-center justify-center gap-1 rounded-lg border border-[#DDD5C7] text-xs font-semibold text-[#0E6B5C] hover:bg-[#EEF6F4] cursor-pointer"
                             >
-                              <Pencil className="w-3.5 h-3.5" />
                               সম্পাদনা
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyId === entry.id}
-                              onClick={() => void handleDeleteEntry(entry)}
+                            </AdminActionButton>
+                            <AdminActionButton
+                              variant="danger"
+                              iconOnly
+                              icon={<Trash2 />}
+                              loading={busyId === entry.id}
+                              onClick={() => setDeleteConfirmTarget(entry)}
                               aria-label={`${entry.simNumber} মুছে ফেলুন`}
-                              className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-[#8A3A3A] hover:bg-[#FDF2F2] cursor-pointer disabled:opacity-50"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                              title={`${entry.simNumber} মুছে ফেলুন`}
+                            />
                           </div>
                         </td>
                       </tr>
@@ -919,21 +908,22 @@ export function AdminSimStock({
           )}
 
           <div className="flex justify-end gap-2.5 pt-2">
-            <button
-              type="button"
+            <AdminActionButton
+              variant="quiet"
               disabled={adding}
               onClick={() => setAddModalOpen(false)}
-              className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
             >
               বাতিল
-            </button>
-            <button
+            </AdminActionButton>
+            <AdminActionButton
               type="submit"
-              disabled={adding}
-              className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+              variant="primary"
+              icon={<Plus />}
+              loading={adding}
+              loadingLabel="যোগ হচ্ছে..."
             >
-              {adding ? 'যোগ হচ্ছে...' : 'সংরক্ষণ করুন'}
-            </button>
+              সংরক্ষণ করুন
+            </AdminActionButton>
           </div>
         </form>
       </Modal>
@@ -1018,21 +1008,22 @@ export function AdminSimStock({
             )}
 
             <div className="flex justify-end gap-2.5 pt-2">
-              <button
-                type="button"
+              <AdminActionButton
+                variant="quiet"
                 disabled={editSaving}
                 onClick={() => setEditTarget(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={editSaving}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+                variant="primary"
+                icon={<Check />}
+                loading={editSaving}
+                loadingLabel="সংরক্ষণ হচ্ছে..."
               >
-                {editSaving ? 'সংরক্ষণ হচ্ছে...' : 'আপডেট করুন'}
-              </button>
+                আপডেট করুন
+              </AdminActionButton>
             </div>
           </form>
         )}
@@ -1122,25 +1113,74 @@ export function AdminSimStock({
             )}
 
             <div className="flex justify-end gap-2.5 pt-2">
-              <button
-                type="button"
+              <AdminActionButton
+                variant="quiet"
                 disabled={confirmBusy}
                 onClick={() => setConfirmTarget(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={confirmBusy}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+                variant="primary"
+                icon={<CheckCircle2 />}
+                loading={confirmBusy}
+                loadingLabel="নিশ্চিত হচ্ছে..."
               >
-                {confirmBusy ? 'নিশ্চিত হচ্ছে...' : 'স্টকে যোগ করুন'}
-              </button>
+                স্টকে যোগ করুন
+              </AdminActionButton>
             </div>
           </form>
         )}
       </Modal>
+
+      {/* Confirm Delete SIM Bundle */}
+      <AdminConfirmDialog
+        open={Boolean(deleteConfirmTarget)}
+        title="SIM বান্ডেল রেকর্ড মুছে ফেলবেন?"
+        tone="danger"
+        confirmLabel="হ্যাঁ, মুছে ফেলুন"
+        loadingLabel="মুছে ফেলা হচ্ছে..."
+        cancelLabel="বাতিল"
+        loading={Boolean(deleteConfirmTarget && busyId === deleteConfirmTarget.id)}
+        onClose={() => setDeleteConfirmTarget(null)}
+        onConfirm={() => {
+          if (deleteConfirmTarget) void handleDeleteEntry(deleteConfirmTarget);
+        }}
+        description={
+          deleteConfirmTarget ? (
+            <>
+              <strong className="font-mono">{deleteConfirmTarget.simNumber}</strong> (
+              {deleteConfirmTarget.operator} · {formatNumber(deleteConfirmTarget.totalSmsBought)} SMS)
+              ক্রয় রেকর্ডটি স্থায়ীভাবে মুছে ফেলা হবে।
+            </>
+          ) : null
+        }
+      />
+
+      {/* Confirm Dismiss Pending Phone Bundle */}
+      <AdminConfirmDialog
+        open={Boolean(dismissBundleTarget)}
+        title="ফোন বান্ডেল রিপোর্ট বাতিল করবেন?"
+        tone="warning"
+        confirmLabel="হ্যাঁ, বাতিল করুন"
+        loadingLabel="বাতিল হচ্ছে..."
+        cancelLabel="ফিরে যান"
+        loading={Boolean(dismissBundleTarget && busyId === dismissBundleTarget.id)}
+        onClose={() => setDismissBundleTarget(null)}
+        onConfirm={() => {
+          if (dismissBundleTarget) void handleDismissPendingBundle(dismissBundleTarget.id);
+        }}
+        description={
+          dismissBundleTarget ? (
+            <>
+              <strong className="font-mono">{dismissBundleTarget.simNumber}</strong> (
+              {formatNumber(dismissBundleTarget.totalSmsBought)} SMS) রিপোর্টটি তালিকা থেকে সরিয়ে
+              দেওয়া হবে এবং স্টকে যোগ হবে না।
+            </>
+          ) : null
+        }
+      />
     </div>
   );
 }

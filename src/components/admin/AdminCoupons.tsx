@@ -22,6 +22,11 @@ import {
 import { getDhakaYmd } from '../../utils/prompt09Rules';
 import { formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import {
+  AdminActionButton,
+  AdminConfirmDialog,
+  AdminSwitch,
+} from './AdminActionUI';
 import { useOffline } from '../OfflineContext';
 
 interface AdminCouponsProps {
@@ -175,18 +180,17 @@ export function AdminCoupons({ actorSession, onShowToast }: AdminCouponsProps) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">কুপন ও ছাড়</h1>
-        <button
-          type="button"
+        <AdminActionButton
+          variant="primary"
+          icon={<Plus />}
           data-testid="create-coupon-btn"
           onClick={() => {
             setCreateErr(null);
             setCreateOpen(true);
           }}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center gap-2 hover:bg-[#0B564A] transition-colors cursor-pointer"
         >
-          <Plus className="w-4 h-4" />
           নতুন কুপন তৈরি করুন
-        </button>
+        </AdminActionButton>
       </div>
 
       {/* Summary Cards (Real Data Only) */}
@@ -304,34 +308,23 @@ export function AdminCoupons({ actorSession, onShowToast }: AdminCouponsProps) {
                         )}
                       </td>
                       <td className="px-4 py-3 whitespace-nowrap">
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={coupon.isActive}
-                          aria-label={`${coupon.code} সক্রিয়/নিষ্ক্রিয়`}
+                        <AdminSwitch
+                          checked={coupon.isActive}
                           disabled={isBusy}
-                          onClick={() => void handleToggleActive(coupon)}
-                          className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
-                            coupon.isActive ? 'bg-[#0E6B5C]' : 'bg-[#D2CBC0]'
-                          }`}
-                        >
-                          <span
-                            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
-                              coupon.isActive ? 'translate-x-6' : 'translate-x-1'
-                            }`}
-                          />
-                        </button>
+                          ariaLabel={`${coupon.code} সক্রিয়/নিষ্ক্রিয়`}
+                          onChange={() => void handleToggleActive(coupon)}
+                        />
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
-                        <button
-                          type="button"
+                        <AdminActionButton
+                          variant="danger"
+                          icon={<Trash2 />}
+                          iconOnly
                           disabled={isBusy}
                           onClick={() => setDeleteTarget(coupon)}
                           aria-label={`${coupon.code} মুছে ফেলুন`}
-                          className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-[#9B1C1C] hover:bg-[#FDF2F2] cursor-pointer disabled:opacity-50"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                          title={`${coupon.code} মুছে ফেলুন`}
+                        />
                       </td>
                     </tr>
                   );
@@ -448,21 +441,11 @@ export function AdminCoupons({ actorSession, onShowToast }: AdminCouponsProps) {
 
           <div className="flex items-center justify-between rounded-xl bg-[#FAF6F0] border border-[#E6DFD3] px-3.5 py-2.5">
             <span className="text-sm font-semibold text-[#122622]">তৈরির পরপরই সক্রিয় রাখুন</span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={isActive}
-              onClick={() => setIsActive((prev) => !prev)}
-              className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
-                isActive ? 'bg-[#0E6B5C]' : 'bg-[#D2CBC0]'
-              }`}
-            >
-              <span
-                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
-                  isActive ? 'translate-x-6' : 'translate-x-1'
-                }`}
-              />
-            </button>
+            <AdminSwitch
+              checked={isActive}
+              ariaLabel="তৈরির পরপরই সক্রিয় রাখুন"
+              onChange={setIsActive}
+            />
           </div>
 
           {createErr && (
@@ -475,58 +458,47 @@ export function AdminCoupons({ actorSession, onShowToast }: AdminCouponsProps) {
           )}
 
           <div className="flex justify-end gap-2.5 pt-2">
-            <button
-              type="button"
+            <AdminActionButton
+              variant="quiet"
               disabled={creating}
               onClick={() => setCreateOpen(false)}
-              className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
             >
               বাতিল
-            </button>
-            <button
+            </AdminActionButton>
+            <AdminActionButton
               type="submit"
-              disabled={creating}
-              className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+              variant="primary"
+              icon={<Plus />}
+              loading={creating}
+              loadingLabel="তৈরি হচ্ছে..."
             >
-              {creating ? 'তৈরি হচ্ছে...' : 'কুপন সংরক্ষণ করুন'}
-            </button>
+              কুপন সংরক্ষণ করুন
+            </AdminActionButton>
           </div>
         </form>
       </Modal>
 
-      {/* Delete Confirmation Modal */}
-      <Modal
+      {/* Delete Confirmation Dialog */}
+      <AdminConfirmDialog
         open={deleteTarget !== null}
         title="কুপন মুছে ফেলবেন?"
-        onClose={() => !deleting && setDeleteTarget(null)}
-      >
-        {deleteTarget && (
-          <div className="space-y-4">
-            <p className="text-sm text-[#3B4B46] leading-relaxed">
-              <strong className="font-mono">{deleteTarget.code}</strong> ({formatCouponDiscountBn(deleteTarget)}) কুপনটি স্থায়ীভাবে মুছে ফেলা হবে।
-            </p>
-            <div className="flex justify-end gap-2.5 pt-1">
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => setDeleteTarget(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
-              >
-                বাতিল
-              </button>
-              <button
-                type="button"
-                disabled={deleting}
-                data-testid="confirm-delete-coupon-btn"
-                onClick={() => void handleConfirmDelete()}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#9B1C1C] text-white text-sm font-semibold hover:bg-[#7F1616] disabled:opacity-60 cursor-pointer"
-              >
-                {deleting ? 'মুছে ফেলা হচ্ছে...' : 'হ্যাঁ, মুছে ফেলুন'}
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+        tone="danger"
+        confirmLabel="হ্যাঁ, মুছে ফেলুন"
+        loadingLabel="মুছে ফেলা হচ্ছে..."
+        cancelLabel="বাতিল"
+        confirmTestId="confirm-delete-coupon-btn"
+        loading={deleting}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+        description={
+          deleteTarget ? (
+            <>
+              <strong className="font-mono">{deleteTarget.code}</strong> (
+              {formatCouponDiscountBn(deleteTarget)}) কুপনটি স্থায়ীভাবে মুছে ফেলা হবে।
+            </>
+          ) : null
+        }
+      />
     </div>
   );
 }

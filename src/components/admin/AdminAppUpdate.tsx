@@ -36,7 +36,11 @@ import {
   validateApkFileSelection,
   validateAppVersionPayload,
 } from '../../utils/checkoutRecoveryRules';
-import { Modal } from '../Modal';
+import {
+  AdminActionButton,
+  AdminConfirmDialog,
+  AdminSwitch,
+} from './AdminActionUI';
 
 interface AdminAppUpdateProps {
   onShowToast: (msg: string, type?: 'success' | 'error') => void;
@@ -499,25 +503,23 @@ export function AdminAppUpdate({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void loadAll()}
+          <AdminActionButton
+            variant="secondary"
+            icon={<RefreshCw className={loading ? 'animate-spin' : ''} />}
             disabled={loading || saving || uploadingApk}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#D8CFC2] dark:border-[#24544B] bg-white dark:bg-[#14302B] text-sm font-semibold text-[#1A2E2A] dark:text-[#E8F4F1] hover:bg-[#FAF6F0] dark:hover:bg-[#1A3B35] disabled:opacity-60 transition-colors cursor-pointer"
+            onClick={() => void loadAll()}
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             রিফ্রেশ
-          </button>
+          </AdminActionButton>
 
           {!editing && !loading && (
-            <button
-              type="button"
+            <AdminActionButton
+              variant="primary"
+              icon={<Plus />}
               onClick={handleOpenEditor}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0B574B] text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer"
             >
-              <Plus className="w-4 h-4" />
               নতুন আপডেট প্রকাশ করুন
-            </button>
+            </AdminActionButton>
           )}
         </div>
       </div>
@@ -529,14 +531,13 @@ export function AdminAppUpdate({
             <ShieldAlert className="w-5 h-5 shrink-0 mt-0.5" />
             <span>{loadError}</span>
           </div>
-          <button
-            type="button"
+          <AdminActionButton
+            variant="danger"
+            icon={<RefreshCw />}
             onClick={() => void loadAll()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white dark:bg-[#1A3B35] border border-[#FCA5A5] dark:border-[#7F1D1D] text-xs font-semibold text-[#991B1B] dark:text-[#FECACA] hover:bg-[#FEE2E2] dark:hover:bg-[#4A2020] cursor-pointer"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
             আবার চেষ্টা করুন
-          </button>
+          </AdminActionButton>
         </div>
       )}
 
@@ -560,24 +561,21 @@ export function AdminAppUpdate({
                     বর্তমান প্রকাশিত আপডেট
                   </h3>
                   <span
-                    className={`px-2.5 py-0.5 rounded-md text-xs font-semibold ${
-                      config.mandatory
-                        ? 'bg-[#FEF3C7] dark:bg-[#4D3410] text-[#92400E] dark:text-[#FCD34D] border border-[#F59E0B]/30'
-                        : 'bg-[#EAF4F2] dark:bg-[#1A3B35] text-[#0E6B5C] dark:text-[#2FBF9B] border border-[#0E6B5C]/20 dark:border-[#2FBF9B]/25'
-                    }`}
+                    className={
+                      config.mandatory ? 'status-pill-warning' : 'status-pill-success'
+                    }
                   >
                     {config.mandatory ? 'বাধ্যতামূলক' : 'ঐচ্ছিক'}
                   </span>
                 </div>
 
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="secondary"
+                  icon={<Edit3 />}
                   onClick={handleOpenEditor}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-[#0E6B5C]/30 dark:border-[#2FBF9B]/35 bg-white dark:bg-[#1A3B35] text-xs font-semibold text-[#0E6B5C] dark:text-[#2FBF9B] hover:bg-[#EAF4F2] dark:hover:bg-[#234D45] transition-colors cursor-pointer"
                 >
-                  <Edit3 className="w-3.5 h-3.5" />
                   সম্পাদনা
-                </button>
+                </AdminActionButton>
               </div>
 
               <div className="p-5 space-y-5">
@@ -719,14 +717,13 @@ export function AdminAppUpdate({
               <div className="text-base font-semibold text-[#1A2E2A] dark:text-[#E8F4F1]">
                 এখনো কোনো আপডেট প্রকাশ করা হয়নি।
               </div>
-              <button
-                type="button"
+              <AdminActionButton
+                variant="primary"
+                icon={<Plus />}
                 onClick={handleOpenEditor}
-                className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0B574B] text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer"
               >
-                <Plus className="w-4 h-4" />
                 নতুন আপডেট প্রকাশ করুন
-              </button>
+              </AdminActionButton>
             </div>
           )}
         </section>
@@ -742,15 +739,14 @@ export function AdminAppUpdate({
             <h3 className="text-base font-bold text-[#1A2E2A] dark:text-[#E8F4F1]">
               {config?.configured ? 'অ্যাপ আপডেট সম্পাদনা / নতুন প্রকাশ' : 'নতুন অ্যাপ আপডেট প্রকাশ করুন'}
             </h3>
-            <button
-              type="button"
-              onClick={handleCancelEdit}
+            <AdminActionButton
+              variant="quiet"
+              icon={<X />}
               disabled={saving}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold text-[#5C6B66] dark:text-[#9AB5AE] hover:bg-white/80 dark:hover:bg-[#1A3B35] cursor-pointer"
+              onClick={handleCancelEdit}
             >
-              <X className="w-4 h-4" />
               বাতিল
-            </button>
+            </AdminActionButton>
           </div>
 
           <div className="p-5 space-y-5">
@@ -837,27 +833,25 @@ export function AdminAppUpdate({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         {!uploadingApk && (
-                          <button
-                            type="button"
-                            onClick={() => void handleStartManualUpload()}
+                          <AdminActionButton
+                            variant="primary"
+                            icon={<UploadCloud />}
                             disabled={saving}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0E6B5C] hover:bg-[#0B574B] text-white text-xs font-semibold cursor-pointer"
+                            onClick={() => void handleStartManualUpload()}
                           >
-                            <UploadCloud className="w-3.5 h-3.5" />
                             আপলোড করুন
-                          </button>
+                          </AdminActionButton>
                         )}
-                        <button
-                          type="button"
-                          onClick={resetPendingUpload}
+                        <AdminActionButton
+                          variant="danger"
+                          icon={<Trash2 />}
                           disabled={saving}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#D8CFC2] dark:border-[#24544B] text-xs font-semibold text-[#B91C1C] dark:text-[#FCA5A5] hover:bg-[#FEF2F2] dark:hover:bg-[#3A1919]/60 cursor-pointer"
+                          onClick={resetPendingUpload}
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
                           সরিয়ে দিন
-                        </button>
+                        </AdminActionButton>
                       </div>
                     </div>
 
@@ -890,25 +884,23 @@ export function AdminAppUpdate({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
+                    <div className="flex flex-wrap items-center gap-2">
+                      <AdminActionButton
+                        variant="secondary"
+                        icon={<UploadCloud />}
+                        disabled={saving || uploadingApk}
                         onClick={() => fileInputRef.current?.click()}
-                        disabled={saving || uploadingApk}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D8CFC2] dark:border-[#24544B] text-xs font-semibold text-[#1A2E2A] dark:text-[#E8F4F1] hover:bg-[#FAF6F0] dark:hover:bg-[#1A3B35] cursor-pointer"
                       >
-                        <UploadCloud className="w-3.5 h-3.5" />
                         বদলান
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleRemoveUploadedApk}
+                      </AdminActionButton>
+                      <AdminActionButton
+                        variant="danger"
+                        icon={<Trash2 />}
                         disabled={saving || uploadingApk}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#FCA5A5] dark:border-[#7F1D1D] text-xs font-semibold text-[#B91C1C] dark:text-[#FCA5A5] hover:bg-[#FEF2F2] dark:hover:bg-[#3A1919]/60 cursor-pointer"
+                        onClick={handleRemoveUploadedApk}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
                         সরিয়ে দিন
-                      </button>
+                      </AdminActionButton>
                     </div>
                   </div>
                 ) : (
@@ -983,45 +975,36 @@ export function AdminAppUpdate({
             </div>
 
             {/* Mandatory Switch */}
-            <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl border border-[#E6DDD0] dark:border-[#24544B] bg-[#FAF6F0] dark:bg-[#1A3B35] cursor-pointer">
+            <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl border border-[#E6DDD0] dark:border-[#24544B] bg-[#FAF6F0] dark:bg-[#1A3B35]">
               <span className="text-sm font-semibold text-[#1A2E2A] dark:text-[#E8F4F1]">
                 বাধ্যতামূলক আপডেট
               </span>
-              <input
-                type="checkbox"
+              <AdminSwitch
                 checked={mandatory}
-                onChange={(e) => setMandatory(e.target.checked)}
+                onChange={setMandatory}
                 disabled={saving}
-                className="w-5 h-5 accent-[#0E6B5C] cursor-pointer"
+                ariaLabel="বাধ্যতামূলক আপডেট চালু বা বন্ধ"
               />
-            </label>
+            </div>
 
             {/* Form Actions */}
             <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-[#EFE8DC] dark:border-[#214B43]">
-              <button
-                type="button"
-                onClick={handleCancelEdit}
+              <AdminActionButton
+                variant="quiet"
                 disabled={saving}
-                className="px-4 py-2.5 rounded-xl border border-[#D8CFC2] dark:border-[#24544B] bg-white dark:bg-[#1A3B35] text-sm font-semibold text-[#1A2E2A] dark:text-[#E8F4F1] hover:bg-[#FAF6F0] dark:hover:bg-[#234D45] disabled:opacity-60 cursor-pointer"
+                onClick={handleCancelEdit}
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={saving || uploadingApk}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0B574B] text-white text-sm font-semibold shadow-sm disabled:opacity-60 cursor-pointer"
+                variant="primary"
+                icon={<Save />}
+                loading={saving || uploadingApk}
+                loadingLabel={uploadingApk ? 'APK আপলোড হচ্ছে...' : 'প্রকাশ হচ্ছে...'}
               >
-                {saving || uploadingApk ? (
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Save className="w-4 h-4" />
-                )}
-                {uploadingApk
-                  ? 'APK আপলোড হচ্ছে...'
-                  : saving
-                    ? 'প্রকাশ হচ্ছে...'
-                    : 'আপডেট প্রকাশ করুন'}
-              </button>
+                আপডেট প্রকাশ করুন
+              </AdminActionButton>
             </div>
           </div>
         </form>
@@ -1050,14 +1033,13 @@ export function AdminAppUpdate({
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{logsError}</span>
               </div>
-              <button
-                type="button"
+              <AdminActionButton
+                variant="danger"
+                icon={<RefreshCw />}
                 onClick={() => void loadLogs()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-[#1A3B35] border border-[#FCA5A5] dark:border-[#7F1D1D] text-xs font-semibold text-[#991B1B] dark:text-[#FECACA] cursor-pointer"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
                 আবার চেষ্টা করুন
-              </button>
+              </AdminActionButton>
             </div>
           )}
 
@@ -1095,28 +1077,22 @@ export function AdminAppUpdate({
                           </span>
 
                           {isLatest && (
-                            <span className="px-2 py-0.5 rounded-md text-xs font-bold bg-[#0E6B5C] dark:bg-[#2FBF9B] text-white dark:text-[#0B1F1C]">
-                              সর্বশেষ প্রকাশ
-                            </span>
+                            <span className="status-pill-success">সর্বশেষ প্রকাশ</span>
                           )}
 
                           {entry.isRollback && (
-                            <span className="px-2 py-0.5 rounded-md text-xs font-semibold bg-[#FEF3C7] dark:bg-[#4D3410] text-[#92400E] dark:text-[#FCD34D]">
-                              পুনরায় প্রকাশ
-                            </span>
+                            <span className="status-pill-warning">পুনরায় প্রকাশ</span>
                           )}
 
                           <span
-                            className={`px-2 py-0.5 rounded-md text-xs font-semibold ${
-                              entry.mandatory
-                                ? 'bg-[#FEF3C7] dark:bg-[#4D3410]/80 text-[#92400E] dark:text-[#FCD34D]'
-                                : 'bg-[#EAF4F2] dark:bg-[#14302B] text-[#0E6B5C] dark:text-[#2FBF9B]'
-                            }`}
+                            className={
+                              entry.mandatory ? 'status-pill-warning' : 'status-pill-neutral'
+                            }
                           >
                             {entry.mandatory ? 'বাধ্যতামূলক' : 'ঐচ্ছিক'}
                           </span>
 
-                          <span className="px-2 py-0.5 rounded-md text-xs font-semibold bg-[#F3ECE1] dark:bg-[#14302B] text-[#1A2E2A] dark:text-[#CDE3DD] border border-[#E6DDD0] dark:border-[#24544B]">
+                          <span className="status-pill-neutral">
                             {getAppUpdateSourceLabelBn(entry.downloadSource)}
                           </span>
                         </div>
@@ -1179,15 +1155,15 @@ export function AdminAppUpdate({
                       </div>
 
                       {/* Re-publish button (No delete button anywhere) */}
-                      <button
-                        type="button"
-                        onClick={() => setRepublishTarget(entry)}
+                      <AdminActionButton
+                        variant="secondary"
+                        icon={<RotateCcw />}
                         disabled={saving || republishing}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#0E6B5C]/30 dark:border-[#2FBF9B]/35 bg-white dark:bg-[#14302B] text-xs font-semibold text-[#0E6B5C] dark:text-[#2FBF9B] hover:bg-[#EAF4F2] dark:hover:bg-[#234D45] disabled:opacity-60 shrink-0 transition-colors cursor-pointer"
+                        onClick={() => setRepublishTarget(entry)}
+                        className="shrink-0"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
                         আবার প্রকাশ করুন
-                      </button>
+                      </AdminActionButton>
                     </div>
                   </div>
                 );
@@ -1197,74 +1173,50 @@ export function AdminAppUpdate({
         </div>
       </section>
 
-      {/* Confirmation Modal for Rollback / Re-publish */}
-      <Modal
+      {/* Confirmation Dialog for Rollback / Re-publish */}
+      <AdminConfirmDialog
         open={Boolean(republishTarget)}
         title="আবার প্রকাশ নিশ্চিত করুন"
-        onClose={() => {
-          if (!republishing) setRepublishTarget(null);
-        }}
-      >
-        {republishTarget && (
-          <div className="space-y-4">
-            <p className="text-sm text-[#1A2E2A] dark:text-[#E8F4F1]">
+        tone="primary"
+        confirmLabel="আবার প্রকাশ করুন"
+        cancelLabel="বাতিল"
+        loading={republishing}
+        onClose={() => setRepublishTarget(null)}
+        onConfirm={() => void handleConfirmRepublish()}
+        description={
+          republishTarget ? (
+            <>
               আপনি কি <strong className="font-mono">v{republishTarget.latestVersion}</strong> (কোড{' '}
               <strong className="font-mono">{republishTarget.latestVersionCode}</strong>) বর্তমান
-              আপডেট হিসেবে আবার প্রকাশ করতে চান?
-            </p>
-
-            <div className="p-3.5 rounded-xl bg-[#FAF6F0] dark:bg-[#14302B] border border-[#E6DDD0] dark:border-[#24544B] space-y-1.5 text-xs text-[#1A2E2A] dark:text-[#E8F4F1]">
-              <div>
-                <span className="text-[#5C6B66] dark:text-[#9AB5AE]">ডাউনলোড উৎস: </span>
-                <span className="font-semibold">
-                  {getAppUpdateSourceLabelBn(republishTarget.downloadSource)}
-                </span>
-              </div>
-              <div>
-                <span className="text-[#5C6B66] dark:text-[#9AB5AE]">আপডেট ধরন: </span>
-                <span className="font-semibold">
-                  {republishTarget.mandatory ? 'বাধ্যতামূলক' : 'ঐচ্ছিক'}
-                </span>
-              </div>
-              {republishTarget.releaseNotesBn?.trim() && (
-                <div>
-                  <span className="text-[#5C6B66] dark:text-[#9AB5AE]">রিলিজ নোট: </span>
-                  <span>{republishTarget.releaseNotesBn}</span>
-                </div>
-              )}
+              আপডেট হিসেবে আবার প্রকাশ করতে চান? নিশ্চিত করলে এই ভার্সনটি Android অ্যাপে সক্রিয় হবে
+              এবং ইতিহাসে একটি নতুন প্রকাশ এন্ট্রি যোগ হবে।
+            </>
+          ) : null
+        }
+      >
+        {republishTarget && (
+          <div className="p-3.5 rounded-xl bg-[#FAF6F0] dark:bg-[#14302B] border border-[#E6DDD0] dark:border-[#24544B] space-y-1.5 text-xs text-[#1A2E2A] dark:text-[#E8F4F1]">
+            <div>
+              <span className="text-[#5C6B66] dark:text-[#9AB5AE]">ডাউনলোড উৎস: </span>
+              <span className="font-semibold">
+                {getAppUpdateSourceLabelBn(republishTarget.downloadSource)}
+              </span>
             </div>
-
-            <p className="text-xs text-[#5C6B66] dark:text-[#9AB5AE]">
-              নিশ্চিত করলে এই ভার্সনটি Android অ্যাপে সক্রিয় হবে এবং ইতিহাসে একটি নতুন প্রকাশ এন্ট্রি
-              যোগ হবে।
-            </p>
-
-            <div className="flex items-center justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => setRepublishTarget(null)}
-                disabled={republishing}
-                className="px-4 py-2 rounded-xl border border-[#D8CFC2] dark:border-[#24544B] bg-white dark:bg-[#14302B] text-sm font-semibold text-[#1A2E2A] dark:text-[#E8F4F1] hover:bg-[#FAF6F0] dark:hover:bg-[#234D45] cursor-pointer"
-              >
-                বাতিল
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleConfirmRepublish()}
-                disabled={republishing}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0B574B] text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
-              >
-                {republishing ? (
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                ) : (
-                  <RotateCcw className="w-4 h-4" />
-                )}
-                {republishing ? 'প্রকাশ হচ্ছে...' : 'আবার প্রকাশ করুন'}
-              </button>
+            <div>
+              <span className="text-[#5C6B66] dark:text-[#9AB5AE]">আপডেট ধরন: </span>
+              <span className="font-semibold">
+                {republishTarget.mandatory ? 'বাধ্যতামূলক' : 'ঐচ্ছিক'}
+              </span>
             </div>
+            {republishTarget.releaseNotesBn?.trim() && (
+              <div>
+                <span className="text-[#5C6B66] dark:text-[#9AB5AE]">রিলিজ নোট: </span>
+                <span>{republishTarget.releaseNotesBn}</span>
+              </div>
+            )}
           </div>
         )}
-      </Modal>
+      </AdminConfirmDialog>
     </div>
   );
 }

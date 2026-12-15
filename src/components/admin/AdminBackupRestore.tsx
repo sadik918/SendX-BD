@@ -21,6 +21,7 @@ import type { BackupCollectionName, RestoreCollectionPreview } from '../../utils
 import { formatNumber } from '../../utils/smsUtils';
 import { useOffline } from '../OfflineContext';
 import { usePreferences } from '../PreferencesContext';
+import { AdminActionButton } from './AdminActionUI';
 
 interface AdminBackupRestoreProps {
   onShowToast?: (msg: string, type?: 'success' | 'error') => void;
@@ -207,15 +208,14 @@ export function AdminBackupRestore({ onShowToast }: AdminBackupRestoreProps) {
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
           {tr('ব্যাকআপ ও রিস্টোর', 'Backup & Restore')}
         </h1>
-        <button
-          type="button"
+        <AdminActionButton
+          variant="secondary"
+          icon={<RefreshCw />}
+          loading={loading}
           onClick={() => void loadMeta()}
-          disabled={loading}
-          className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-xs font-semibold text-[#122622] inline-flex items-center gap-1.5 cursor-pointer"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           {tr('রিফ্রেশ', 'Refresh')}
-        </button>
+        </AdminActionButton>
       </div>
 
       {feedback && (
@@ -258,16 +258,18 @@ export function AdminBackupRestore({ onShowToast }: AdminBackupRestoreProps) {
               )}
             </p>
           </div>
-          <button
-            type="button"
-            disabled={exporting || !isOnline}
+          <AdminActionButton
+            variant="primary"
+            icon={<Download />}
+            loading={exporting}
+            loadingLabel="ব্যাকআপ তৈরি হচ্ছে..."
+            disabled={!isOnline}
+            disabledReason="ইন্টারনেট সংযোগ নেই"
             onClick={() => void handleDownloadBackup()}
             data-testid="owner-backup-download-btn"
-            className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer shrink-0"
           >
-            <Download className="w-4 h-4" />
-            {exporting ? 'ব্যাকআপ তৈরি হচ্ছে...' : 'এখনই ব্যাকআপ ডাউনলোড করুন'}
-          </button>
+            এখনই ব্যাকআপ ডাউনলোড করুন
+          </AdminActionButton>
         </div>
 
         {/* Metadata Strip */}
@@ -337,8 +339,8 @@ export function AdminBackupRestore({ onShowToast }: AdminBackupRestoreProps) {
         </p>
 
         <div className="flex flex-wrap items-center gap-3">
-          <label className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] bg-[#FAF6F0] hover:bg-[#F2ECE2] text-sm font-semibold text-[#122622] inline-flex items-center gap-2 cursor-pointer">
-            <Upload className="w-4 h-4 brand-text" />
+          <label className="admin-btn admin-btn-secondary cursor-pointer">
+            <Upload className="w-4 h-4" />
             <span>{previewBusy ? 'যাচাই হচ্ছে...' : 'ব্যাকআপ JSON ফাইল বাছাই করুন'}</span>
             <input
               type="file"
@@ -449,29 +451,32 @@ export function AdminBackupRestore({ onShowToast }: AdminBackupRestoreProps) {
             </div>
 
             <div className="flex justify-end gap-2.5">
-              <button
-                type="button"
+              <AdminActionButton
+                variant="quiet"
+                disabled={restoreBusy}
                 onClick={() => {
                   setPreviewData(null);
                   setParsedBackup(null);
                   setConfirmText('');
                 }}
-                className="min-h-[42px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
-                type="button"
-                disabled={
-                  restoreBusy ||
-                  !isOnline ||
-                  (hasReplaceSelected && confirmText.trim() !== 'RESTORE')
+              </AdminActionButton>
+              <AdminActionButton
+                variant={hasReplaceSelected ? 'dangerSolid' : 'primary'}
+                icon={<Upload />}
+                loading={restoreBusy}
+                loadingLabel="রিস্টোর চলছে..."
+                disabled={!isOnline || (hasReplaceSelected && confirmText.trim() !== 'RESTORE')}
+                disabledReason={
+                  !isOnline
+                    ? 'ইন্টারনেট সংযোগ নেই'
+                    : 'Replace নিশ্চিত করতে RESTORE লিখুন'
                 }
                 onClick={() => void handleExecuteRestore()}
-                className="min-h-[42px] px-5 rounded-xl brand-bg text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
               >
-                {restoreBusy ? 'রিস্টোর চলছে...' : 'রিস্টোর সম্পন্ন করুন'}
-              </button>
+                রিস্টোর সম্পন্ন করুন
+              </AdminActionButton>
             </div>
           </div>
         )}

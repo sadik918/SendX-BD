@@ -30,7 +30,6 @@ import type {
 import {
   DEFAULT_MIN_TOPUP_SMS,
   DEFAULT_PAYVERIFY_BASE_URL_HINT,
-  DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL,
   DEFAULT_TOPUP_RATE_BDT,
   formatBdtAmount,
   getPurchaseStatusLabelBn,
@@ -38,6 +37,8 @@ import {
   resolvePayVerifyStatus,
   type PurchaseStatusV3,
 } from '../../utils/paymentClientUtils';
+import { getDefaultPayVerifyWebhookUrl } from '../../config/apiConfig';
+import { IS_TEST_ENVIRONMENT } from '../../config/firebaseConfig';
 import {
   canActorPerformPermission,
   createOwnerActorSession,
@@ -46,6 +47,7 @@ import { copyTextWithFallback } from '../../utils/adminTabHelpers';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
+import { AdminActionButton, AdminSegmentedControl } from './AdminActionUI';
 
 interface AdminPaymentsProps {
   actorSession?: AdminActorSession;
@@ -102,7 +104,8 @@ export function AdminPayments({
     minTopUpSms: DEFAULT_MIN_TOPUP_SMS,
     updatedAt: null,
   });
-  const [webhookUrl, setWebhookUrl] = useState(DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL);
+  const defaultEnvWebhookUrl = getDefaultPayVerifyWebhookUrl();
+  const [webhookUrl, setWebhookUrl] = useState(defaultEnvWebhookUrl);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [copiedBaseUrl, setCopiedBaseUrl] = useState(false);
 
@@ -162,7 +165,7 @@ export function AdminPayments({
     });
   };
 
-  const effectiveWebhookUrl = webhookUrl || DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL;
+  const effectiveWebhookUrl = webhookUrl || defaultEnvWebhookUrl;
 
   const loadSettings = async () => {
     setLoading(true);
@@ -170,7 +173,7 @@ export function AdminPayments({
     try {
       const res = await fetchAdminPaymentSettings();
       setConfig(res.config);
-      setWebhookUrl(res.webhookEndpointUrl || DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL);
+      setWebhookUrl(res.webhookEndpointUrl || defaultEnvWebhookUrl);
       setPvBaseUrl(res.config.baseUrl);
       setPvStoreId(res.config.storeId || res.config.storeIdMasked || '');
       setRateInput(String(res.config.topUpRateBdt));
@@ -254,14 +257,14 @@ export function AdminPayments({
       webhookSecret?: string;
     } = {};
     const trimmedBase = pvBaseUrl.trim();
-    if (trimmedBase && trimmedBase !== config.baseUrl) {
+    if (trimmedBase && (trimmedBase !== config.baseUrl || !config.baseUrl)) {
       payload.baseUrl = trimmedBase;
     }
     const trimmedStoreId = pvStoreId.trim();
     if (
       trimmedStoreId &&
-      trimmedStoreId !== initialEditStoreIdRef.current &&
-      !isMaskedSecretPlaceholder(trimmedStoreId)
+      !isMaskedSecretPlaceholder(trimmedStoreId) &&
+      (trimmedStoreId !== initialEditStoreIdRef.current || !config.storeIdSaved)
     ) {
       payload.storeId = trimmedStoreId;
     }
@@ -456,37 +459,24 @@ export function AdminPayments({
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
           {isOwner ? 'পেমেন্ট সেটিংস' : 'পেমেন্ট অর্ডার'}
         </h1>
-        <div
-          role="tablist"
-          aria-label="পেমেন্ট সেকশন"
-          className="inline-flex flex-wrap max-w-full rounded-xl bg-white border border-[#E5DED3] p-1 gap-1"
-        >
-          {(
-            [
-              ...(isOwner ? [{ id: 'settings' as const, label: 'PayVerify ও রেট' }] : []),
-              { id: 'purchases' as const, label: `অর্ডার (${formatNumber(purchases.length)})` },
-              {
-                id: 'audits' as const,
-                label: `অডিট (${formatNumber(audits.length + rejections.length)})`,
-              },
-            ] as Array<{ id: PaymentSubTab; label: string }>
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={subTab === tab.id}
-              onClick={() => setSubTab(tab.id)}
-              className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                subTab === tab.id
-                  ? 'bg-[#0E6B5C] text-white'
-                  : 'text-[#4E5E59] hover:text-[#122622]'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
+        <AdminSegmentedControl<PaymentSubTab>
+          ariaLabel="পেমেন্ট সেকশন"
+          value={subTab}
+          onChange={setSubTab}
+          options={[
+            ...(isOwner ? [{ value: 'settings' as const, label: 'PayVerify ও রেট' }] : []),
+            {
+              value: 'purchases' as const,
+              label: 'অর্ডার',
+              badge: formatNumber(purchases.length),
+            },
+            {
+              value: 'audits' as const,
+              label: 'অডিট',
+              badge: formatNumber(audits.length + rejections.length),
+            },
+          ]}
+        />
       </div>
 
       {isOwner && subTab === 'settings' && (
@@ -505,14 +495,13 @@ export function AdminPayments({
               className="rounded-[16px] bg-[#FDF2F2] border border-[#F5C6C6] p-4 text-sm text-[#9B1C1C] flex flex-wrap items-center justify-between gap-3"
             >
               <span>{loadError}</span>
-              <button
-                type="button"
-                disabled={loading}
+              <AdminActionButton
+                variant="danger"
+                loading={loading}
                 onClick={() => void loadSettings()}
-                className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#F5C6C6] bg-white text-[#9B1C1C] text-xs font-semibold hover:bg-[#FFF5F5] cursor-pointer"
               >
                 আবার চেষ্টা করুন
-              </button>
+              </AdminActionButton>
             </div>
           )}
 
@@ -578,31 +567,43 @@ export function AdminPayments({
               <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto shrink-0">
                 {!editingPv && (
                   <>
-                    <button
-                      type="button"
-                      data-testid="payverify-test-conn-btn"
-                      disabled={testingConn || loading}
-                      onClick={() => void handleTestConnection()}
-                      className="btn-secondary-teal min-h-[42px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60 whitespace-nowrap"
-                    >
-                      <Wifi className="w-4 h-4 shrink-0" />
-                      {testingConn ? 'পরীক্ষা চলছে...' : 'সংযোগ পরীক্ষা করুন'}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="payverify-edit-btn"
+                    <AdminActionButton
+                      variant="secondary"
+                      icon={<Wifi />}
+                      loading={testingConn}
+                      loadingLabel="পরীক্ষা চলছে..."
                       disabled={loading}
-                      onClick={handleStartEditPv}
-                      className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0E6B5C] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                      data-testid="payverify-test-conn-btn"
+                      onClick={() => void handleTestConnection()}
                     >
-                      <Edit3 className="w-4 h-4 shrink-0" />
+                      সংযোগ পরীক্ষা করুন
+                    </AdminActionButton>
+                    <AdminActionButton
+                      variant="primary"
+                      icon={<Edit3 />}
+                      disabled={loading}
+                      data-testid="payverify-edit-btn"
+                      onClick={handleStartEditPv}
+                    >
                       সম্পাদনা করুন
-                    </button>
+                    </AdminActionButton>
                   </>
                 )}
               </div>
             </div>
             <div className="p-5 sm:p-6 space-y-5">
+            {IS_TEST_ENVIRONMENT && (
+              <div
+                role="note"
+                data-testid="payverify-test-env-note"
+                className="rounded-xl px-4 py-3 text-xs sm:text-sm bg-[#FFFBEB] border border-[#F59E0B] text-[#78350F] flex items-start gap-2.5"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#D97706]" />
+                <span>
+                  এটি TEST পরিবেশ — এখানে শুধুমাত্র PayVerify-এর আলাদা টেস্ট Store ID, Store Key ও Webhook Secret ব্যবহার করুন (প্রোডাকশন কী কখনোই টেস্টে দেবেন না)।
+                </span>
+              </div>
+            )}
 
             {pvNotice && (
               <div
@@ -669,15 +670,14 @@ export function AdminPayments({
                         className="min-w-0 flex-1 min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-sm text-[#2A3A35] cursor-not-allowed truncate"
                       />
                       {config.baseUrl && (
-                        <button
-                          type="button"
+                        <AdminActionButton
+                          variant="secondary"
+                          icon={copiedBaseUrl ? <Check /> : <Copy />}
                           onClick={handleCopyBaseUrl}
                           aria-label="PayVerify Base URL কপি করুন"
-                          className="btn-secondary-teal min-h-[44px] px-3 py-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1 shrink-0"
                         >
-                          {copiedBaseUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          {copiedBaseUrl ? 'কপি' : 'কপি'}
-                        </button>
+                          {copiedBaseUrl ? 'কপি হয়েছে' : 'কপি'}
+                        </AdminActionButton>
                       )}
                     </div>
                     {!config.baseUrl && (
@@ -899,22 +899,22 @@ export function AdminPayments({
                   </div>
                 </div>
 
-                <div className="flex flex-wrap justify-end gap-2.5 pt-2">
-                  <button
-                    type="button"
+                <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+                  <AdminActionButton
+                    variant="quiet"
                     disabled={savingPv}
                     onClick={handleCancelEditPv}
-                    className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold"
                   >
                     বাতিল
-                  </button>
-                  <button
+                  </AdminActionButton>
+                  <AdminActionButton
                     type="submit"
-                    disabled={savingPv}
-                    className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+                    variant="primary"
+                    loading={savingPv}
+                    loadingLabel="সংরক্ষণ হচ্ছে..."
                   >
-                    {savingPv ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
-                  </button>
+                    সংরক্ষণ করুন
+                  </AdminActionButton>
                 </div>
               </form>
             )}
@@ -933,14 +933,13 @@ export function AdminPayments({
                   value={effectiveWebhookUrl}
                   className="min-w-0 flex-1 min-h-[42px] px-3.5 py-2 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] font-mono text-xs text-[#2A3A35] select-all truncate"
                 />
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="secondary"
+                  icon={copiedWebhook ? <Check /> : <Copy />}
                   onClick={handleCopyWebhookUrl}
-                  className="btn-secondary-teal min-h-[42px] px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
                 >
-                  {copiedWebhook ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
                   {copiedWebhook ? 'কপি হয়েছে' : 'কপি করুন'}
-                </button>
+                </AdminActionButton>
               </div>
             </div>
             </div>
@@ -960,15 +959,14 @@ export function AdminPayments({
               </div>
 
               {!editingRate && (
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="secondary"
+                  icon={<Edit3 />}
                   disabled={loading}
                   onClick={handleStartEditRate}
-                  className="btn-secondary-teal min-h-[42px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5"
                 >
-                  <Edit3 className="w-4 h-4" />
                   সম্পাদনা করুন
-                </button>
+                </AdminActionButton>
               )}
             </div>
             <div className="p-5 sm:p-6 space-y-5">
@@ -1027,22 +1025,22 @@ export function AdminPayments({
               </div>
 
               {editingRate && (
-                <div className="flex justify-end gap-2.5 pt-2">
-                  <button
-                    type="button"
+                <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+                  <AdminActionButton
+                    variant="quiet"
                     disabled={savingRate}
                     onClick={handleCancelEditRate}
-                    className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold"
                   >
                     বাতিল
-                  </button>
-                  <button
+                  </AdminActionButton>
+                  <AdminActionButton
                     type="submit"
-                    disabled={savingRate}
-                    className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+                    variant="primary"
+                    loading={savingRate}
+                    loadingLabel="সংরক্ষণ হচ্ছে..."
                   >
-                    {savingRate ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
-                  </button>
+                    সংরক্ষণ করুন
+                  </AdminActionButton>
                 </div>
               )}
             </form>
@@ -1080,30 +1078,19 @@ export function AdminPayments({
           </div>
 
           {/* Filter Row */}
-          <div className="flex flex-wrap gap-2">
-            {(
-              [
-                { id: 'all', label: 'সব' },
-                { id: 'payment_pending', label: 'পেমেন্ট বাকি' },
-                { id: 'paid', label: 'পরিশোধিত' },
-                { id: 'amount_mismatch', label: 'পরিমাণ মেলেনি' },
-                { id: 'expired', label: 'মেয়াদ শেষ' },
-              ] as const
-            ).map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setStatusFilter(f.id)}
-                className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
-                  statusFilter === f.id
-                    ? 'bg-[#0E6B5C] text-white border-[#0E6B5C]'
-                    : 'bg-white text-[#4E5E59] border-[#E5DED3] hover:bg-[#FAF6F0]'
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
-          </div>
+          <AdminSegmentedControl<StatusFilter>
+            ariaLabel="অর্ডারের অবস্থা ফিল্টার"
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={[
+              { value: 'all', label: 'সব' },
+              { value: 'payment_pending', label: 'পেমেন্ট বাকি' },
+              { value: 'paid', label: 'পরিশোধিত' },
+              { value: 'failed', label: 'সেশন ব্যর্থ' },
+              { value: 'amount_mismatch', label: 'পরিমাণ মেলেনি' },
+              { value: 'expired', label: 'মেয়াদ শেষ' },
+            ]}
+          />
 
           {filteredPurchases.length === 0 ? (
             <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-1.5">
@@ -1131,7 +1118,7 @@ export function AdminPayments({
                       const statusPillClass =
                         p.status === 'paid'
                           ? 'status-pill-success'
-                          : p.status === 'amount_mismatch'
+                          : p.status === 'amount_mismatch' || p.status === 'failed' || p.status === 'refunded'
                             ? 'status-pill-danger'
                             : p.status === 'expired'
                               ? 'status-pill-neutral'
@@ -1159,7 +1146,11 @@ export function AdminPayments({
                               className="font-medium text-[#122622]"
                               data-no-translate={p.type === 'plan' && p.planName ? 'true' : undefined}
                             >
-                              {p.type === 'plan' ? p.planName || 'প্ল্যান' : 'কাস্টম টপ-আপ'}
+                              {p.type === 'plan'
+                                ? p.planName || 'প্ল্যান'
+                                : p.type === 'package'
+                                  ? p.packageName || 'রিচার্জ প্যাকেজ'
+                                  : 'কাস্টম টপ-আপ'}
                             </div>
                             {p.websiteName && (
                               <div className="text-xs text-[#0E6B5C]">
@@ -1169,6 +1160,11 @@ export function AdminPayments({
                             {p.transactionId && (
                               <div className="font-mono text-[11px] text-[#5A6A65]">
                                 TrxID: {p.transactionId}
+                              </div>
+                            )}
+                            {p.failureReasonBn && (
+                              <div className="text-xs text-[#9B1C1C] mt-0.5">
+                                ব্যর্থতার কারণ: {p.failureReasonBn}
                               </div>
                             )}
                             {p.manualMarkReason && (
@@ -1192,25 +1188,27 @@ export function AdminPayments({
                             <span className={statusPillClass}>
                               {p.status === 'payment_pending' && <Clock className="w-3.5 h-3.5" />}
                               {p.status === 'paid' && <CheckCircle2 className="w-3.5 h-3.5" />}
-                              {p.status === 'amount_mismatch' && <AlertTriangle className="w-3.5 h-3.5" />}
+                              {(p.status === 'amount_mismatch' || p.status === 'failed') && (
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                              )}
                               {getPurchaseStatusLabelBn(p.status)}
                             </span>
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap">
                             {p.status !== 'paid' ? (
                               canMarkManualPaid ? (
-                                <button
-                                  type="button"
+                                <AdminActionButton
+                                  variant="secondary"
+                                  icon={<CheckCircle2 />}
                                   onClick={() => {
                                     setManualTarget(p);
                                     setManualReason('');
                                     setManualError(null);
                                     setManualSuccess(null);
                                   }}
-                                  className="btn-secondary-teal min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold"
                                 >
                                   পরিশোধিত চিহ্নিত করুন
-                                </button>
+                                </AdminActionButton>
                               ) : (
                                 <span className="text-xs text-[#6B7A75]">শুধু দেখার অনুমতি</span>
                               )
@@ -1370,22 +1368,22 @@ export function AdminPayments({
               </div>
             )}
 
-            <div className="flex justify-end gap-2.5 pt-2">
-              <button
-                type="button"
+            <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+              <AdminActionButton
+                variant="quiet"
                 disabled={manualBusy}
                 onClick={() => setManualTarget(null)}
-                className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={manualBusy}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+                variant="primary"
+                loading={manualBusy}
+                loadingLabel="প্রসেস হচ্ছে..."
               >
-                {manualBusy ? 'প্রসেস হচ্ছে...' : 'পরিশোধিত নিশ্চিত করুন'}
-              </button>
+                পরিশোধিত নিশ্চিত করুন
+              </AdminActionButton>
             </div>
           </form>
         )}

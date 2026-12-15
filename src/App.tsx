@@ -26,8 +26,11 @@ import { AdminAuthPage, AdminRejectedScreen } from './components/admin/AdminAuth
 import { AdminInviteAcceptPage } from './components/admin/AdminInviteAcceptPage';
 import { AdminPanel } from './components/admin/AdminPanel';
 import { CustomerPanel } from './components/customer/CustomerPanel';
+import { TestEnvironmentBar } from './components/TestEnvironmentBar';
 import { DEFAULT_PUBLIC_SETTINGS, SUPER_ADMIN_EMAILS } from './config/appConfig';
 import { ApiUnavailableError, getFriendlyApiErrorMessage } from './config/apiConfig';
+import { APP_ENVIRONMENT } from './config/firebaseConfig';
+import { formatEnvironmentDocumentTitle } from './utils/environmentRules';
 import {
   adminAuth,
   merchantAuth,
@@ -331,9 +334,10 @@ function SendXApp({
       (language === 'en'
         ? `${branding.brandName} — Bulk SMS & OTP API gateway platform for Bangladeshi businesses and websites.`
         : `${branding.brandName} — বাংলাদেশের ব্যবসা ও ওয়েবসাইটের জন্য Bulk SMS ও OTP API গেটওয়ে প্ল্যাটফর্ম।`);
-    document.title = resolvedTitle;
+    const envAwareTitle = formatEnvironmentDocumentTitle(resolvedTitle, APP_ENVIRONMENT);
+    document.title = envAwareTitle;
     upsertMetaTag('name', 'description', resolvedDesc);
-    upsertMetaTag('property', 'og:title', resolvedTitle);
+    upsertMetaTag('property', 'og:title', envAwareTitle);
     upsertMetaTag('property', 'og:description', resolvedDesc);
     if (branding.ogImageUrl?.trim()) {
       upsertMetaTag('property', 'og:image', branding.ogImageUrl.trim());
@@ -1466,6 +1470,7 @@ function SendXApp({
             </div>
           </div>
         )}
+        <TestEnvironmentBar />
         {renderContent()}
       </OfflineProvider>
     </BrandContext.Provider>

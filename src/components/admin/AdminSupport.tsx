@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Lock,
+  Save,
   Search,
   Send,
 } from 'lucide-react';
@@ -31,6 +32,7 @@ import { getPortalAuth } from '../../lib/firebase';
 import { formatDateTime } from '../../utils/smsUtils';
 import { useOffline, useOfflineDraft } from '../OfflineContext';
 import { usePreferences } from '../PreferencesContext';
+import { AdminActionButton, AdminSegmentedControl } from './AdminActionUI';
 
 interface AdminSupportProps {
   tickets: SupportTicketRecord[];
@@ -326,23 +328,20 @@ export function AdminSupport({ tickets, onShowToast }: AdminSupportProps) {
                         {SUPPORT_CATEGORY_LABELS_BN[selectedTicket.category]}
                       </p>
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {(['open', 'replied', 'closed'] as const).map((st) => (
-                        <button
-                          key={st}
-                          type="button"
-                          disabled={submitting || selectedTicket.status === st || !isOnline}
-                          onClick={() => void handleStatusChange(st)}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-60 ${
-                            selectedTicket.status === st
-                              ? 'bg-[#0E6B5C] text-white'
-                              : 'bg-[#FAF6F0] border border-[#D8D1C5] text-[#3B4B46]'
-                          }`}
-                        >
-                          {SUPPORT_STATUS_LABELS_BN[st]}
-                        </button>
-                      ))}
-                    </div>
+                    <AdminSegmentedControl
+                      ariaLabel="টিকিটের অবস্থা"
+                      value={selectedTicket.status}
+                      onChange={(st) => {
+                        if (!submitting && isOnline && st !== selectedTicket.status) {
+                          void handleStatusChange(st);
+                        }
+                      }}
+                      options={[
+                        { value: 'open', label: SUPPORT_STATUS_LABELS_BN.open },
+                        { value: 'replied', label: SUPPORT_STATUS_LABELS_BN.replied },
+                        { value: 'closed', label: SUPPORT_STATUS_LABELS_BN.closed },
+                      ]}
+                    />
                   </div>
 
                   <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
@@ -410,14 +409,17 @@ export function AdminSupport({ tickets, onShowToast }: AdminSupportProps) {
                         <option value="open">উত্তরের পর অবস্থা: {SUPPORT_STATUS_LABELS_BN.open}</option>
                       </select>
 
-                      <button
+                      <AdminActionButton
                         type="submit"
-                        disabled={submitting || !replyText.trim() || !isOnline}
-                        className="min-h-[40px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
+                        variant="primary"
+                        icon={<Send />}
+                        loading={submitting}
+                        loadingLabel="পাঠানো হচ্ছে..."
+                        disabled={!replyText.trim() || !isOnline}
+                        disabledReason={!isOnline ? 'ইন্টারনেট সংযোগ নেই' : 'আগে উত্তর লিখুন'}
                       >
-                        <Send className="w-4 h-4" />{' '}
                         {!isOnline ? tr('অফলাইন', 'Offline') : 'উত্তর পাঠান'}
-                      </button>
+                      </AdminActionButton>
                     </div>
                   </form>
                 </div>
@@ -458,13 +460,17 @@ export function AdminSupport({ tickets, onShowToast }: AdminSupportProps) {
                       placeholder="টিমের জন্য গোপন অভ্যন্তরীণ নোট লিখুন..."
                       className="flex-1 min-w-[200px] min-h-[40px] px-3 rounded-xl border border-[#D8D1C5] bg-white text-xs sm:text-sm"
                     />
-                    <button
+                    <AdminActionButton
                       type="submit"
-                      disabled={submitting || !noteText.trim() || !isOnline}
-                      className="min-h-[40px] px-4 rounded-xl bg-[#8A5A00] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                      variant="warning"
+                      icon={<Save />}
+                      loading={submitting}
+                      loadingLabel="সংরক্ষণ হচ্ছে..."
+                      disabled={!noteText.trim() || !isOnline}
+                      disabledReason={!isOnline ? 'ইন্টারনেট সংযোগ নেই' : 'আগে নোট লিখুন'}
                     >
                       নোট সংরক্ষণ
-                    </button>
+                    </AdminActionButton>
                   </form>
                 </div>
               </>

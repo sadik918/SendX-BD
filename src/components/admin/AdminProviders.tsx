@@ -42,6 +42,11 @@ import { slugifyTenantBrand } from '../../utils/prompt13Rules';
 import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
 import { usePreferences } from '../PreferencesContext';
+import {
+  AdminActionButton,
+  AdminConfirmDialog,
+  AdminSegmentedControl,
+} from './AdminActionUI';
 
 function toDateInputValue(ms: number | null | undefined): string {
   const base = ms ? new Date(ms) : new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
@@ -94,6 +99,11 @@ export function AdminProviders({ onShowToast }: AdminProvidersProps = {}) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [providers, setProviders] = useState<TenantOwnerAggregateRow[]>([]);
+  const [confirmPurgeTenant, setConfirmPurgeTenant] = useState<{
+    id: string;
+    brandName: string;
+    slug: string;
+  } | null>(null);
   const [revenueSummary, setRevenueSummary] = useState({
     totalLicenceRevenueBdt: 0,
     paymentCount: 0,
@@ -444,6 +454,7 @@ export function AdminProviders({ onShowToast }: AdminProvidersProps = {}) {
       const msg = await purgeProviderApi(tid);
       setActionFeedback({ type: 'ok', text: msg });
       onShowToast?.(msg, 'success');
+      setConfirmPurgeTenant(null);
       setSelectedTenantId(null);
       await loadProviders();
     } catch (err) {
@@ -555,24 +566,22 @@ export function AdminProviders({ onShowToast }: AdminProvidersProps = {}) {
           {tr('প্রোভাইডার (রিসেলার টেন্যান্ট)', 'Providers (Reseller Tenants)')}
         </h1>
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
+          <AdminActionButton
+            variant="secondary"
+            icon={<RefreshCw />}
+            loading={loading}
             onClick={() => void loadProviders()}
-            disabled={loading}
-            className="min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm font-semibold text-[#2A3A35] inline-flex items-center gap-1.5 cursor-pointer"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             {tr('রিফ্রেশ', 'Refresh')}
-          </button>
-          <button
-            type="button"
+          </AdminActionButton>
+          <AdminActionButton
+            variant="primary"
+            icon={<Plus />}
             onClick={handleOpenCreate}
             data-testid="create-provider-btn"
-            className="min-h-[44px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
           >
-            <Plus className="w-4 h-4" />
             {tr('নতুন প্রোভাইডার তৈরি', 'New Provider')}
-          </button>
+          </AdminActionButton>
         </div>
       </div>
 
@@ -640,32 +649,20 @@ export function AdminProviders({ onShowToast }: AdminProvidersProps = {}) {
 
       {/* Filter & Search Bar */}
       <div className="card-surface p-4 border border-[#ECE5DA] flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              { id: 'all', label: 'সব' },
-              { id: 'active', label: 'সক্রিয়' },
-              { id: 'pending_setup', label: 'সেটআপ বাকি' },
-              { id: 'grace_window', label: 'গ্রেস পিরিয়ড' },
-              { id: 'expired_paused', label: 'মেয়াদ শেষ' },
-              { id: 'suspended', label: 'স্থগিত' },
-              { id: 'deleted', label: 'সফট-ডিলিট' },
-            ] as const
-          ).map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => setStatusFilter(f.id)}
-              className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                statusFilter === f.id
-                  ? 'brand-bg text-white'
-                  : 'bg-[#FAF6F0] text-[#3B4B46] hover:bg-[#EFE9DF]'
-              }`}
-            >
-              {f.label}
-            </button>
-          ))}
-        </div>
+        <AdminSegmentedControl
+          ariaLabel="প্রোভাইডার অবস্থা ফিল্টার"
+          value={statusFilter}
+          onChange={setStatusFilter}
+          options={[
+            { value: 'all', label: 'সব' },
+            { value: 'active', label: 'সক্রিয়' },
+            { value: 'pending_setup', label: 'সেটআপ বাকি' },
+            { value: 'grace_window', label: 'গ্রেস পিরিয়ড' },
+            { value: 'expired_paused', label: 'মেয়াদ শেষ' },
+            { value: 'suspended', label: 'স্থগিত' },
+            { value: 'deleted', label: 'সফট-ডিলিট' },
+          ]}
+        />
 
         <div className="relative w-full sm:w-64">
           <Search className="w-4 h-4 text-[#6A7974] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1172,52 +1169,47 @@ export function AdminProviders({ onShowToast }: AdminProvidersProps = {}) {
 
             {/* Action Toolbar */}
             <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
+              <AdminActionButton
+                variant="secondary"
+                icon={<Settings2 />}
                 onClick={() => openDetailAction('limits')}
-                className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Settings2 className="w-3.5 h-3.5 brand-text" />
                 সীমা ও এডিশন পরিবর্তন
-              </button>
+              </AdminActionButton>
 
-              <button
-                type="button"
+              <AdminActionButton
+                variant="secondary"
+                icon={<Banknote />}
                 onClick={() => openDetailAction('payment')}
-                className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Banknote className="w-3.5 h-3.5 brand-text" />
                 লাইসেন্স পেমেন্ট যোগ
-              </button>
+              </AdminActionButton>
 
-              <button
-                type="button"
+              <AdminActionButton
+                variant="warning"
+                icon={<RotateCcw />}
                 onClick={() => openDetailAction('reset_binding')}
-                className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#F3D79B] bg-[#FFF8EB] text-[#8A5A00] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <RotateCcw className="w-3.5 h-3.5" />
                 ফোন বাইন্ডিং রিসেট
-              </button>
+              </AdminActionButton>
 
-              <button
-                type="button"
+              <AdminActionButton
+                variant="secondary"
+                icon={<Download />}
                 onClick={() => void handleExport(selectedRow.tenant.id, selectedRow.tenant.slug)}
-                className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Download className="w-3.5 h-3.5" />
                 মেটাডাটা এক্সপোর্ট
-              </button>
+              </AdminActionButton>
 
               {selectedRow.supportAccessActive ? (
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="secondary"
+                  icon={<Eye />}
+                  loading={inspecting}
                   onClick={() => void handleInspect(selectedRow.tenant.id)}
-                  disabled={inspecting}
-                  className="min-h-[40px] px-3 py-1.5 rounded-xl brand-soft-bg brand-text text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Eye className="w-3.5 h-3.5" />
                   সাপোর্ট ডায়াগনস্টিকস দেখুন
-                </button>
+                </AdminActionButton>
               ) : (
                 <span className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] text-[11px] text-[#6A7974] inline-flex items-center">
                   সাপোর্ট-অ্যাক্সেস চালু নেই (ক্রেতা চালু করলে দেখা যাবে)
@@ -1225,57 +1217,58 @@ export function AdminProviders({ onShowToast }: AdminProvidersProps = {}) {
               )}
 
               {selectedRow.tenant.status === 'suspended' ? (
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="primary"
+                  icon={<RefreshCw />}
                   onClick={() => openDetailAction('reactivate')}
-                  className="min-h-[40px] px-3 py-1.5 rounded-xl brand-bg text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
                   পুনরায় চালু
-                </button>
+                </AdminActionButton>
               ) : selectedRow.tenant.status !== 'deleted' ? (
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="warning"
+                  icon={<ShieldAlert />}
                   onClick={() => openDetailAction('suspend')}
-                  className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#F0C8C8] bg-[#FDF2F2] text-[#9B1C1C] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <ShieldAlert className="w-3.5 h-3.5" />
                   স্থগিত করুন
-                </button>
+                </AdminActionButton>
               ) : null}
 
               {selectedRow.tenant.status !== 'deleted' ? (
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="danger"
+                  icon={<Trash2 />}
                   onClick={() => openDetailAction('soft_delete')}
-                  className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#F0C8C8] bg-[#FDF2F2] text-[#9B1C1C] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
                   সফট-ডিলিট (৩০ দিন)
-                </button>
+                </AdminActionButton>
               ) : (
                 <>
                   {selectedRow.softDeleteState.canRestore && (
-                    <button
-                      type="button"
-                      disabled={actionBusy}
+                    <AdminActionButton
+                      variant="primary"
+                      icon={<RotateCcw />}
+                      loading={actionBusy}
                       onClick={() => void handleRestore(selectedRow.tenant.id)}
-                      className="min-h-[40px] px-3 py-1.5 rounded-xl brand-bg text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                     >
-                      <RotateCcw className="w-3.5 h-3.5" />
                       পুনরুদ্ধার করুন
-                    </button>
+                    </AdminActionButton>
                   )}
                   {selectedRow.softDeleteState.canPurgePermanently && (
-                    <button
-                      type="button"
+                    <AdminActionButton
+                      variant="danger"
+                      icon={<Trash2 />}
                       disabled={actionBusy}
-                      onClick={() => void handlePurge(selectedRow.tenant.id)}
-                      className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#9B1C1C] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      onClick={() =>
+                        setConfirmPurgeTenant({
+                          id: selectedRow.tenant.id,
+                          brandName: selectedRow.tenant.brandName,
+                          slug: selectedRow.tenant.slug,
+                        })
+                      }
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
                       স্থায়ীভাবে মুছুন
-                    </button>
+                    </AdminActionButton>
                   )}
                 </>
               )}
@@ -1510,21 +1503,25 @@ export function AdminProviders({ onShowToast }: AdminProvidersProps = {}) {
                 )}
 
                 <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
+                  <AdminActionButton
+                    variant="quiet"
                     disabled={actionBusy}
                     onClick={() => setActionMode(null)}
-                    className="min-h-[36px] px-3 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#4E5E59] cursor-pointer"
                   >
                     বাতিল
-                  </button>
-                  <button
+                  </AdminActionButton>
+                  <AdminActionButton
                     type="submit"
-                    disabled={actionBusy}
-                    className="min-h-[36px] px-4 rounded-lg brand-bg text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    variant={
+                      actionMode === 'soft_delete' || actionMode === 'suspend'
+                        ? 'dangerSolid'
+                        : 'primary'
+                    }
+                    loading={actionBusy}
+                    loadingLabel="অপেক্ষা করুন..."
                   >
-                    {actionBusy ? 'অপেক্ষা করুন...' : 'নিশ্চিত করুন'}
-                  </button>
+                    নিশ্চিত করুন
+                  </AdminActionButton>
                 </div>
               </form>
             )}
@@ -1645,6 +1642,30 @@ export function AdminProviders({ onShowToast }: AdminProvidersProps = {}) {
           )}
         </div>
       </Modal>
+
+      {/* Permanent Purge Confirmation Dialog */}
+      <AdminConfirmDialog
+        open={Boolean(confirmPurgeTenant)}
+        title="প্রোভাইডার স্থায়ীভাবে মুছে ফেলবেন?"
+        tone="danger"
+        confirmLabel="হ্যাঁ, স্থায়ীভাবে মুছুন"
+        loadingLabel="মুছে ফেলা হচ্ছে..."
+        cancelLabel="বাতিল"
+        loading={actionBusy}
+        onClose={() => !actionBusy && setConfirmPurgeTenant(null)}
+        onConfirm={() => {
+          if (confirmPurgeTenant) void handlePurge(confirmPurgeTenant.id);
+        }}
+        description={
+          confirmPurgeTenant ? (
+            <>
+              <strong>{confirmPurgeTenant.brandName}</strong> (
+              <span className="font-mono">/t/{confirmPurgeTenant.slug}</span>)-এর সব টেন্যান্ট ডেটা
+              স্থায়ীভাবে মুছে ফেলা হবে। এই কাজটি আর কখনোই পুনরুদ্ধার করা যাবে না।
+            </>
+          ) : null
+        }
+      />
     </div>
   );
 }

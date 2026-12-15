@@ -152,7 +152,18 @@ function getPurchaseTimestampMs(p: Pick<PurchaseRecord, 'paidAt' | 'createdAt'>)
   );
 }
 
-function getPurchaseEffectiveAmount(p: Pick<PurchaseRecord, 'paidAmountBdt' | 'amountBdt'>): number {
+function getPurchaseEffectiveAmount(
+  p: Pick<PurchaseRecord, 'paidAmountBdt' | 'amountBdt' | 'isReversal'>
+): number {
+  if (p.isReversal) {
+    const raw =
+      typeof p.paidAmountBdt === 'number' && Number.isFinite(p.paidAmountBdt)
+        ? p.paidAmountBdt
+        : typeof p.amountBdt === 'number' && Number.isFinite(p.amountBdt)
+          ? p.amountBdt
+          : 0;
+    return -Math.abs(raw);
+  }
   if (typeof p.paidAmountBdt === 'number' && Number.isFinite(p.paidAmountBdt) && p.paidAmountBdt > 0) {
     return p.paidAmountBdt;
   }
@@ -268,6 +279,10 @@ export interface AdminPlanPaymentRow {
   amountBdt: number;
   trxId: string;
   reference: string;
+  paymentMethod: string;
+  isManual: boolean;
+  isReversal: boolean;
+  isReversed: boolean;
   statusBucket: PlanAccountingStatus;
   statusLabelBn: string;
 }
@@ -282,10 +297,19 @@ export interface PlanAccountingSummary {
   countsByChangeType: Record<PlanChangeKind, number>;
 }
 
-export function mapPlanStatusBucket(status: PurchaseRecord['status']): {
+export function mapPlanStatusBucket(
+  status: PurchaseRecord['status'],
+  meta?: Pick<PurchaseRecord, 'isReversal' | 'reversedById'>
+): {
   bucket: PlanAccountingStatus;
   labelBn: string;
 } {
+  if (meta?.isReversal) {
+    return { bucket: 'failed', labelBn: 'রিভার্সাল' };
+  }
+  if (status === 'refunded' && meta?.reversedById) {
+    return { bucket: 'failed', labelBn: 'রিভার্স করা হয়েছে' };
+  }
   switch (status) {
     case 'paid':
       return { bucket: 'paid', labelBn: 'সফল' };
@@ -293,6 +317,8 @@ export function mapPlanStatusBucket(status: PurchaseRecord['status']): {
       return { bucket: 'unclaimed', labelBn: 'অদাবিকৃত' };
     case 'payment_pending':
       return { bucket: 'pending', labelBn: 'অপেক্ষমাণ' };
+    case 'refunded':
+      return { bucket: 'failed', labelBn: 'রিফান্ড' };
     default:
       return { bucket: 'failed', labelBn: 'ব্যর্থ' };
   }
@@ -373,11 +399,12 @@ export function buildAdminPlanPaymentRows(
       }
     }
 
-    const mappedStatus = mapPlanStatusBucket(p.status);
+    const mappedStatus = mapPlanStatusBucket(p.status, p);
     const resolvedPlanName =
       (p.planName || '').trim() ||
       (p.planId ? planMetaById.get(p.planId)?.name : '') ||
       'প্ল্যান';
+    const isManual = Boolean(p.isManual || p.source === 'manual' || p.manualMarkedBy || p.manualMarkReason);
 
     rows.push({
       id: p.id,
@@ -388,10 +415,14 @@ export function buildAdminPlanPaymentRows(
       merchantPhone: entry.identity.merchantPhone,
       planName: resolvedPlanName,
       changeType,
-      changeLabelBn: getPlanChangeLabelBn(changeType),
+      changeLabelBn: p.isReversal ? 'রিভার্সাল' : getPlanChangeLabelBn(changeType),
       amountBdt: getPurchaseEffectiveAmount(p),
       trxId: (p.transactionId || p.submittedTrxId || '').trim(),
       reference: (p.reference || '').trim(),
+      paymentMethod: (p.paymentMethod || '').trim(),
+      isManual,
+      isReversal: Boolean(p.isReversal),
+      isReversed: Boolean(p.reversedById),
       statusBucket: mappedStatus.bucket,
       statusLabelBn: mappedStatus.labelBn,
     });
@@ -498,6 +529,10 @@ export interface AdminRechargePaymentRow {
   amountBdt: number;
   trxId: string;
   reference: string;
+  paymentMethod: string;
+  isManual: boolean;
+  isReversal: boolean;
+  isReversed: boolean;
   statusBucket: RechargeAccountingStatus;
   statusLabelBn: string;
 }
@@ -513,15 +548,26 @@ export interface RechargeAccountingSummary {
   packageRevenueBdt: number;
 }
 
-export function mapRechargeStatusBucket(status: PurchaseRecord['status']): {
+export function mapRechargeStatusBucket(
+  status: PurchaseRecord['status'],
+  meta?: Pick<PurchaseRecord, 'isReversal' | 'reversedById'>
+): {
   bucket: RechargeAccountingStatus;
   labelBn: string;
 } {
+  if (meta?.isReversal) {
+    return { bucket: 'failed', labelBn: 'রিভার্সাল' };
+  }
+  if (status === 'refunded' && meta?.reversedById) {
+    return { bucket: 'failed', labelBn: 'রিভার্স করা হয়েছে' };
+  }
   switch (status) {
     case 'paid':
       return { bucket: 'paid', labelBn: 'সফল' };
     case 'payment_pending':
       return { bucket: 'pending', labelBn: 'অপেক্ষমাণ' };
+    case 'refunded':
+      return { bucket: 'failed', labelBn: 'রিফান্ড' };
     default:
       return { bucket: 'failed', labelBn: 'ব্যর্থ' };
   }
@@ -542,12 +588,16 @@ export function buildAdminRechargePaymentRows(
   return rechargeOnly
     .map((p) => {
       const identity = resolveMerchantIdentity(p, userByUid);
-      const mappedStatus = mapRechargeStatusBucket(p.status);
+      const mappedStatus = mapRechargeStatusBucket(p.status, p);
       const rechargeType: 'topup' | 'package' = p.type === 'package' ? 'package' : 'topup';
-      const kindLabelBn =
-        rechargeType === 'package'
+      const kindLabelBn = p.isReversal
+        ? 'রিভার্সাল'
+        : rechargeType === 'package'
           ? (p.packageName || '').trim() || (p.planName || '').trim() || 'প্যাকেজ'
           : 'টপ-আপ';
+      const isManual = Boolean(p.isManual || p.source === 'manual' || p.manualMarkedBy || p.manualMarkReason);
+      const rawSms = Math.floor(Number(p.smsCount || 0));
+      const smsCount = p.isReversal ? -Math.abs(rawSms) : Math.max(0, rawSms);
 
       return {
         id: p.id,
@@ -558,10 +608,14 @@ export function buildAdminRechargePaymentRows(
         merchantPhone: identity.merchantPhone,
         rechargeType,
         kindLabelBn,
-        smsCount: Math.max(0, Math.floor(Number(p.smsCount || 0))),
+        smsCount,
         amountBdt: getPurchaseEffectiveAmount(p),
         trxId: (p.transactionId || p.submittedTrxId || '').trim(),
         reference: (p.reference || '').trim(),
+        paymentMethod: (p.paymentMethod || '').trim(),
+        isManual,
+        isReversal: Boolean(p.isReversal),
+        isReversed: Boolean(p.reversedById),
         statusBucket: mappedStatus.bucket,
         statusLabelBn: mappedStatus.labelBn,
       };
@@ -679,6 +733,8 @@ export function buildPlanPaymentsCsv(rows: readonly AdminPlanPaymentRow[]): stri
     'প্ল্যান',
     'ধরন',
     'পরিমাণ (৳)',
+    'মাধ্যম',
+    'উৎস',
     'TrxID',
     'রেফারেন্স',
     'অবস্থা',
@@ -694,6 +750,8 @@ export function buildPlanPaymentsCsv(rows: readonly AdminPlanPaymentRow[]): stri
         row.planName,
         row.changeLabelBn,
         row.amountBdt,
+        row.paymentMethod || (row.isManual ? 'ম্যানুয়াল' : 'PayVerify'),
+        row.isManual ? 'ম্যানুয়াল' : 'অনলাইন',
         row.trxId,
         row.reference,
         row.statusLabelBn,
@@ -714,6 +772,8 @@ export function buildRechargePaymentsCsv(rows: readonly AdminRechargePaymentRow[
     'ধরন',
     'যোগকৃত SMS',
     'পরিমাণ (৳)',
+    'মাধ্যম',
+    'উৎস',
     'TrxID',
     'রেফারেন্স',
     'অবস্থা',
@@ -729,6 +789,8 @@ export function buildRechargePaymentsCsv(rows: readonly AdminRechargePaymentRow[
         row.kindLabelBn,
         row.smsCount,
         row.amountBdt,
+        row.paymentMethod || (row.isManual ? 'ম্যানুয়াল' : 'PayVerify'),
+        row.isManual ? 'ম্যানুয়াল' : 'অনলাইন',
         row.trxId,
         row.reference,
         row.statusLabelBn,

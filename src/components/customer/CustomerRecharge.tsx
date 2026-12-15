@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,6 +14,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  CheckoutRequestError,
   createCustomerCheckout,
   fetchPublicPurchaseStatus,
   type CheckoutCreateResult,
@@ -25,6 +26,7 @@ import type {
   RechargePackageRecord,
   UserProfile,
 } from '../../types/models';
+import { hasRealPendingCheckoutSession } from '../../utils/checkoutSessionRules';
 import {
   calculateTopUpAmountBdt,
   formatBdtAmount,
@@ -32,6 +34,7 @@ import {
   getPurchaseStatusLabelBn,
   getPurchaseStatusLabelEn,
   isPurchaseExpired,
+  type PurchaseStatusV3,
 } from '../../utils/paymentClientUtils';
 import {
   filterRechargePurchases,
@@ -107,11 +110,12 @@ export function CustomerRecharge({
 
   const activePendingRechargePurchases = useMemo(() => {
     return rechargeHistory.filter((p) => {
-      if (p.status !== 'payment_pending') return false;
       const expMs =
         p.expiresAt && typeof p.expiresAt.toMillis === 'function' ? p.expiresAt.toMillis() : 0;
-      if (expMs > 0 && isPurchaseExpired(expMs, nowMs)) return false;
-      return true;
+      return hasRealPendingCheckoutSession(
+        { status: p.status, checkoutUrl: p.checkoutUrl, expiresAtMs: expMs },
+        nowMs
+      );
     });
   }, [rechargeHistory, nowMs]);
 
@@ -173,12 +177,6 @@ export function CustomerRecharge({
     return () => window.clearInterval(interval);
   }, [returnReference, effectiveReturnState.meta.isTerminal, refreshReturnStatus]);
 
-  useEffect(() => {
-    if (!bannerError) return;
-    const timer = window.setTimeout(() => setBannerError(null), 8000);
-    return () => window.clearTimeout(timer);
-  }, [bannerError]);
-
   const parsedTopUpSms = Math.floor(Number(topUpSmsInput) || 0);
   const topUpAmountBdt = calculateTopUpAmountBdt(parsedTopUpSms, paymentSettings.topUpRateBdt);
   const topUpBelowMin = parsedTopUpSms < paymentSettings.minTopUpSms;
@@ -190,8 +188,16 @@ export function CustomerRecharge({
     return Array.from(new Set(base)).slice(0, 5);
   }, [paymentSettings.minTopUpSms]);
 
+  const inFlightRef = useRef(false);
+  const retrySessionRef = useRef<{
+    intentKey: string;
+    idempotencyKey: string;
+    retryReference?: string;
+  } | null>(null);
+
   const executeTopUpCheckout = useCallback(
     async (smsCount: number) => {
+      if (inFlightRef.current) return;
       setBannerError(null);
       if (!isOnline) {
         setBannerError({
@@ -210,9 +216,26 @@ export function CustomerRecharge({
         });
         return;
       }
+
+      const intentKey = `topup:${smsCount}`;
+      if (!retrySessionRef.current || retrySessionRef.current.intentKey !== intentKey) {
+        retrySessionRef.current = {
+          intentKey,
+          idempotencyKey: `topup_${smsCount}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        };
+      }
+      const attemptSession = retrySessionRef.current;
+
+      inFlightRef.current = true;
       setSubmittingTopUp(true);
       try {
-        const res = await createCustomerCheckout({ type: 'topup', smsCount });
+        const res = await createCustomerCheckout({
+          type: 'topup',
+          smsCount,
+          idempotencyKey: attemptSession.idempotencyKey,
+          retryReference: attemptSession.retryReference,
+        });
+        retrySessionRef.current = null;
         if (res.checkoutUrl) {
           setCheckoutModal(res);
           openCheckoutUrlCleanly(res.checkoutUrl);
@@ -221,21 +244,25 @@ export function CustomerRecharge({
             message:
               res.warningBn ||
               tr(
-                'অনলাইন পেমেন্ট লিংক তৈরি করা যায়নি। অনুগ্রহ করে পেমেন্ট সেটিংস যাচাই করে আবার চেষ্টা করুন।',
-                'Could not create online payment link. Please verify payment settings and try again.'
+                'PayVerify পেমেন্ট লিংক তৈরি হয়নি। পেমেন্ট সেটিংস যাচাই করে আবার চেষ্টা করুন।',
+                'Could not create PayVerify payment link. Please verify payment settings and try again.'
               ),
             retryTarget: { type: 'topup', smsCount },
           });
         }
       } catch (err) {
+        if (err instanceof CheckoutRequestError && err.reference && retrySessionRef.current) {
+          retrySessionRef.current.retryReference = err.reference;
+        }
         setBannerError({
           message:
-            err instanceof Error
+            err instanceof Error && err.message.trim()
               ? err.message
-              : tr('রিচার্জ অর্ডার তৈরি করা যায়নি।', 'Could not create recharge order.'),
+              : tr('রিচার্জ সেশন তৈরি করা যায়নি।', 'Could not create recharge session.'),
           retryTarget: { type: 'topup', smsCount },
         });
       } finally {
+        inFlightRef.current = false;
         setSubmittingTopUp(false);
       }
     },
@@ -244,6 +271,7 @@ export function CustomerRecharge({
 
   const executePackageCheckout = useCallback(
     async (pkg: RechargePackageRecord) => {
+      if (inFlightRef.current) return;
       setBannerError(null);
       if (!isOnline) {
         setBannerError({
@@ -252,9 +280,26 @@ export function CustomerRecharge({
         });
         return;
       }
+
+      const intentKey = `package:${pkg.id}`;
+      if (!retrySessionRef.current || retrySessionRef.current.intentKey !== intentKey) {
+        retrySessionRef.current = {
+          intentKey,
+          idempotencyKey: `pkg_${pkg.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        };
+      }
+      const attemptSession = retrySessionRef.current;
+
+      inFlightRef.current = true;
       setSubmittingPackageId(pkg.id);
       try {
-        const res = await createCustomerCheckout({ type: 'package', packageId: pkg.id });
+        const res = await createCustomerCheckout({
+          type: 'package',
+          packageId: pkg.id,
+          idempotencyKey: attemptSession.idempotencyKey,
+          retryReference: attemptSession.retryReference,
+        });
+        retrySessionRef.current = null;
         if (res.checkoutUrl) {
           setCheckoutModal(res);
           openCheckoutUrlCleanly(res.checkoutUrl);
@@ -263,21 +308,25 @@ export function CustomerRecharge({
             message:
               res.warningBn ||
               tr(
-                'অনলাইন পেমেন্ট লিংক তৈরি করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
-                'Could not create online payment link. Please try again.'
+                'PayVerify পেমেন্ট লিংক তৈরি হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
+                'Could not create PayVerify payment link. Please try again.'
               ),
             retryTarget: { type: 'package', pkg },
           });
         }
       } catch (err) {
+        if (err instanceof CheckoutRequestError && err.reference && retrySessionRef.current) {
+          retrySessionRef.current.retryReference = err.reference;
+        }
         setBannerError({
           message:
-            err instanceof Error
+            err instanceof Error && err.message.trim()
               ? err.message
-              : tr('প্যাকেজ অর্ডার তৈরি করা যায়নি।', 'Could not create package order.'),
+              : tr('প্যাকেজ পেমেন্ট সেশন তৈরি করা যায়নি।', 'Could not create package payment session.'),
           retryTarget: { type: 'package', pkg },
         });
       } finally {
+        inFlightRef.current = false;
         setSubmittingPackageId(null);
       }
     },
@@ -289,9 +338,8 @@ export function CustomerRecharge({
     await executeTopUpCheckout(parsedTopUpSms);
   };
 
-  const statusLabel = (
-    st: 'payment_pending' | 'paid' | 'paid_unclaimed' | 'expired' | 'amount_mismatch' | 'refunded'
-  ) => (language === 'en' ? getPurchaseStatusLabelEn(st) : getPurchaseStatusLabelBn(st));
+  const statusLabel = (st: PurchaseStatusV3) =>
+    language === 'en' ? getPurchaseStatusLabelEn(st) : getPurchaseStatusLabelBn(st);
 
   return (
     <div className="space-y-7" data-testid="merchant-recharge-tab">
@@ -487,7 +535,7 @@ export function CustomerRecharge({
                     <div className="text-sm font-bold text-[#0E6B5C] dark:text-[#2FBF9B] tabular-nums">
                       ৳{formatBdtAmount(p.amountBdt)}
                     </div>
-                    {p.checkoutUrl ? (
+                    {p.checkoutUrl && (
                       <a
                         href={p.checkoutUrl}
                         target="_blank"
@@ -497,10 +545,6 @@ export function CustomerRecharge({
                         {tr('পেমেন্ট পেজে যান', 'Go to Payment Page')}
                         <ExternalLink className="w-3.5 h-3.5" />
                       </a>
-                    ) : (
-                      <span className="text-xs font-semibold text-[#9A5E06] dark:text-[#FCD34D]">
-                        {tr('পেমেন্ট লিংক অপেক্ষমাণ', 'Payment link pending')}
-                      </span>
                     )}
                   </div>
                 </div>
@@ -752,7 +796,9 @@ export function CustomerRecharge({
                 const statusPillClass =
                   effectiveStatus === 'paid'
                     ? 'status-pill-success'
-                    : effectiveStatus === 'amount_mismatch' || effectiveStatus === 'refunded'
+                    : effectiveStatus === 'amount_mismatch' ||
+                        effectiveStatus === 'refunded' ||
+                        effectiveStatus === 'failed'
                       ? 'status-pill-danger'
                       : effectiveStatus === 'expired'
                         ? 'status-pill-neutral'
@@ -829,7 +875,9 @@ export function CustomerRecharge({
                       const statusPillClass =
                         effectiveStatus === 'paid'
                           ? 'status-pill-success'
-                          : effectiveStatus === 'amount_mismatch' || effectiveStatus === 'refunded'
+                          : effectiveStatus === 'amount_mismatch' ||
+                              effectiveStatus === 'refunded' ||
+                              effectiveStatus === 'failed'
                             ? 'status-pill-danger'
                             : effectiveStatus === 'expired'
                               ? 'status-pill-neutral'

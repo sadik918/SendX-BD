@@ -58,7 +58,9 @@ import { evaluateTenantBoundary, normalizeTenantId } from '../utils/prompt13Rule
 import { validateCouponInput } from '../utils/adminTabHelpers';
 import {
   appendGatewayConnectionLog,
+  planGatewayDeviceCleanup,
   sanitizeGatewayConnectionLog,
+  type DedupeGatewayDeviceCandidate,
 } from '../utils/gatewayRules';
 
 const STAFF_INVITE_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
@@ -2715,6 +2717,76 @@ export function registerPrompt09Routes(params: {
       res.json({ ok: true });
     } catch {
       res.status(500).json({ ok: false, errorCode: 'DELETE_FAILED', message: 'মুছে ফেলা যায়নি।' });
+    }
+  });
+
+  app.post('/api/admin/gateway/cleanup', async (req, res) => {
+    const actor = await authGate(req, res, { ownerOnly: true });
+    if (!actor) return;
+
+    try {
+      const { db } = await getBackendService();
+      const snap = actor.tenantId
+        ? await getDocs(
+            query(collection(db, 'gatewayDevices'), where('tenantId', '==', actor.tenantId), limit(250))
+          )
+        : await getDocs(query(collection(db, 'gatewayDevices'), limit(250)));
+
+      const scopedDocs: DedupeGatewayDeviceCandidate[] = snap.docs
+        .filter((d) => evaluateTenantBoundary(actor.tenantId, d.data().tenantId).allowed)
+        .map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            ...(data as unknown as DedupeGatewayDeviceCandidate),
+            id: d.id,
+            uid: typeof data.uid === 'string' && data.uid ? data.uid : d.id,
+          };
+        });
+
+      const plan = planGatewayDeviceCleanup(scopedDocs, Date.now());
+      if (plan.removableCount === 0) {
+        res.json({
+          ok: true,
+          deletedCount: 0,
+          keptCount: plan.keepUids.length,
+          message: 'পরিষ্কার করার মতো কোনো পুরনো বা ডুপ্লিকেট ফোনের রেকর্ড নেই।',
+        });
+        return;
+      }
+
+      let deletedCount = 0;
+      for (const removeUid of plan.removeUids) {
+        await deleteDoc(doc(db, 'gatewayDevices', removeUid));
+        deletedCount += 1;
+      }
+
+      await writeAdminAudit(db, {
+        tenantId: actor.tenantId,
+        category: 'gateway',
+        action: 'gateway_cleanup',
+        detailBn: `পুরনো ও ডুপ্লিকেট ${deletedCount}টি গেটওয়ে ফোনের রেকর্ড পরিষ্কার করা হয়েছে (${plan.keepUids.length}টি আসল ফোন রাখা হয়েছে)।`,
+        targetId: 'gateway_cleanup',
+        targetLabel: `${deletedCount}টি পুরনো রেকর্ড`,
+        beforeValue: `${plan.totalRawCount}টি রেকর্ড`,
+        afterValue: `${plan.keepUids.length}টি ফোন`,
+        actorRole: actor.isOwner ? 'owner' : 'staff',
+        adminUid: actor.uid,
+        adminName: actor.name,
+        adminEmail: actor.email,
+      });
+
+      res.json({
+        ok: true,
+        deletedCount,
+        keptCount: plan.keepUids.length,
+        message: `${deletedCount}টি পুরনো ও ডুপ্লিকেট ফোনের রেকর্ড পরিষ্কার করা হয়েছে।`,
+      });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'CLEANUP_FAILED',
+        message: 'পুরনো ফোনের ডেটা পরিষ্কার করা যায়নি।',
+      });
     }
   });
 

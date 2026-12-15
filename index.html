@@ -52,6 +52,12 @@
           if (themeMeta) {
             themeMeta.setAttribute('content', effectiveTheme === 'dark' ? '#0F1F1C' : '#0E6B5C');
           }
+          var host = (window.location.hostname || '').toLowerCase().replace(/\.+$/, '');
+          var isProdHost = host === 'sendxbd.web.app' || host === 'sendxbd.firebaseapp.com';
+          root.setAttribute('data-app-env', isProdHost ? 'production' : 'test');
+          if (!isProdHost && document.title && !/^\[TEST\]\s*/i.test(document.title)) {
+            document.title = '[TEST] ' + document.title;
+          }
         } catch (e) {}
       })();
     </script>

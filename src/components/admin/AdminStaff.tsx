@@ -34,6 +34,12 @@ import {
   type StaffPermissionMeta,
 } from '../../utils/prompt09Rules';
 import { usePreferences } from '../PreferencesContext';
+import {
+  AdminActionButton,
+  AdminActionRow,
+  AdminConfirmDialog,
+  type AdminRowActionItem,
+} from './AdminActionUI';
 
 interface AdminStaffProps {
   onShowToast: (msg: string, type?: 'success' | 'error') => void;
@@ -339,24 +345,22 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="font-serif-bn text-2xl font-bold text-[#122622]">স্টাফ</h1>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
+        <div className="flex flex-wrap items-center gap-2">
+          <AdminActionButton
+            variant="secondary"
+            icon={<RefreshCw className={loading ? 'animate-spin' : ''} />}
+            loading={loading}
             onClick={() => void loadStaff()}
-            disabled={loading}
-            className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl border border-[#DDD5C7] bg-white hover:bg-[#FAF6F0] text-sm font-semibold text-[#122622] transition-colors cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             রিফ্রেশ
-          </button>
-          <button
-            type="button"
+          </AdminActionButton>
+          <AdminActionButton
+            variant="primary"
+            icon={<UserPlus />}
             onClick={() => setInviteOpen(true)}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-sm font-semibold transition-colors cursor-pointer"
           >
-            <UserPlus className="w-4 h-4" />
             নতুন স্টাফ আমন্ত্রণ
-          </button>
+          </AdminActionButton>
         </div>
       </div>
 
@@ -406,14 +410,15 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
             <div className="text-sm text-[#5A6D68]">
               সাপোর্ট, অপারেশন বা হিসাব পরিচালনার জন্য সীমিত অনুমতির স্টাফ আমন্ত্রণ করুন।
             </div>
-            <button
-              type="button"
-              onClick={() => setInviteOpen(true)}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-sm font-semibold transition-colors cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              প্রথম স্টাফ আমন্ত্রণ করুন
-            </button>
+            <div className="flex justify-center pt-1">
+              <AdminActionButton
+                variant="primary"
+                icon={<Plus />}
+                onClick={() => setInviteOpen(true)}
+              >
+                প্রথম স্টাফ আমন্ত্রণ করুন
+              </AdminActionButton>
+            </div>
           </div>
         ) : (
           <>
@@ -485,78 +490,71 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                           )}
                         </td>
                         <td className="py-3.5 px-4">
-                          <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                            <button
-                              type="button"
-                              onClick={() => openEditPermissions(member)}
-                              disabled={isBusy}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DDD5C7] bg-white hover:bg-[#FAF6F0] text-xs font-semibold text-[#122622] cursor-pointer"
-                            >
-                              <Sliders className="w-3.5 h-3.5" />
-                              {tr('অনুমতি', 'Permissions')}
-                            </button>
-                            {member.status === 'invited' && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleResendInvite(member)}
-                                  disabled={isBusy}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E9A426] bg-[#FEF5E2] hover:bg-[#FCE9BF] text-xs font-semibold text-[#7A5100] cursor-pointer"
-                                >
-                                  <KeyRound className="w-3.5 h-3.5" />
-                                  {tr('লিংক আবার দিন', 'Resend Link')}
-                                </button>
-                                <button
-                                  type="button"
-                                  data-testid={`revoke-invite-${member.id}`}
-                                  onClick={() => setRevokeModalStaff(member)}
-                                  disabled={isBusy}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#F5C6C6] bg-[#FDECEA] hover:bg-[#FAD6D2] text-xs font-semibold text-[#B42318] cursor-pointer disabled:opacity-50"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                  {tr('বাতিল করুন', 'Revoke')}
-                                </button>
-                              </>
-                            )}
-                            {member.status === 'active' && (
-                              <button
-                                type="button"
-                                onClick={() => void handleForceLogout(member)}
-                                disabled={isBusy}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DDD5C7] bg-white hover:bg-[#FAF6F0] text-xs font-semibold text-[#4A5D58] cursor-pointer"
-                              >
-                                <LogOut className="w-3.5 h-3.5" />
-                                {tr('লগআউট', 'Sign Out')}
-                              </button>
-                            )}
-                            {member.status !== 'invited' && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setStatusModalStaff(member);
-                                  setStatusReason('');
-                                }}
-                                disabled={isBusy}
-                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                                  member.status === 'active'
-                                    ? 'bg-[#FDECEA] text-[#B42318] hover:bg-[#FAD6D2]'
-                                    : 'bg-[#E6F4F1] text-[#0E6B5C] hover:bg-[#D2ECE6]'
-                                }`}
-                              >
-                                {member.status === 'active' ? (
-                                  <>
-                                    <UserMinus className="w-3.5 h-3.5" />
-                                    বন্ধ করুন
-                                  </>
-                                ) : (
-                                  <>
-                                    <UserCheck className="w-3.5 h-3.5" />
-                                    চালু করুন
-                                  </>
-                                )}
-                              </button>
-                            )}
-                          </div>
+                          {(() => {
+                            const rowActions: AdminRowActionItem[] = [
+                              {
+                                key: 'perms',
+                                label: tr('অনুমতি', 'Permissions'),
+                                icon: <Sliders />,
+                                variant: 'secondary',
+                                disabled: isBusy,
+                                onClick: () => openEditPermissions(member),
+                              },
+                              ...(member.status === 'invited'
+                                ? [
+                                    {
+                                      key: 'resend',
+                                      label: tr('লিংক আবার দিন', 'Resend Link'),
+                                      icon: <KeyRound />,
+                                      variant: 'warning' as const,
+                                      disabled: isBusy,
+                                      loading: isBusy,
+                                      onClick: () => void handleResendInvite(member),
+                                    },
+                                    {
+                                      key: 'revoke',
+                                      label: tr('বাতিল করুন', 'Revoke'),
+                                      icon: <Trash2 />,
+                                      variant: 'danger' as const,
+                                      disabled: isBusy,
+                                      testId: `revoke-invite-${member.id}`,
+                                      onClick: () => setRevokeModalStaff(member),
+                                    },
+                                  ]
+                                : []),
+                              ...(member.status === 'active'
+                                ? [
+                                    {
+                                      key: 'force-logout',
+                                      label: tr('লগআউট', 'Sign Out'),
+                                      icon: <LogOut />,
+                                      variant: 'warning' as const,
+                                      disabled: isBusy,
+                                      onClick: () => void handleForceLogout(member),
+                                    },
+                                  ]
+                                : []),
+                              ...(member.status !== 'invited'
+                                ? [
+                                    {
+                                      key: 'toggle-active',
+                                      label: member.status === 'active' ? 'বন্ধ করুন' : 'চালু করুন',
+                                      icon:
+                                        member.status === 'active' ? <UserMinus /> : <UserCheck />,
+                                      variant: (member.status === 'active'
+                                        ? 'danger'
+                                        : 'secondary') as 'danger' | 'secondary',
+                                      disabled: isBusy,
+                                      onClick: () => {
+                                        setStatusModalStaff(member);
+                                        setStatusReason('');
+                                      },
+                                    },
+                                  ]
+                                : []),
+                            ];
+                            return <AdminActionRow actions={rowActions} maxVisible={3} align="end" />;
+                          })()}
                         </td>
                       </tr>
                     );
@@ -615,68 +613,70 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                         {formatDateLocalized(member.createdAtMs, prefs.language)}
                       </span>
                     </div>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => openEditPermissions(member)}
-                        disabled={isBusy}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#DDD5C7] bg-white text-xs font-semibold text-[#122622] cursor-pointer"
-                      >
-                        <Sliders className="w-3.5 h-3.5" />
-                        {tr('অনুমতি', 'Permissions')}
-                      </button>
-                      {member.status === 'invited' && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => void handleResendInvite(member)}
-                            disabled={isBusy}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#E9A426] bg-[#FEF5E2] text-xs font-semibold text-[#7A5100] cursor-pointer"
-                          >
-                            <KeyRound className="w-3.5 h-3.5" />
-                            {tr('লিংক আবার দিন', 'Resend Link')}
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`revoke-invite-mobile-${member.id}`}
-                            onClick={() => setRevokeModalStaff(member)}
-                            disabled={isBusy}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#F5C6C6] bg-[#FDECEA] text-xs font-semibold text-[#B42318] cursor-pointer disabled:opacity-50"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            {tr('বাতিল করুন', 'Revoke')}
-                          </button>
-                        </>
-                      )}
-                      {member.status === 'active' && (
-                        <button
-                          type="button"
-                          onClick={() => void handleForceLogout(member)}
-                          disabled={isBusy}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#DDD5C7] bg-white text-xs font-semibold text-[#4A5D58] cursor-pointer"
-                        >
-                          <LogOut className="w-3.5 h-3.5" />
-                          {tr('সব ডিভাইস লগআউট', 'Log Out All Devices')}
-                        </button>
-                      )}
-                      {member.status !== 'invited' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setStatusModalStaff(member);
-                            setStatusReason('');
-                          }}
-                          disabled={isBusy}
-                          className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                            member.status === 'active'
-                              ? 'bg-[#FDECEA] text-[#B42318]'
-                              : 'bg-[#E6F4F1] text-[#0E6B5C]'
-                          }`}
-                        >
-                          {member.status === 'active' ? 'বন্ধ করুন' : 'চালু করুন'}
-                        </button>
-                      )}
-                    </div>
+                    {(() => {
+                      const mobileActions: AdminRowActionItem[] = [
+                        {
+                          key: 'perms',
+                          label: tr('অনুমতি', 'Permissions'),
+                          icon: <Sliders />,
+                          variant: 'secondary',
+                          disabled: isBusy,
+                          onClick: () => openEditPermissions(member),
+                        },
+                        ...(member.status === 'invited'
+                          ? [
+                              {
+                                key: 'resend',
+                                label: tr('লিংক আবার দিন', 'Resend Link'),
+                                icon: <KeyRound />,
+                                variant: 'warning' as const,
+                                disabled: isBusy,
+                                loading: isBusy,
+                                onClick: () => void handleResendInvite(member),
+                              },
+                              {
+                                key: 'revoke',
+                                label: tr('বাতিল করুন', 'Revoke'),
+                                icon: <Trash2 />,
+                                variant: 'danger' as const,
+                                disabled: isBusy,
+                                testId: `revoke-invite-mobile-${member.id}`,
+                                onClick: () => setRevokeModalStaff(member),
+                              },
+                            ]
+                          : []),
+                        ...(member.status === 'active'
+                          ? [
+                              {
+                                key: 'force-logout',
+                                label: tr('লগআউট', 'Log Out'),
+                                icon: <LogOut />,
+                                variant: 'warning' as const,
+                                disabled: isBusy,
+                                onClick: () => void handleForceLogout(member),
+                              },
+                            ]
+                          : []),
+                        ...(member.status !== 'invited'
+                          ? [
+                              {
+                                key: 'toggle-active',
+                                label: member.status === 'active' ? 'বন্ধ করুন' : 'চালু করুন',
+                                icon: member.status === 'active' ? <UserMinus /> : <UserCheck />,
+                                variant: (member.status === 'active'
+                                  ? 'danger'
+                                  : 'secondary') as 'danger' | 'secondary',
+                                disabled: isBusy,
+                                onClick: () => {
+                                  setStatusModalStaff(member);
+                                  setStatusReason('');
+                                },
+                              },
+                            ]
+                          : []),
+                      ];
+                      return <AdminActionRow actions={mobileActions} maxVisible={3} align="start" />;
+                    })()}
                   </div>
                 );
               })}
@@ -805,21 +805,23 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                 ))}
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E6DFD3]">
-                <button
-                  type="button"
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-[#E6DFD3]">
+                <AdminActionButton
+                  variant="quiet"
+                  disabled={submittingInvite}
                   onClick={() => setInviteOpen(false)}
-                  className="px-4 py-2.5 rounded-xl border border-[#DDD5C7] text-sm font-semibold text-[#4A5D58] hover:bg-[#FAF6F0] cursor-pointer"
                 >
                   বাতিল
-                </button>
-                <button
+                </AdminActionButton>
+                <AdminActionButton
                   type="submit"
-                  disabled={submittingInvite}
-                  className="px-5 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+                  variant="primary"
+                  icon={<UserPlus />}
+                  loading={submittingInvite}
+                  loadingLabel="তৈরি হচ্ছে..."
                 >
-                  {submittingInvite ? 'তৈরি হচ্ছে...' : 'আমন্ত্রণ লিংক তৈরি করুন'}
-                </button>
+                  আমন্ত্রণ লিংক তৈরি করুন
+                </AdminActionButton>
               </div>
             </form>
           </div>
@@ -854,22 +856,17 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
             <div className="bg-[#FAF6F0] border border-[#E6DFD3] rounded-xl p-3 font-mono text-xs break-all text-[#122622] select-all">
               {generatedLink.url}
             </div>
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => void handleCopyLink()}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-sm font-semibold cursor-pointer"
-              >
-                {copiedLink ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                {copiedLink ? 'কপি হয়েছে' : 'লিংক কপি করুন'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setGeneratedLink(null)}
-                className="px-4 py-2.5 rounded-xl border border-[#DDD5C7] text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] cursor-pointer"
-              >
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-[#E6DFD3]">
+              <AdminActionButton variant="quiet" onClick={() => setGeneratedLink(null)}>
                 বন্ধ করুন
-              </button>
+              </AdminActionButton>
+              <AdminActionButton
+                variant="primary"
+                icon={copiedLink ? <Check /> : <Copy />}
+                onClick={() => void handleCopyLink()}
+              >
+                {copiedLink ? 'কপি হয়েছে' : 'লিংক কপি করুন'}
+              </AdminActionButton>
             </div>
           </div>
         </div>
@@ -945,22 +942,22 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                 </div>
               ))}
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E6DFD3]">
-                <button
-                  type="button"
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-[#E6DFD3]">
+                <AdminActionButton
+                  variant="quiet"
+                  disabled={savingPerms}
                   onClick={() => setEditingStaff(null)}
-                  className="px-4 py-2.5 rounded-xl border border-[#DDD5C7] text-sm font-semibold text-[#4A5D58] hover:bg-[#FAF6F0] cursor-pointer"
                 >
                   বাতিল
-                </button>
-                <button
-                  type="button"
+                </AdminActionButton>
+                <AdminActionButton
+                  variant="primary"
+                  loading={savingPerms}
+                  loadingLabel="সংরক্ষণ হচ্ছে..."
                   onClick={() => void handleSavePermissions()}
-                  disabled={savingPerms}
-                  className="px-5 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0A5448] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
                 >
-                  {savingPerms ? 'সংরক্ষণ হচ্ছে...' : 'অনুমতি সংরক্ষণ করুন'}
-                </button>
+                  অনুমতি সংরক্ষণ করুন
+                </AdminActionButton>
               </div>
             </div>
           </div>
@@ -1007,89 +1004,60 @@ export const AdminStaff: React.FC<AdminStaffProps> = ({ onShowToast }) => {
                 className="w-full px-3.5 py-2.5 rounded-xl border border-[#DDD5C7] text-sm focus:outline-none focus:border-[#0E6B5C]"
               />
             </div>
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-[#E6DFD3]">
+              <AdminActionButton
+                variant="quiet"
+                disabled={busyId === statusModalStaff.id}
                 onClick={() => setStatusModalStaff(null)}
-                className="px-4 py-2 rounded-xl border border-[#DDD5C7] text-sm font-semibold text-[#4A5D58] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={busyId === statusModalStaff.id}
-                className={`px-4 py-2 rounded-xl text-white text-sm font-semibold cursor-pointer disabled:opacity-50 ${
-                  statusModalStaff.status === 'active'
-                    ? 'bg-[#B42318] hover:bg-[#931C12]'
-                    : 'bg-[#0E6B5C] hover:bg-[#0A5448]'
-                }`}
+                variant={statusModalStaff.status === 'active' ? 'dangerSolid' : 'primary'}
+                loading={busyId === statusModalStaff.id}
               >
                 {statusModalStaff.status === 'active' ? 'বন্ধ করুন' : 'চালু করুন'}
-              </button>
+              </AdminActionButton>
             </div>
           </form>
         </div>
       )}
 
-      {/* Revoke Pending Staff Invite Confirmation Modal */}
-      {revokeModalStaff && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E6DFD3] rounded-2xl w-full max-w-md p-5 space-y-4 shadow-xl">
-            <div className="flex items-center justify-between">
-              <h2 className="font-serif-bn text-lg font-bold text-[#122622]">
-                {tr('স্টাফ আমন্ত্রণ বাতিল করবেন?', 'Revoke Staff Invite?')}
-              </h2>
-              <button
-                type="button"
-                disabled={revoking}
-                onClick={() => setRevokeModalStaff(null)}
-                className="p-1.5 rounded-lg text-[#5A6D68] hover:bg-[#FAF6F0] cursor-pointer disabled:opacity-50"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="text-sm text-[#4A5D58] leading-relaxed space-y-2">
-              <p>
-                <span className="font-semibold text-[#122622]" data-no-translate="true">
-                  {revokeModalStaff.name}
-                </span>{' '}
-                (<span className="font-mono text-xs">{revokeModalStaff.email}</span>)
-                {tr(
-                  '-এর অপেক্ষমাণ আমন্ত্রণটি বাতিল করা হবে। আমন্ত্রণ লিংকটি সাথে সাথেই কাজ করা বন্ধ করে দেবে এবং তালিকা থেকে মুছে যাবে।',
-                  "'s pending invite will be cancelled. The invite link will stop working immediately and this row will be removed."
-                )}
-              </p>
-              {revokeModalStaff.inviteExpiresAtMs && (
-                <div className="text-xs text-[#7A5100] bg-[#FEF5E2] rounded-lg px-3 py-2">
-                  {tr('বর্তমান মেয়াদ:', 'Current expiry:')}{' '}
-                  {formatDateLocalized(revokeModalStaff.inviteExpiresAtMs, prefs.language)}
-                </div>
+      {/* Revoke Pending Staff Invite Confirmation Dialog */}
+      <AdminConfirmDialog
+        open={Boolean(revokeModalStaff)}
+        title={tr('স্টাফ আমন্ত্রণ বাতিল করবেন?', 'Revoke Staff Invite?')}
+        tone="danger"
+        loading={revoking}
+        loadingLabel={tr('বাতিল হচ্ছে...', 'Revoking...')}
+        confirmLabel={tr('হ্যাঁ, বাতিল করুন', 'Yes, Revoke Invite')}
+        cancelLabel={tr('ফিরে যান', 'Cancel')}
+        confirmTestId="confirm-revoke-invite-btn"
+        onClose={() => setRevokeModalStaff(null)}
+        onConfirm={() => void handleConfirmRevokeInvite()}
+        description={
+          revokeModalStaff ? (
+            <p>
+              <span className="font-semibold text-[#122622]" data-no-translate="true">
+                {revokeModalStaff.name}
+              </span>{' '}
+              (<span className="font-mono text-xs">{revokeModalStaff.email}</span>)
+              {tr(
+                '-এর অপেক্ষমাণ আমন্ত্রণটি বাতিল করা হবে। আমন্ত্রণ লিংকটি সাথে সাথেই কাজ করা বন্ধ করে দেবে এবং তালিকা থেকে মুছে যাবে।',
+                "'s pending invite will be cancelled. The invite link will stop working immediately and this row will be removed."
               )}
-            </div>
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                disabled={revoking}
-                onClick={() => setRevokeModalStaff(null)}
-                className="px-4 py-2 rounded-xl border border-[#DDD5C7] text-sm font-semibold text-[#4A5D58] hover:bg-[#FAF6F0] cursor-pointer disabled:opacity-50"
-              >
-                {tr('ফিরে যান', 'Cancel')}
-              </button>
-              <button
-                type="button"
-                data-testid="confirm-revoke-invite-btn"
-                disabled={revoking}
-                onClick={() => void handleConfirmRevokeInvite()}
-                className="px-4 py-2 rounded-xl bg-[#B42318] hover:bg-[#931C12] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
-              >
-                {revoking
-                  ? tr('বাতিল হচ্ছে...', 'Revoking...')
-                  : tr('হ্যাঁ, বাতিল করুন', 'Yes, Revoke Invite')}
-              </button>
-            </div>
+            </p>
+          ) : null
+        }
+      >
+        {revokeModalStaff?.inviteExpiresAtMs ? (
+          <div className="text-xs text-[#7A5100] bg-[#FEF5E2] rounded-xl px-3.5 py-2.5">
+            {tr('বর্তমান মেয়াদ:', 'Current expiry:')}{' '}
+            {formatDateLocalized(revokeModalStaff.inviteExpiresAtMs, prefs.language)}
           </div>
-        </div>
-      )}
+        ) : null}
+      </AdminConfirmDialog>
     </div>
   );
 };

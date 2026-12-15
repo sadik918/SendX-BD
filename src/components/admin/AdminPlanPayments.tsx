@@ -1,6 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import { Download, Search, X } from 'lucide-react';
-import type { PlanRecord, PurchaseRecord, UserProfile } from '../../types/models';
+import {
+  CheckCircle2,
+  CreditCard,
+  Download,
+  Plus,
+  RotateCcw,
+  Search,
+  X,
+} from 'lucide-react';
+import type {
+  AdminActorSession,
+  AdminAuditRecord,
+  PaymentAuditRecord,
+  PlanRecord,
+  PurchaseRecord,
+  RechargePackageRecord,
+  UserProfile,
+} from '../../types/models';
 import {
   buildAdminPlanPaymentRows,
   buildPlanPaymentsCsv,
@@ -10,14 +26,33 @@ import {
   type PlanAccountingStatus,
   type PlanAccountingStatusFilter,
 } from '../../utils/adminAccountingRules';
+import {
+  isPurchaseManuallyMarkable,
+  isPurchaseReversible,
+} from '../../utils/adminManualOrderRules';
 import { formatBdtAmount } from '../../utils/paymentClientUtils';
+import type { AdminTabId } from '../../utils/portalRules';
+import { canActorAccessTab, canActorPerformPermission } from '../../utils/prompt09Rules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
+import { AdminActionButton, AdminSegmentedControl } from './AdminActionUI';
+import { AdminBillingNavStrip } from './AdminBillingNavStrip';
+import { AdminManualActivityLog } from './AdminManualActivityLog';
+import { AdminManualMarkPaidModal } from './AdminManualMarkPaidModal';
+import { AdminManualOrderModal } from './AdminManualOrderModal';
+import { AdminManualReverseModal } from './AdminManualReverseModal';
 
 interface AdminPlanPaymentsProps {
   purchases: PurchaseRecord[];
   plans: PlanRecord[];
   users: UserProfile[];
+  actorSession?: AdminActorSession;
+  rechargePackages?: RechargePackageRecord[];
+  topUpRateBdt?: number;
+  tenantId?: string | null;
+  paymentAudits?: PaymentAuditRecord[];
+  adminAudits?: AdminAuditRecord[];
   nowMs?: number;
+  onNavigateTab?: (tab: AdminTabId) => void;
   onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -65,12 +100,28 @@ export function AdminPlanPayments({
   purchases,
   plans,
   users,
+  actorSession,
+  rechargePackages = [],
+  topUpRateBdt = 0.3,
+  tenantId = null,
+  paymentAudits = [],
+  adminAudits = [],
   nowMs = Date.now(),
+  onNavigateTab,
   onShowToast,
 }: AdminPlanPaymentsProps) {
   const [search, setSearch] = useState('');
   const [dateFilter, setDateFilter] = useState<AccountingDateFilter>('all');
   const [statusFilter, setStatusFilter] = useState<PlanAccountingStatusFilter>('all');
+
+  const [manualOrderOpen, setManualOrderOpen] = useState(false);
+  const [markPaidTarget, setMarkPaidTarget] = useState<PurchaseRecord | null>(null);
+  const [reverseTarget, setReverseTarget] = useState<PurchaseRecord | null>(null);
+
+  const canManual = !actorSession || canActorPerformPermission(actorSession, 'manualMarkPaid');
+  const canOpenPlans = Boolean(
+    onNavigateTab && (!actorSession || canActorAccessTab(actorSession, 'plans'))
+  );
 
   const allPlanRows = useMemo(
     () => buildAdminPlanPaymentRows(purchases, plans, users),
@@ -106,17 +157,46 @@ export function AdminPlanPayments({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl sm:text-3xl font-bold text-[#1A2E2A]">প্ল্যান পেমেন্ট</h1>
-        <button
-          type="button"
-          data-testid="plan-payments-export-csv"
-          disabled={filteredRows.length === 0}
-          onClick={handleExportCsv}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <Download className="w-4 h-4" />
-          CSV ডাউনলোড
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {canManual && (
+            <AdminActionButton
+              variant="primary"
+              icon={<Plus />}
+              data-testid="plan-manual-order-btn"
+              onClick={() => setManualOrderOpen(true)}
+            >
+              ম্যানুয়াল অর্ডার তৈরি করুন
+            </AdminActionButton>
+          )}
+          {canOpenPlans && (
+            <AdminActionButton
+              variant="secondary"
+              icon={<CreditCard />}
+              data-testid="plan-payments-go-plans-btn"
+              onClick={() => onNavigateTab?.('plans')}
+            >
+              প্ল্যানসমূহ দেখুন
+            </AdminActionButton>
+          )}
+          <AdminActionButton
+            variant="secondary"
+            icon={<Download />}
+            data-testid="plan-payments-export-csv"
+            disabled={filteredRows.length === 0}
+            disabledReason="ডাউনলোড করার মতো কোনো রেকর্ড নেই"
+            onClick={handleExportCsv}
+          >
+            CSV ডাউনলোড
+          </AdminActionButton>
+        </div>
       </div>
+
+      {/* Cross-Navigation Strip */}
+      <AdminBillingNavStrip
+        activeTab="plan_payments"
+        actorSession={actorSession}
+        onNavigateTab={onNavigateTab}
+      />
 
       {/* Revenue Band + Change-Type Breakdown */}
       <section className="space-y-4">
@@ -216,41 +296,27 @@ export function AdminPlanPayments({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#FAF6F0] border border-[#E6DDD0]">
-            {DATE_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setDateFilter(opt.id)}
-                data-testid={`plan-date-filter-${opt.id}`}
-                className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                  dateFilter === opt.id
-                    ? 'bg-[#0E6B5C] text-white'
-                    : 'text-[#5C6B66] hover:text-[#1A2E2A]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <AdminSegmentedControl<AccountingDateFilter>
+            ariaLabel="তারিখ ফিল্টার"
+            value={dateFilter}
+            onChange={setDateFilter}
+            options={DATE_OPTIONS.map((opt) => ({
+              value: opt.id,
+              label: opt.label,
+              testId: `plan-date-filter-${opt.id}`,
+            }))}
+          />
 
-          <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#FAF6F0] border border-[#E6DDD0]">
-            {STATUS_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setStatusFilter(opt.id)}
-                data-testid={`plan-status-filter-${opt.id}`}
-                className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                  statusFilter === opt.id
-                    ? 'bg-[#0E6B5C] text-white'
-                    : 'text-[#5C6B66] hover:text-[#1A2E2A]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <AdminSegmentedControl<PlanAccountingStatusFilter>
+            ariaLabel="অবস্থা ফিল্টার"
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={STATUS_OPTIONS.map((opt) => ({
+              value: opt.id,
+              label: opt.label,
+              testId: `plan-status-filter-${opt.id}`,
+            }))}
+          />
         </div>
       </section>
 
@@ -266,43 +332,94 @@ export function AdminPlanPayments({
         <section className="card-surface overflow-hidden">
           {/* Mobile Card List */}
           <div className="md:hidden divide-y divide-[#EFE9DF]">
-            {filteredRows.map((row) => (
-              <div key={row.id} className="p-4 space-y-2.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div data-no-translate="true" className="text-sm font-bold text-[#1A2E2A] truncate">
-                      {row.merchantName}
+            {filteredRows.map((row) => {
+              const markable = canManual && isPurchaseManuallyMarkable(row.purchase);
+              const reversible = canManual && isPurchaseReversible(row.purchase);
+              const amountText =
+                row.amountBdt < 0
+                  ? `-৳${formatBdtAmount(Math.abs(row.amountBdt))}`
+                  : `৳${formatBdtAmount(row.amountBdt)}`;
+
+              return (
+                <div key={row.id} className="p-4 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span data-no-translate="true" className="text-sm font-bold text-[#1A2E2A] truncate">
+                          {row.merchantName}
+                        </span>
+                        {row.isManual && (
+                          <span className="marigold-badge px-1.5 py-0.5 rounded text-[10px] font-bold">
+                            ম্যানুয়াল
+                          </span>
+                        )}
+                      </div>
+                      <div data-no-translate="true" className="text-xs text-[#5C6B66] truncate">
+                        {[row.merchantPhone, row.merchantEmail].filter(Boolean).join(' · ') || '—'}
+                      </div>
                     </div>
-                    <div data-no-translate="true" className="text-xs text-[#5C6B66] truncate">
-                      {[row.merchantPhone, row.merchantEmail].filter(Boolean).join(' · ') || '—'}
+                    <div className="text-right shrink-0 tabular-nums">
+                      <div
+                        className={`text-base font-bold ${
+                          row.amountBdt < 0 ? 'text-[#9B1C1C]' : 'text-[#1A2E2A]'
+                        }`}
+                      >
+                        {amountText}
+                      </div>
+                      <div className={`text-xs ${getStatusClass(row.statusBucket)}`}>
+                        {row.statusLabelBn}
+                      </div>
                     </div>
                   </div>
-                  <div className="text-right shrink-0 tabular-nums">
-                    <div className="text-base font-bold text-[#1A2E2A]">
-                      ৳{formatBdtAmount(row.amountBdt)}
-                    </div>
-                    <div className={`text-xs ${getStatusClass(row.statusBucket)}`}>
-                      {row.statusLabelBn}
-                    </div>
+
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#5C6B66] tabular-nums">
+                    <span data-no-translate="true" className="font-semibold text-[#1A2E2A]">
+                      {row.planName}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-semibold text-[#0E6B5C]">{row.changeLabelBn}</span>
+                    {row.paymentMethod && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{row.paymentMethod}</span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span>{row.dateMs ? formatDateTime(new Date(row.dateMs)) : '—'}</span>
                   </div>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#5C6B66] tabular-nums">
-                  <span data-no-translate="true" className="font-semibold text-[#1A2E2A]">
-                    {row.planName}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-semibold text-[#0E6B5C]">{row.changeLabelBn}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{row.dateMs ? formatDateTime(new Date(row.dateMs)) : '—'}</span>
-                </div>
+                  <div className="flex items-center justify-between gap-2 text-xs font-mono text-[#5C6B66] tabular-nums">
+                    <span className="truncate">TrxID: {row.trxId || '—'}</span>
+                    {row.reference && <span className="shrink-0">{row.reference}</span>}
+                  </div>
 
-                <div className="flex items-center justify-between gap-2 text-xs font-mono text-[#5C6B66] tabular-nums">
-                  <span className="truncate">TrxID: {row.trxId || '—'}</span>
-                  {row.reference && <span className="shrink-0">{row.reference}</span>}
+                  {(markable || reversible) && (
+                    <div className="pt-2 border-t border-[#F0EAE1] flex flex-wrap items-center gap-2">
+                      {markable && (
+                        <AdminActionButton
+                          variant="secondary"
+                          icon={<CheckCircle2 />}
+                          data-testid={`plan-mark-paid-${row.id}`}
+                          onClick={() => setMarkPaidTarget(row.purchase)}
+                        >
+                          পেইড চিহ্নিত
+                        </AdminActionButton>
+                      )}
+                      {reversible && (
+                        <AdminActionButton
+                          variant="danger"
+                          icon={<RotateCcw />}
+                          data-testid={`plan-reverse-${row.id}`}
+                          onClick={() => setReverseTarget(row.purchase)}
+                        >
+                          রিভার্স এন্ট্রি
+                        </AdminActionButton>
+                      )}
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Desktop Table */}
@@ -315,49 +432,133 @@ export function AdminPlanPayments({
                   <th className="px-4 py-3 font-semibold whitespace-nowrap">প্ল্যান</th>
                   <th className="px-4 py-3 font-semibold whitespace-nowrap">ধরন</th>
                   <th className="px-4 py-3 font-semibold text-right whitespace-nowrap">পরিমাণ</th>
-                  <th className="px-4 py-3 font-semibold whitespace-nowrap">TrxID</th>
+                  <th className="px-4 py-3 font-semibold whitespace-nowrap">TrxID / মাধ্যম</th>
                   <th className="px-4 py-3 font-semibold whitespace-nowrap">অবস্থা</th>
+                  {canManual && (
+                    <th className="px-4 py-3 font-semibold text-right whitespace-nowrap">কার্যক্রম</th>
+                  )}
                 </tr>
               </thead>
               <tbody>
-                {filteredRows.map((row) => (
-                  <tr key={row.id}>
-                    <td className="px-4 py-3.5 text-xs text-[#5C6B66] tabular-nums whitespace-nowrap">
-                      {row.dateMs ? formatDateTime(new Date(row.dateMs)) : '—'}
-                    </td>
-                    <td className="px-4 py-3.5 max-w-[230px]">
-                      <div data-no-translate="true" className="font-semibold text-[#1A2E2A] truncate">
-                        {row.merchantName}
-                      </div>
-                      <div data-no-translate="true" className="text-xs text-[#5C6B66] truncate">
-                        {[row.merchantPhone, row.merchantEmail].filter(Boolean).join(' · ') || '—'}
-                      </div>
-                    </td>
-                    <td data-no-translate="true" className="px-4 py-3.5 font-semibold text-[#1A2E2A] whitespace-nowrap">
-                      {row.planName}
-                    </td>
-                    <td className="px-4 py-3.5 text-xs font-bold text-[#0E6B5C] whitespace-nowrap">
-                      {row.changeLabelBn}
-                    </td>
-                    <td className="px-4 py-3.5 text-right font-bold text-[#1A2E2A] tabular-nums whitespace-nowrap">
-                      ৳{formatBdtAmount(row.amountBdt)}
-                    </td>
-                    <td className="px-4 py-3.5 font-mono text-xs text-[#4E5E59] whitespace-nowrap">
-                      <div>{row.trxId || '—'}</div>
-                      {row.reference && (
-                        <div className="text-[11px] text-[#7A8883]">{row.reference}</div>
+                {filteredRows.map((row) => {
+                  const markable = canManual && isPurchaseManuallyMarkable(row.purchase);
+                  const reversible = canManual && isPurchaseReversible(row.purchase);
+                  const amountText =
+                    row.amountBdt < 0
+                      ? `-৳${formatBdtAmount(Math.abs(row.amountBdt))}`
+                      : `৳${formatBdtAmount(row.amountBdt)}`;
+
+                  return (
+                    <tr key={row.id}>
+                      <td className="px-4 py-3.5 text-xs text-[#5C6B66] tabular-nums whitespace-nowrap">
+                        {row.dateMs ? formatDateTime(new Date(row.dateMs)) : '—'}
+                      </td>
+                      <td className="px-4 py-3.5 max-w-[230px]">
+                        <div className="flex items-center gap-1.5">
+                          <span data-no-translate="true" className="font-semibold text-[#1A2E2A] truncate">
+                            {row.merchantName}
+                          </span>
+                          {row.isManual && (
+                            <span className="marigold-badge px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0">
+                              ম্যানুয়াল
+                            </span>
+                          )}
+                        </div>
+                        <div data-no-translate="true" className="text-xs text-[#5C6B66] truncate">
+                          {[row.merchantPhone, row.merchantEmail].filter(Boolean).join(' · ') || '—'}
+                        </div>
+                      </td>
+                      <td data-no-translate="true" className="px-4 py-3.5 font-semibold text-[#1A2E2A] whitespace-nowrap">
+                        {row.planName}
+                      </td>
+                      <td className="px-4 py-3.5 text-xs font-bold text-[#0E6B5C] whitespace-nowrap">
+                        {row.changeLabelBn}
+                      </td>
+                      <td
+                        className={`px-4 py-3.5 text-right font-bold tabular-nums whitespace-nowrap ${
+                          row.amountBdt < 0 ? 'text-[#9B1C1C]' : 'text-[#1A2E2A]'
+                        }`}
+                      >
+                        {amountText}
+                      </td>
+                      <td className="px-4 py-3.5 font-mono text-xs text-[#4E5E59] whitespace-nowrap">
+                        <div>{row.trxId || row.paymentMethod || '—'}</div>
+                        <div className="text-[11px] text-[#7A8883]">
+                          {[row.paymentMethod && row.trxId ? row.paymentMethod : '', row.reference]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </div>
+                      </td>
+                      <td className={`px-4 py-3.5 text-xs whitespace-nowrap ${getStatusClass(row.statusBucket)}`}>
+                        {row.statusLabelBn}
+                      </td>
+                      {canManual && (
+                        <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                          {markable ? (
+                            <AdminActionButton
+                              variant="secondary"
+                              icon={<CheckCircle2 />}
+                              data-testid={`plan-mark-paid-${row.id}`}
+                              onClick={() => setMarkPaidTarget(row.purchase)}
+                            >
+                              পেইড চিহ্নিত
+                            </AdminActionButton>
+                          ) : reversible ? (
+                            <AdminActionButton
+                              variant="danger"
+                              icon={<RotateCcw />}
+                              data-testid={`plan-reverse-${row.id}`}
+                              onClick={() => setReverseTarget(row.purchase)}
+                            >
+                              রিভার্স
+                            </AdminActionButton>
+                          ) : (
+                            <span className="text-xs text-[#8E9B96]">—</span>
+                          )}
+                        </td>
                       )}
-                    </td>
-                    <td className={`px-4 py-3.5 text-xs whitespace-nowrap ${getStatusClass(row.statusBucket)}`}>
-                      {row.statusLabelBn}
-                    </td>
-                  </tr>
-                ))}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         </section>
       )}
+
+      {/* Immutable Manual Activity Log */}
+      <AdminManualActivityLog
+        paymentAudits={paymentAudits}
+        adminAudits={adminAudits}
+        categoryFilter="plan"
+      />
+
+      {/* Modals (Closed by default) */}
+      <AdminManualOrderModal
+        open={manualOrderOpen}
+        defaultCategory="plan"
+        users={users}
+        plans={plans}
+        rechargePackages={rechargePackages}
+        topUpRateBdt={topUpRateBdt}
+        tenantId={tenantId}
+        onClose={() => setManualOrderOpen(false)}
+        onShowToast={onShowToast}
+      />
+
+      <AdminManualMarkPaidModal
+        purchase={markPaidTarget}
+        users={users}
+        onClose={() => setMarkPaidTarget(null)}
+        onShowToast={onShowToast}
+      />
+
+      <AdminManualReverseModal
+        purchase={reverseTarget}
+        onClose={() => setReverseTarget(null)}
+        onShowToast={onShowToast}
+      />
     </div>
   );
 }
+

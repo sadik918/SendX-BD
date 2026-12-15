@@ -21,6 +21,7 @@ import { formatNumber } from '../../utils/smsUtils';
 import { useBrand } from '../BrandContext';
 import { useOffline } from '../OfflineContext';
 import { usePreferences } from '../PreferencesContext';
+import { AdminActionButton, AdminSwitch } from './AdminActionUI';
 
 interface AdminHealthStatusProps {
   isOwner: boolean;
@@ -105,25 +106,24 @@ export function AdminHealthStatus({ isOwner, onShowToast }: AdminHealthStatusPro
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
           {tr('সিস্টেম হেলথ ও রক্ষণাবেক্ষণ', 'System Health & Maintenance')}
         </h1>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <a
             href={buildTenantPrefixedPath('/status', tenantSlug)}
             target="_blank"
             rel="noopener noreferrer"
-            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-xs font-semibold brand-text inline-flex items-center gap-1.5"
+            className="admin-btn admin-btn-secondary"
           >
             <span>{buildTenantPrefixedPath('/status', tenantSlug)}</span>
-            <ExternalLink className="w-3.5 h-3.5" />
+            <ExternalLink className="w-4 h-4" />
           </a>
-          <button
-            type="button"
-            disabled={loading}
+          <AdminActionButton
+            variant="secondary"
+            icon={<RefreshCw />}
+            loading={loading}
             onClick={() => void loadHealth()}
-            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-xs font-semibold text-[#122622] inline-flex items-center gap-1.5 cursor-pointer"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             {tr('রিফ্রেশ', 'Refresh')}
-          </button>
+          </AdminActionButton>
         </div>
       </div>
 
@@ -314,18 +314,13 @@ export function AdminHealthStatus({ isOwner, onShowToast }: AdminHealthStatusPro
                 রক্ষণাবেক্ষণ মোড ও পাবলিক /status নিয়ন্ত্রণ
               </h2>
             </div>
-            <label className="inline-flex items-center gap-2 text-sm font-bold text-[#9B1C1C] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={maintDraft.enabled}
-                onChange={(e) =>
-                  setMaintDraft((m) => (m ? { ...m, enabled: e.target.checked } : m))
-                }
-                data-testid="maintenance-mode-toggle"
-                className="w-4 h-4 accent-[#9B1C1C]"
-              />
-              রক্ষণাবেক্ষণ মোড চালু
-            </label>
+            <AdminSwitch
+              checked={maintDraft.enabled}
+              onChange={(next) => setMaintDraft((m) => (m ? { ...m, enabled: next } : m))}
+              ariaLabel="রক্ষণাবেক্ষণ মোড চালু"
+              label="রক্ষণাবেক্ষণ মোড চালু"
+              testId="maintenance-mode-toggle"
+            />
           </div>
 
           <p className="text-xs text-[#5A6A65] leading-relaxed">
@@ -390,35 +385,27 @@ export function AdminHealthStatus({ isOwner, onShowToast }: AdminHealthStatusPro
               />
             </div>
 
-            <label className="inline-flex items-center gap-2 text-sm font-semibold text-[#122622] pt-4 cursor-pointer">
-              <input
-                type="checkbox"
+            <div className="pt-4">
+              <AdminSwitch
                 checked={maintDraft.statusPagePublished}
-                onChange={(e) =>
-                  setMaintDraft((m) =>
-                    m ? { ...m, statusPagePublished: e.target.checked } : m
-                  )
+                onChange={(next) =>
+                  setMaintDraft((m) => (m ? { ...m, statusPagePublished: next } : m))
                 }
-                className="w-4 h-4 accent-[#0E6B5C]"
+                ariaLabel="পাবলিক /status পেজ প্রকাশিত রাখুন"
+                label="পাবলিক /status পেজ প্রকাশিত রাখুন"
               />
-              পাবলিক /status পেজ প্রকাশিত রাখুন
-            </label>
+            </div>
           </div>
 
           <div className="pt-3 border-t border-[#ECE5DA] space-y-3">
-            <label className="inline-flex items-center gap-2 text-sm font-semibold text-[#122622] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={maintDraft.plannedBannerActive}
-                onChange={(e) =>
-                  setMaintDraft((m) =>
-                    m ? { ...m, plannedBannerActive: e.target.checked } : m
-                  )
-                }
-                className="w-4 h-4 accent-[#0E6B5C]"
-              />
-              আসন্ন পরিকল্পিত রক্ষণাবেক্ষণ ব্যানার দেখান
-            </label>
+            <AdminSwitch
+              checked={maintDraft.plannedBannerActive}
+              onChange={(next) =>
+                setMaintDraft((m) => (m ? { ...m, plannedBannerActive: next } : m))
+              }
+              ariaLabel="আসন্ন পরিকল্পিত রক্ষণাবেক্ষণ ব্যানার দেখান"
+              label="আসন্ন পরিকল্পিত রক্ষণাবেক্ষণ ব্যানার দেখান"
+            />
 
             {maintDraft.plannedBannerActive && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -445,14 +432,17 @@ export function AdminHealthStatus({ isOwner, onShowToast }: AdminHealthStatusPro
           </div>
 
           <div className="flex justify-end">
-            <button
+            <AdminActionButton
               type="submit"
-              disabled={savingMaint || !isOnline}
-              className="min-h-[44px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer"
+              variant="primary"
+              icon={<CheckCircle2 />}
+              loading={savingMaint}
+              loadingLabel="সংরক্ষণ হচ্ছে..."
+              disabled={!isOnline}
+              disabledReason="ইন্টারনেট সংযোগ নেই"
             >
-              <CheckCircle2 className="w-4 h-4" />
-              {savingMaint ? 'সংরক্ষণ হচ্ছে...' : 'রক্ষণাবেক্ষণ সেটিংস সংরক্ষণ করুন'}
-            </button>
+              রক্ষণাবেক্ষণ সেটিংস সংরক্ষণ করুন
+            </AdminActionButton>
           </div>
         </form>
       )}

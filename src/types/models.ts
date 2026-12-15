@@ -312,10 +312,29 @@ export interface PurchaseRecord {
     | 'payment_pending'
     | 'paid'
     | 'paid_unclaimed'
+    | 'failed'
     | 'expired'
     | 'amount_mismatch'
     | 'refunded';
-  source: 'panel' | 'recharge_link' | 'guest_checkout';
+  source: 'panel' | 'recharge_link' | 'guest_checkout' | 'manual';
+  failureReasonBn?: string | null;
+  failureCode?: string | null;
+  failureHttpStatus?: number | null;
+  attemptCount?: number | null;
+  isManual?: boolean;
+  paymentMethod?: string | null;
+  manualNote?: string | null;
+  originalAmountBdt?: number | null;
+  priceOverrideReason?: string | null;
+  idempotencyKey?: string | null;
+  isReversal?: boolean;
+  reversalOfPurchaseId?: string | null;
+  reversalOfReference?: string | null;
+  reversedById?: string | null;
+  reversedByUid?: string | null;
+  reversedByName?: string | null;
+  reversedAt?: Timestamp | null;
+  reversalReason?: string | null;
   buyerName?: string | null;
   buyerPhone?: string | null;
   buyerEmail?: string | null;
@@ -415,6 +434,12 @@ export interface PaymentAuditRecord {
   smsCount: number;
   amountBdt: number;
   reason: string;
+  action?: 'manual_order_created' | 'manual_mark_paid' | 'manual_order_reversed';
+  orderCategory?: 'plan' | 'recharge';
+  paymentMethod?: string | null;
+  trxId?: string | null;
+  note?: string | null;
+  reversalOfPurchaseId?: string | null;
   adminUid: string;
   adminName: string;
   adminEmail: string;

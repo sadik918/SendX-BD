@@ -61,6 +61,7 @@ import {
   isGatewayDeviceBlocked,
   maskSimPhoneNumber,
   mergeGatewayConnectionLogs,
+  planGatewayDeviceCleanup,
   resolveGatewayDisplayStatus,
   sanitizeGatewayConnectionLog,
   type GatewayConnectionEventType,
@@ -82,16 +83,24 @@ import {
 import { formatDateTime, formatNumber, validateBdPhone } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
+import {
+  AdminActionButton,
+  AdminActionRow,
+  AdminConfirmDialog,
+  type AdminRowActionItem,
+} from './AdminActionUI';
 
 interface AdminGatewayPhoneProps {
   adminUid: string;
   actorSession?: AdminActorSession;
   devices: GatewayDeviceRecord[];
+  rawDevices?: GatewayDeviceRecord[];
   messages?: SmsMessageRecord[];
   alerts: GatewayAlertRecord[];
   alertSettings: SimAlertSettings;
   commands: GatewayRemoteCommandRecord[];
   onRefreshDevices?: () => Promise<void> | void;
+  onCleanupGatewayDevices?: () => Promise<void>;
   onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -209,11 +218,13 @@ export function AdminGatewayPhone({
   adminUid,
   actorSession = createOwnerActorSession(),
   devices,
+  rawDevices,
   messages = [],
   alerts,
   alertSettings,
   commands,
   onRefreshDevices,
+  onCleanupGatewayDevices,
   onShowToast,
 }: AdminGatewayPhoneProps) {
   const { isOnline, getBlockedMessage } = useOffline();
@@ -236,6 +247,10 @@ export function AdminGatewayPhone({
     device: GatewayDeviceRecord;
     blocked: boolean;
   } | null>(null);
+  const [dismissAlertTarget, setDismissAlertTarget] = useState<GatewayAlertRecord | null>(null);
+  const [dismissingAlert, setDismissingAlert] = useState(false);
+  const [cleanupDialogOpen, setCleanupDialogOpen] = useState(false);
+  const [cleanupBusy, setCleanupBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
@@ -263,6 +278,14 @@ export function AdminGatewayPhone({
   const dedupedDevices = useMemo(
     () => dedupeGatewayDevices(devices, todayKey),
     [devices, todayKey]
+  );
+  const cleanupPlan = useMemo(
+    () =>
+      planGatewayDeviceCleanup(
+        rawDevices && rawDevices.length > 0 ? rawDevices : devices,
+        nowMs
+      ),
+    [rawDevices, devices, nowMs]
   );
 
   // Build effective connection log per physical phone (combines Firestore/Worker log + client offline-gap cache)
@@ -660,14 +683,29 @@ export function AdminGatewayPhone({
   };
 
   const handleDismissAlert = async (alertId: string) => {
+    setDismissingAlert(true);
     try {
       const res = await adminDismissGatewayAlertApi(alertId);
+      setDismissAlertTarget(null);
       onShowToast?.(res.message || 'সতর্কতা মুছে ফেলা হয়েছে।', 'success');
     } catch (err) {
       onShowToast?.(
         err instanceof Error ? err.message : 'সতর্কতা মুছে ফেলা যায়নি।',
         'error'
       );
+    } finally {
+      setDismissingAlert(false);
+    }
+  };
+
+  const handleConfirmCleanup = async () => {
+    if (!onCleanupGatewayDevices || cleanupBusy) return;
+    setCleanupBusy(true);
+    try {
+      await onCleanupGatewayDevices();
+      setCleanupDialogOpen(false);
+    } finally {
+      setCleanupBusy(false);
     }
   };
 
@@ -704,17 +742,28 @@ export function AdminGatewayPhone({
       {/* Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">গেটওয়ে ফোন</h1>
-        {canPairDisconnect && (
-          <button
-            type="button"
-            data-testid="add-gateway-phone-btn"
-            onClick={() => void handleGeneratePairingCode()}
-            className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            ফোন যোগ করুন
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {actorSession.isOwner && onCleanupGatewayDevices && cleanupPlan.removableCount > 0 && (
+            <AdminActionButton
+              variant="warning"
+              icon={<Trash2 />}
+              data-testid="gateway-page-cleanup-btn"
+              onClick={() => setCleanupDialogOpen(true)}
+            >
+              পুরনো ফোনের ডেটা পরিষ্কার করুন ({formatNumber(cleanupPlan.removableCount)})
+            </AdminActionButton>
+          )}
+          {canPairDisconnect && (
+            <AdminActionButton
+              variant="primary"
+              icon={<Plus />}
+              data-testid="add-gateway-phone-btn"
+              onClick={() => void handleGeneratePairingCode()}
+            >
+              ফোন যোগ করুন
+            </AdminActionButton>
+          )}
+        </div>
       </div>
 
       {/* Low-Bundle / Hard-Stop Warning Banner */}
@@ -1038,71 +1087,81 @@ export function AdminGatewayPhone({
 
                           {/* Tidy Action Buttons */}
                           {(canRemoteControl || canPairDisconnect) && (
-                            <div className="flex flex-wrap items-center gap-2 shrink-0">
-                              {canRemoteControl && (
-                                <button
-                                  type="button"
-                                  data-testid={`gateway-pause-toggle-${device.deviceId}`}
-                                  disabled={isBusy}
-                                  onClick={() => void handleTogglePause(device)}
-                                  className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
-                                    isPausedOrDisconnected
-                                      ? 'brand-bg text-white hover:opacity-95'
-                                      : 'border border-[#E9A426] bg-[#FFFDF7] text-[#8A5A00] hover:bg-[#FEF7E6]'
-                                  }`}
-                                >
-                                  {isPausedOrDisconnected ? (
-                                    <>
-                                      <Play className="w-4 h-4" />
-                                      {isBusy ? 'চালু হচ্ছে...' : 'আবার চালু করুন'}
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Pause className="w-4 h-4" />
-                                      {isBusy ? 'বন্ধ হচ্ছে...' : 'সাময়িক বন্ধ করুন'}
-                                    </>
-                                  )}
-                                </button>
-                              )}
-
-                              {canRemoteControl && !isDisconnected && (
-                                <button
-                                  type="button"
-                                  data-testid={`gateway-test-conn-${device.deviceId}`}
-                                  disabled={busyRemoteKey !== null || isBusy}
-                                  onClick={() => void handleSendRemoteCommand(device, 'sync_now')}
-                                  className="btn-secondary-teal min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
-                                >
-                                  <RefreshCw className="w-4 h-4" />
-                                  সংযোগ পরীক্ষা
-                                </button>
-                              )}
-
-                              {canPairDisconnect && !isDisconnected && (
-                                <button
-                                  type="button"
-                                  data-testid={`gateway-disconnect-btn-${device.deviceId}`}
-                                  disabled={isBusy}
-                                  onClick={() => setDisconnectTarget(device)}
-                                  className="min-h-[42px] px-3 py-2 rounded-xl text-sm font-semibold text-[#9B1C1C] hover:bg-[#FDF2F2] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
-                                >
-                                  <Unplug className="w-4 h-4" />
-                                  স্থায়ীভাবে বিচ্ছিন্ন করুন
-                                </button>
-                              )}
-
-                              {canPairDisconnect && (
-                                <button
-                                  type="button"
-                                  data-testid={`gateway-block-btn-${device.deviceId}`}
-                                  disabled={isBusy}
-                                  onClick={() => setBlockTarget({ device, blocked: true })}
-                                  className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#F0C8C8] bg-[#FDF2F2] text-sm font-semibold text-[#9B1C1C] hover:bg-[#FBE2E2] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
-                                >
-                                  <Ban className="w-4 h-4" />
-                                  ব্লক করুন
-                                </button>
-                              )}
+                            <div className="shrink-0">
+                              {(() => {
+                                const deviceActions: AdminRowActionItem[] = [
+                                  ...(canRemoteControl
+                                    ? [
+                                        {
+                                          key: 'pause-toggle',
+                                          label: isPausedOrDisconnected
+                                            ? isBusy
+                                              ? 'চালু হচ্ছে...'
+                                              : 'আবার চালু করুন'
+                                            : isBusy
+                                              ? 'বন্ধ হচ্ছে...'
+                                              : 'সাময়িক বন্ধ করুন',
+                                          icon: isPausedOrDisconnected ? <Play /> : <Pause />,
+                                          variant: (isPausedOrDisconnected
+                                            ? 'primary'
+                                            : 'warning') as 'primary' | 'warning',
+                                          loading: isBusy,
+                                          disabled: isBusy,
+                                          testId: `gateway-pause-toggle-${device.deviceId}`,
+                                          onClick: () => void handleTogglePause(device),
+                                        },
+                                      ]
+                                    : []),
+                                  ...(canRemoteControl && !isDisconnected
+                                    ? [
+                                        {
+                                          key: 'test-conn',
+                                          label: 'সংযোগ পরীক্ষা',
+                                          icon: <RefreshCw />,
+                                          variant: 'secondary' as const,
+                                          disabled: busyRemoteKey !== null || isBusy,
+                                          loading: busyRemoteKey === `${device.uid}:sync_now`,
+                                          testId: `gateway-test-conn-${device.deviceId}`,
+                                          onClick: () =>
+                                            void handleSendRemoteCommand(device, 'sync_now'),
+                                        },
+                                      ]
+                                    : []),
+                                  ...(canPairDisconnect && !isDisconnected
+                                    ? [
+                                        {
+                                          key: 'disconnect',
+                                          label: 'স্থায়ীভাবে বিচ্ছিন্ন করুন',
+                                          icon: <Unplug />,
+                                          variant: 'danger' as const,
+                                          disabled: isBusy,
+                                          testId: `gateway-disconnect-btn-${device.deviceId}`,
+                                          onClick: () => setDisconnectTarget(device),
+                                        },
+                                      ]
+                                    : []),
+                                  ...(canPairDisconnect
+                                    ? [
+                                        {
+                                          key: 'block',
+                                          label: 'ব্লক করুন',
+                                          icon: <Ban />,
+                                          variant: 'danger' as const,
+                                          disabled: isBusy,
+                                          testId: `gateway-block-btn-${device.deviceId}`,
+                                          onClick: () => setBlockTarget({ device, blocked: true }),
+                                        },
+                                      ]
+                                    : []),
+                                ];
+                                return (
+                                  <AdminActionRow
+                                    actions={deviceActions}
+                                    maxVisible={3}
+                                    align="end"
+                                  />
+                                );
+                              })()}
                             </div>
                           )}
                         </div>
@@ -1245,30 +1304,29 @@ export function AdminGatewayPhone({
                             </div>
                             {canRemoteControl ? (
                               <div className="flex flex-wrap gap-2.5">
-                                <button
-                                  type="button"
+                                <AdminActionButton
+                                  variant="secondary"
+                                  icon={<RefreshCw />}
+                                  loading={busyRemoteKey === `${device.uid}:sync_now`}
+                                  disabled={busyRemoteKey !== null}
                                   data-testid={`remote-sync-${device.deviceId}`}
-                                  disabled={busyRemoteKey !== null}
                                   onClick={() => void handleSendRemoteCommand(device, 'sync_now')}
-                                  className="btn-secondary-teal min-h-[42px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
                                 >
-                                  <RefreshCw className="w-4 h-4" />
                                   এখনই সিঙ্ক করুন
-                                </button>
-                                <button
-                                  type="button"
-                                  data-testid={`remote-test-sms-${device.deviceId}`}
+                                </AdminActionButton>
+                                <AdminActionButton
+                                  variant="secondary"
+                                  icon={<Send />}
                                   disabled={busyRemoteKey !== null}
+                                  data-testid={`remote-test-sms-${device.deviceId}`}
                                   onClick={() => {
                                     setTestSmsTarget({ device });
                                     setTestSmsPhone('');
                                     setTestSmsError(null);
                                   }}
-                                  className="min-h-[42px] px-4 py-2 rounded-xl brand-soft-bg hover:opacity-90 text-xs sm:text-sm font-semibold brand-text inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
                                 >
-                                  <Send className="w-4 h-4" />
                                   টেস্ট SMS পাঠান
-                                </button>
+                                </AdminActionButton>
                               </div>
                             ) : (
                               <p className="text-xs text-[#6B7A75]">
@@ -1320,15 +1378,14 @@ export function AdminGatewayPhone({
                                             {getRemoteCommandStatusLabelBn(effectiveStatus)}
                                           </span>
                                           {effectiveStatus === 'timed_out' && canRemoteControl && (
-                                            <button
-                                              type="button"
+                                            <AdminActionButton
+                                              variant="secondary"
+                                              icon={<RotateCcw />}
                                               disabled={busyRemoteKey !== null}
                                               onClick={() => void handleResendCommand(device, cmd)}
-                                              className="btn-secondary-teal min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-60"
                                             >
-                                              <RotateCcw className="w-3 h-3" />
                                               পুনরায় পাঠান
-                                            </button>
+                                            </AdminActionButton>
                                           )}
                                         </div>
                                       </div>
@@ -1496,16 +1553,16 @@ export function AdminGatewayPhone({
                             </div>
                           </div>
                           {canPairDisconnect && (
-                            <button
-                              type="button"
+                            <AdminActionButton
+                              variant="secondary"
+                              icon={<ShieldCheck />}
+                              loading={isBusy}
+                              loadingLabel="আনব্লক হচ্ছে..."
                               data-testid={`gateway-unblock-btn-${dev.deviceId}`}
-                              disabled={isBusy}
                               onClick={() => setBlockTarget({ device: dev, blocked: false })}
-                              className="min-h-[40px] px-4 py-2 rounded-xl border border-[#0E6B5C] bg-white text-sm font-semibold text-[#0E6B5C] hover:bg-[#E6F4F1] inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
                             >
-                              <ShieldCheck className="w-4 h-4" />
-                              {isBusy ? 'আনব্লক হচ্ছে...' : 'আনব্লক করুন'}
-                            </button>
+                              আনব্লক করুন
+                            </AdminActionButton>
                           )}
                         </div>
 
@@ -1577,14 +1634,14 @@ export function AdminGatewayPhone({
                     {formatDateTime(alert.createdAt)}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleDismissAlert(alert.id)}
+                <AdminActionButton
+                  variant="danger"
+                  iconOnly
+                  icon={<Trash2 />}
                   aria-label="সতর্কতা মুছুন"
-                  className="min-h-[36px] min-w-[36px] rounded-lg text-[#6B7A75] hover:text-[#9B1C1C] hover:bg-[#FDF2F2] flex items-center justify-center shrink-0 cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                  title="সতর্কতা মুছুন"
+                  onClick={() => setDismissAlertTarget(alert)}
+                />
               </div>
             ))}
           </div>
@@ -1625,23 +1682,18 @@ export function AdminGatewayPhone({
                   {pairError.guidanceBn}
                 </p>
               </div>
-              <div className="flex gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setPairModalOpen(false)}
-                  className="min-h-[44px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
-                >
+              <div className="flex flex-wrap justify-end gap-2.5 pt-2 border-t border-[#ECE5DA]">
+                <AdminActionButton variant="quiet" onClick={() => setPairModalOpen(false)}>
                   বন্ধ করুন
-                </button>
-                <button
-                  type="button"
+                </AdminActionButton>
+                <AdminActionButton
+                  variant="primary"
+                  icon={<RefreshCw />}
                   data-testid="retry-pairing-code-btn"
                   onClick={() => void handleGeneratePairingCode()}
-                  className="flex-1 min-h-[44px] rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <RefreshCw className="w-4 h-4" />
                   আবার চেষ্টা করুন
-                </button>
+                </AdminActionButton>
               </div>
             </div>
           ) : pairingData ? (
@@ -1700,18 +1752,13 @@ export function AdminGatewayPhone({
                       {pairingData.serverUrl}
                     </div>
                   </div>
-                  <button
-                    type="button"
+                  <AdminActionButton
+                    variant="secondary"
+                    icon={copiedServerUrl ? <Check /> : <Copy />}
                     onClick={() => void handleCopyServerUrl()}
-                    className="min-h-[34px] px-2.5 rounded-lg border border-[#D8D1C5] bg-white text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1 shrink-0 cursor-pointer"
                   >
-                    {copiedServerUrl ? (
-                      <Check className="w-3.5 h-3.5 text-[#0E6B5C]" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
                     {copiedServerUrl ? 'কপি হয়েছে' : 'URL কপি'}
-                  </button>
+                  </AdminActionButton>
                 </div>
               )}
 
@@ -1732,36 +1779,33 @@ export function AdminGatewayPhone({
                 এই কোডটি ১০ মিনিট কার্যকর এবং শুধুমাত্র একবার ব্যবহার করা যাবে। নতুন কোড তৈরি করলে আগের কোড স্বয়ংক্রিয়ভাবে বাতিল হয়ে যাবে।
               </p>
 
-              <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                {!isCodeExpired && (
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyCode()}
-                    className="flex-1 min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    {copiedCode ? <Check className="w-4 h-4 text-[#0E6B5C]" /> : <Copy className="w-4 h-4" />}
-                    {copiedCode ? 'কপি হয়েছে' : 'কোড কপি করুন'}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  data-testid="regenerate-pairing-code-btn"
-                  onClick={() => void handleGeneratePairingCode()}
-                  className="flex-1 min-h-[44px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <RefreshCw className="w-4 h-4" />
-                  {isCodeExpired ? 'নতুন কোড তৈরি করুন' : 'কোড পুনরায় তৈরি করুন'}
-                </button>
-
-                <button
-                  type="button"
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+                <AdminActionButton
+                  variant="quiet"
                   data-testid="close-pairing-modal-btn"
                   onClick={() => setPairModalOpen(false)}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] hover:bg-[#FAF6F0] cursor-pointer"
                 >
                   বন্ধ করুন
-                </button>
+                </AdminActionButton>
+
+                {!isCodeExpired && (
+                  <AdminActionButton
+                    variant="secondary"
+                    icon={copiedCode ? <Check /> : <Copy />}
+                    onClick={() => void handleCopyCode()}
+                  >
+                    {copiedCode ? 'কপি হয়েছে' : 'কোড কপি করুন'}
+                  </AdminActionButton>
+                )}
+
+                <AdminActionButton
+                  variant="primary"
+                  icon={<RefreshCw />}
+                  data-testid="regenerate-pairing-code-btn"
+                  onClick={() => void handleGeneratePairingCode()}
+                >
+                  {isCodeExpired ? 'নতুন কোড তৈরি করুন' : 'কোড পুনরায় তৈরি করুন'}
+                </AdminActionButton>
               </div>
             </div>
           ) : null}
@@ -1814,116 +1858,132 @@ export function AdminGatewayPhone({
               </div>
             )}
 
-            <div className="flex justify-end gap-2.5 pt-1">
-              <button
-                type="button"
+            <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+              <AdminActionButton
+                variant="quiet"
                 disabled={testSmsSubmitting}
                 onClick={() => setTestSmsTarget(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
+                variant="primary"
+                icon={<Send />}
+                loading={testSmsSubmitting}
+                loadingLabel="পাঠানো হচ্ছে..."
                 data-testid="remote-test-sms-submit"
-                disabled={testSmsSubmitting}
-                className="min-h-[44px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
               >
-                <Send className="w-4 h-4" />
-                {testSmsSubmitting ? 'পাঠানো হচ্ছে...' : 'কমান্ড পাঠান'}
-              </button>
+                কমান্ড পাঠান
+              </AdminActionButton>
             </div>
           </form>
         )}
       </Modal>
 
-      {/* Permanent Disconnect Confirmation Modal */}
-      <Modal
+      {/* Permanent Disconnect Confirmation Dialog */}
+      <AdminConfirmDialog
         open={disconnectTarget !== null}
         title="ফোন স্থায়ীভাবে বিচ্ছিন্ন করবেন?"
-        onClose={() => !busyDeviceId && setDisconnectTarget(null)}
-      >
-        {disconnectTarget && (
-          <div className="space-y-4">
-            <p className="text-sm text-[#3B4B46] leading-relaxed">
+        tone="danger"
+        loading={busyDeviceId !== null}
+        loadingLabel="বিচ্ছিন্ন হচ্ছে..."
+        confirmLabel="স্থায়ীভাবে বিচ্ছিন্ন করুন"
+        confirmTestId="confirm-disconnect-btn"
+        onClose={() => setDisconnectTarget(null)}
+        onConfirm={() => void handleConfirmDisconnect()}
+        description={
+          disconnectTarget ? (
+            <p>
               <strong>{disconnectTarget.deviceName}</strong>-কে স্থায়ীভাবে বিচ্ছিন্ন করলে এই ফোনের সংযোগ বন্ধ হয়ে যাবে এবং পুনরায় যুক্ত করতে নতুন QR কোড স্ক্যান করতে হবে।
             </p>
-            <p className="text-xs text-[#6B4A0D] bg-[#FEF7E6] border border-[#F2D28B] rounded-xl px-3.5 py-2.5 leading-relaxed">
-              শুধুমাত্র সাময়িকভাবে SMS পাঠানো বন্ধ রাখতে চাইলে &ldquo;সাময়িক বন্ধ করুন&rdquo; ব্যবহার করুন — তাহলে পরে নতুন QR ছাড়াই আবার চালু করা যাবে।
-            </p>
-            <div className="flex justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                disabled={busyDeviceId !== null}
-                onClick={() => setDisconnectTarget(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
-              >
-                <X className="w-4 h-4 inline mr-1" />
-                বাতিল
-              </button>
-              <button
-                type="button"
-                disabled={busyDeviceId !== null}
-                data-testid="confirm-disconnect-btn"
-                onClick={() => void handleConfirmDisconnect()}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#9B1C1C] text-white text-sm font-semibold hover:bg-[#7F1616] disabled:opacity-60 cursor-pointer"
-              >
-                {busyDeviceId ? 'বিচ্ছিন্ন হচ্ছে...' : 'স্থায়ীভাবে বিচ্ছিন্ন করুন'}
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+          ) : null
+        }
+      >
+        <p className="text-xs text-[#6B4A0D] bg-[#FEF7E6] border border-[#F2D28B] rounded-xl px-3.5 py-2.5 leading-relaxed">
+          শুধুমাত্র সাময়িকভাবে SMS পাঠানো বন্ধ রাখতে চাইলে &ldquo;সাময়িক বন্ধ করুন&rdquo; ব্যবহার করুন — তাহলে পরে নতুন QR ছাড়াই আবার চালু করা যাবে।
+        </p>
+      </AdminConfirmDialog>
 
-      {/* Block / Unblock Confirmation Modal */}
-      <Modal
+      {/* Block / Unblock Confirmation Dialog */}
+      <AdminConfirmDialog
         open={blockTarget !== null}
         title={blockTarget?.blocked ? 'গেটওয়ে ফোন ব্লক করবেন?' : 'গেটওয়ে ফোন আনব্লক করবেন?'}
-        onClose={() => !busyDeviceId && setBlockTarget(null)}
-      >
-        {blockTarget && (
-          <div className="space-y-4">
-            {blockTarget.blocked ? (
-              <p className="text-sm text-[#3B4B46] leading-relaxed">
+        tone={blockTarget?.blocked ? 'danger' : 'primary'}
+        loading={busyDeviceId !== null}
+        loadingLabel={blockTarget?.blocked ? 'ব্লক হচ্ছে...' : 'আনব্লক হচ্ছে...'}
+        confirmLabel={blockTarget?.blocked ? 'ব্লক করুন' : 'আনব্লক করুন'}
+        confirmTestId="confirm-block-toggle-btn"
+        onClose={() => setBlockTarget(null)}
+        onConfirm={() => void handleConfirmBlockToggle()}
+        description={
+          blockTarget ? (
+            blockTarget.blocked ? (
+              <p>
                 <strong>{blockTarget.device.deviceName}</strong> — ব্লক করলে এই ফোন আর সংযোগ করতে পারবে না, আনব্লক না করা পর্যন্ত।
               </p>
             ) : (
-              <p className="text-sm text-[#3B4B46] leading-relaxed">
+              <p>
                 <strong>{blockTarget.device.deviceName}</strong>-কে আনব্লক করলে ফোনটি আবার নতুন QR কোড স্ক্যান করে যুক্ত হতে পারবে।
               </p>
+            )
+          ) : null
+        }
+      />
+
+      {/* Dismiss Alert Confirmation Dialog */}
+      <AdminConfirmDialog
+        open={dismissAlertTarget !== null}
+        title="বান্ডেল সতর্কতা মুছবেন?"
+        tone="danger"
+        loading={dismissingAlert}
+        loadingLabel="মুছে ফেলা হচ্ছে..."
+        confirmLabel="মুছে ফেলুন"
+        onClose={() => setDismissAlertTarget(null)}
+        onConfirm={() => dismissAlertTarget && void handleDismissAlert(dismissAlertTarget.id)}
+        description={
+          dismissAlertTarget ? (
+            <p>
+              <strong>{dismissAlertTarget.messageBn}</strong> — এই সতর্কতা লগ তালিকা থেকে স্থায়ীভাবে মুছে যাবে।
+            </p>
+          ) : null
+        }
+      />
+
+      {/* Old Excess Gateway Phone Data Cleanup Confirmation Dialog */}
+      <AdminConfirmDialog
+        open={cleanupDialogOpen}
+        title="পুরনো ফোনের ডেটা পরিষ্কার করুন"
+        tone="danger"
+        loading={cleanupBusy}
+        loadingLabel="পরিষ্কার হচ্ছে..."
+        confirmLabel="হ্যাঁ, পরিষ্কার করুন"
+        confirmTestId="confirm-gateway-page-cleanup-btn"
+        onClose={() => setCleanupDialogOpen(false)}
+        onConfirm={() => void handleConfirmCleanup()}
+        description={
+          <div className="space-y-2.5">
+            <p>
+              মোট{' '}
+              <strong className="tabular-nums">
+                {formatNumber(cleanupPlan.removableCount)}টি
+              </strong>{' '}
+              পুরনো ও ডুপ্লিকেট গেটওয়ে ফোনের রেকর্ড স্থায়ীভাবে মুছে ফেলা হবে।
+            </p>
+            {cleanupPlan.keepDevices.length > 0 && (
+              <p className="text-xs text-[#4E5E59]">
+                রাখা হবে ({formatNumber(cleanupPlan.keepDevices.length)}টি আসল ফোন):{' '}
+                <strong data-no-translate="true" className="text-[#122622]">
+                  {cleanupPlan.keepDevices.map((d) => d.model || d.deviceName).join(', ')}
+                </strong>
+              </p>
             )}
-            <div className="flex justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                disabled={busyDeviceId !== null}
-                onClick={() => setBlockTarget(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
-              >
-                বাতিল
-              </button>
-              <button
-                type="button"
-                disabled={busyDeviceId !== null}
-                data-testid="confirm-block-toggle-btn"
-                onClick={() => void handleConfirmBlockToggle()}
-                className={`min-h-[44px] px-5 py-2 rounded-xl text-white text-sm font-semibold disabled:opacity-60 cursor-pointer ${
-                  blockTarget.blocked
-                    ? 'bg-[#9B1C1C] hover:bg-[#7F1616]'
-                    : 'brand-bg hover:opacity-95'
-                }`}
-              >
-                {busyDeviceId
-                  ? blockTarget.blocked
-                    ? 'ব্লক হচ্ছে...'
-                    : 'আনব্লক হচ্ছে...'
-                  : blockTarget.blocked
-                    ? 'ব্লক করুন'
-                    : 'আনব্লক করুন'}
-              </button>
-            </div>
+            <p className="text-xs text-[#4E5E59]">
+              বর্তমানে সংযুক্ত ফোন, SMS ইতিহাস, পেমেন্ট ও গ্রাহকের কোনো ডেটা মুছে ফেলা হবে না।
+            </p>
           </div>
-        )}
-      </Modal>
+        }
+      />
     </div>
   );
 }

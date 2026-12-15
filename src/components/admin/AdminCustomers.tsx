@@ -53,6 +53,12 @@ import {
 import { formatDateOnly, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
+import {
+  AdminActionButton,
+  AdminActionRow,
+  AdminSegmentedControl,
+  type AdminRowActionItem,
+} from './AdminActionUI';
 import { Customer360Drawer } from './Customer360Drawer';
 
 interface AdminCustomersProps {
@@ -576,19 +582,18 @@ export function AdminCustomers({
 
           <div className="lg:col-span-1 flex justify-end">
             {hasActiveFilters && (
-              <button
-                type="button"
+              <AdminActionButton
+                variant="quiet"
+                icon={<X />}
                 onClick={() => {
                   setSearchQuery('');
                   setPlanFilter('all');
                   setStatusFilter('all');
                 }}
                 aria-label="ফিল্টার রিসেট করুন"
-                className="btn-secondary-teal min-h-[42px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1"
               >
-                <X className="w-3.5 h-3.5" />
-                মুছুন
-              </button>
+                রিসেট
+              </AdminActionButton>
             )}
           </div>
         </div>
@@ -721,83 +726,97 @@ export function AdminCustomers({
                         </span>
                       </td>
                       <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
-                        <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => void openCustomerDetails(cust)}
-                            aria-label={`${cust.name} ৩৬০° বিস্তারিত দেখুন`}
-                            className="btn-secondary-teal min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            ৩৬০° দেখুন
-                          </button>
-                          {canManageAbuse && (
-                            <button
-                              type="button"
-                              onClick={() => openLimitModal(cust)}
-                              aria-label={`${cust.name} সীমা ও অবস্থা`}
-                              className="btn-secondary-teal min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
-                            >
-                              <Sliders className="w-3.5 h-3.5" />
-                              সীমা
-                            </button>
-                          )}
-                          {canAdjustBalance && (
-                            <button
-                              type="button"
-                              onClick={() => openAdjustModal(cust)}
-                              aria-label={`${cust.name} ব্যালেন্স সমন্বয়`}
-                              className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#EEF6F4] text-xs font-semibold text-[#0E6B5C] inline-flex items-center gap-1 hover:bg-[#DDF0EB] whitespace-nowrap cursor-pointer"
-                            >
-                              <PlusCircle className="w-3.5 h-3.5" />
-                              ব্যালেন্স
-                            </button>
-                          )}
-                          {actorSession.isOwner && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openDevControlModal(
-                                    cust,
-                                    'sandbox',
-                                    !devSum?.sandboxDisabledByAdmin
-                                  )
-                                }
-                                className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#8A5A00] inline-flex items-center gap-1 hover:bg-[#FFF8EB] whitespace-nowrap cursor-pointer"
-                              >
-                                <FlaskConical className="w-3.5 h-3.5" />
-                                {devSum?.sandboxDisabledByAdmin ? 'স্যান্ডবক্স চালু' : 'স্যান্ডবক্স বন্ধ'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openDevControlModal(cust, 'webhook', !devSum?.webhooksPaused)
-                                }
-                                className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#3B4B46] inline-flex items-center gap-1 hover:bg-[#FAF6F0] whitespace-nowrap cursor-pointer"
-                              >
-                                <Webhook className="w-3.5 h-3.5" />
-                                {devSum?.webhooksPaused ? 'Webhook চালু' : 'Webhook স্থগিত'}
-                              </button>
-                            </>
-                          )}
-                          {canToggleStatus && (
-                            <button
-                              type="button"
-                              disabled={togglingUid === cust.uid}
-                              onClick={() => void handleToggleActiveClick(cust)}
-                              aria-label={cust.isActive ? `${cust.name} নিষ্ক্রিয় করুন` : `${cust.name} সক্রিয় করুন`}
-                              className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                                cust.isActive
-                                  ? 'text-[#9B1C1C] hover:bg-[#FDF2F2]'
-                                  : 'text-[#0E6B5C] hover:bg-[#EEF6F4]'
-                              }`}
-                            >
-                              <Power className="w-3.5 h-3.5" />
-                              {cust.isActive ? 'নিষ্ক্রিয়' : 'সক্রিয়'}
-                            </button>
-                          )}
-                        </div>
+                        {(() => {
+                          const rowActions: AdminRowActionItem[] = [
+                            {
+                              key: 'view-360',
+                              label: '৩৬০° দেখুন',
+                              icon: <Eye />,
+                              variant: 'secondary',
+                              ariaLabel: `${cust.name} ৩৬০° বিস্তারিত দেখুন`,
+                              onClick: () => void openCustomerDetails(cust),
+                            },
+                            ...(canAdjustBalance
+                              ? [
+                                  {
+                                    key: 'balance',
+                                    label: 'ব্যালেন্স',
+                                    icon: <PlusCircle />,
+                                    variant: 'secondary' as const,
+                                    ariaLabel: `${cust.name} ব্যালেন্স সমন্বয়`,
+                                    onClick: () => openAdjustModal(cust),
+                                  },
+                                ]
+                              : []),
+                            ...(canManageAbuse
+                              ? [
+                                  {
+                                    key: 'limits',
+                                    label: 'সীমা',
+                                    icon: <Sliders />,
+                                    variant: 'secondary' as const,
+                                    ariaLabel: `${cust.name} সীমা ও অবস্থা`,
+                                    onClick: () => openLimitModal(cust),
+                                  },
+                                ]
+                              : []),
+                            ...(actorSession.isOwner
+                              ? [
+                                  {
+                                    key: 'sandbox',
+                                    label: devSum?.sandboxDisabledByAdmin
+                                      ? 'স্যান্ডবক্স চালু'
+                                      : 'স্যান্ডবক্স বন্ধ',
+                                    icon: <FlaskConical />,
+                                    variant: (devSum?.sandboxDisabledByAdmin
+                                      ? 'secondary'
+                                      : 'warning') as 'secondary' | 'warning',
+                                    onClick: () =>
+                                      openDevControlModal(
+                                        cust,
+                                        'sandbox',
+                                        !devSum?.sandboxDisabledByAdmin
+                                      ),
+                                  },
+                                  {
+                                    key: 'webhook',
+                                    label: devSum?.webhooksPaused
+                                      ? 'Webhook চালু'
+                                      : 'Webhook স্থগিত',
+                                    icon: <Webhook />,
+                                    variant: (devSum?.webhooksPaused
+                                      ? 'secondary'
+                                      : 'warning') as 'secondary' | 'warning',
+                                    onClick: () =>
+                                      openDevControlModal(
+                                        cust,
+                                        'webhook',
+                                        !devSum?.webhooksPaused
+                                      ),
+                                  },
+                                ]
+                              : []),
+                            ...(canToggleStatus
+                              ? [
+                                  {
+                                    key: 'toggle-status',
+                                    label: cust.isActive ? 'নিষ্ক্রিয়' : 'সক্রিয়',
+                                    icon: <Power />,
+                                    variant: (cust.isActive ? 'danger' : 'secondary') as
+                                      | 'danger'
+                                      | 'secondary',
+                                    loading: togglingUid === cust.uid,
+                                    disabled: togglingUid === cust.uid,
+                                    ariaLabel: cust.isActive
+                                      ? `${cust.name} নিষ্ক্রিয় করুন`
+                                      : `${cust.name} সক্রিয় করুন`,
+                                    onClick: () => void handleToggleActiveClick(cust),
+                                  },
+                                ]
+                              : []),
+                          ];
+                          return <AdminActionRow actions={rowActions} maxVisible={3} align="end" />;
+                        })()}
                       </td>
                     </tr>
                   );
@@ -817,24 +836,26 @@ export function AdminCustomers({
                 {formatNumber(paginated.totalPages)} (মোট {formatNumber(paginated.totalFiltered)} জন)
               </span>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="secondary"
+                  icon={<ChevronLeft />}
                   disabled={paginated.currentPage <= 1}
+                  disabledReason="আপনি প্রথম পাতায় আছেন"
                   onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  className="btn-secondary-teal min-h-[36px] px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                 >
-                  <ChevronLeft className="w-3.5 h-3.5" />
                   আগের পাতা
-                </button>
-                <button
-                  type="button"
+                </AdminActionButton>
+                <AdminActionButton
+                  variant="secondary"
                   disabled={paginated.currentPage >= paginated.totalPages}
+                  disabledReason="এটি শেষ পাতা"
                   onClick={() => setPage((p) => Math.min(paginated.totalPages, p + 1))}
-                  className="btn-secondary-teal min-h-[36px] px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                 >
-                  পরের পাতা
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
+                  <span className="inline-flex items-center gap-1">
+                    পরের পাতা
+                    <ChevronRight className="w-4 h-4" />
+                  </span>
+                </AdminActionButton>
               </div>
             </div>
           )}
@@ -878,30 +899,16 @@ export function AdminCustomers({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#FAF6F0] border border-[#E8E2D9]">
-              <button
-                type="button"
-                onClick={() => setAdjustType('credit')}
-                className={`min-h-[40px] rounded-lg text-sm font-semibold cursor-pointer ${
-                  adjustType === 'credit'
-                    ? 'bg-white text-[#0E6B5C] shadow-xs'
-                    : 'text-[#5A6A65]'
-                }`}
-              >
-                ক্রেডিট (+ যোগ)
-              </button>
-              <button
-                type="button"
-                onClick={() => setAdjustType('debit')}
-                className={`min-h-[40px] rounded-lg text-sm font-semibold cursor-pointer ${
-                  adjustType === 'debit'
-                    ? 'bg-white text-[#9B1C1C] shadow-xs'
-                    : 'text-[#5A6A65]'
-                }`}
-              >
-                ডেবিট (- বিয়োগ)
-              </button>
-            </div>
+            <AdminSegmentedControl
+              ariaLabel="লেনদেনের ধরন"
+              value={adjustType}
+              onChange={setAdjustType}
+              className="w-full"
+              options={[
+                { value: 'credit', label: 'ক্রেডিট (+ যোগ)' },
+                { value: 'debit', label: 'ডেবিট (- বিয়োগ)' },
+              ]}
+            />
 
             <div className="space-y-1.5">
               <label htmlFor="adjust-amount" className="block text-sm font-medium text-[#2A3A35]">
@@ -961,22 +968,22 @@ export function AdminCustomers({
               </div>
             )}
 
-            <div className="flex justify-end gap-2.5 pt-2">
-              <button
-                type="button"
+            <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+              <AdminActionButton
+                variant="quiet"
                 disabled={adjustSaving}
                 onClick={() => setAdjustTarget(null)}
-                className="btn-secondary-teal min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={adjustSaving}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+                variant="primary"
+                loading={adjustSaving}
+                loadingLabel="সংরক্ষণ হচ্ছে..."
               >
-                {adjustSaving ? 'সংরক্ষণ হচ্ছে...' : 'সমন্বয় নিশ্চিত করুন'}
-              </button>
+                সমন্বয় নিশ্চিত করুন
+              </AdminActionButton>
             </div>
           </form>
         )}
@@ -1120,22 +1127,22 @@ export function AdminCustomers({
               </div>
             )}
 
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
+            <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+              <AdminActionButton
+                variant="quiet"
                 disabled={limitSaving}
                 onClick={() => setLimitTarget(null)}
-                className="min-h-[42px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={limitSaving}
-                className="min-h-[42px] px-5 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                variant="primary"
+                loading={limitSaving}
+                loadingLabel="সংরক্ষণ হচ্ছে..."
               >
-                {limitSaving ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ করুন'}
-              </button>
+                সংরক্ষণ করুন
+              </AdminActionButton>
             </div>
           </form>
         )}
@@ -1172,22 +1179,22 @@ export function AdminCustomers({
                 {deactivateError}
               </div>
             )}
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
+            <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+              <AdminActionButton
+                variant="quiet"
                 disabled={Boolean(togglingUid)}
                 onClick={() => setDeactivateTarget(null)}
-                className="min-h-[42px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={Boolean(togglingUid)}
-                className="min-h-[42px] px-5 rounded-xl bg-[#9B1C1C] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                variant="dangerSolid"
+                loading={Boolean(togglingUid)}
+                loadingLabel="প্রক্রিয়াধীন..."
               >
-                {togglingUid ? 'প্রক্রিয়াধীন...' : 'নিষ্ক্রিয় নিশ্চিত করুন'}
-              </button>
+                নিষ্ক্রিয় নিশ্চিত করুন
+              </AdminActionButton>
             </div>
           </form>
         )}
@@ -1240,22 +1247,22 @@ export function AdminCustomers({
               </div>
             )}
 
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
+            <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+              <AdminActionButton
+                variant="quiet"
                 disabled={devControlSaving}
                 onClick={() => setDevControlTarget(null)}
-                className="min-h-[42px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={devControlSaving}
-                className="min-h-[42px] px-5 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                variant={devControlTarget.nextDisabled ? 'warning' : 'primary'}
+                loading={devControlSaving}
+                loadingLabel="প্রক্রিয়াধীন..."
               >
-                {devControlSaving ? 'প্রক্রিয়াধীন...' : 'নিশ্চিত করুন'}
-              </button>
+                নিশ্চিত করুন
+              </AdminActionButton>
             </div>
           </form>
         )}
@@ -1335,22 +1342,22 @@ export function AdminCustomers({
               </div>
             )}
 
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
+            <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+              <AdminActionButton
+                variant="quiet"
                 disabled={assistSaving}
                 onClick={() => setAssistEmailTarget(null)}
-                className="min-h-[42px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={assistSaving}
-                className="min-h-[42px] px-5 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                variant="primary"
+                loading={assistSaving}
+                loadingLabel="প্রক্রিয়াধীন..."
               >
-                {assistSaving ? 'প্রক্রিয়াধীন...' : 'ইমেইল পরিবর্তন নিশ্চিত করুন'}
-              </button>
+                ইমেইল পরিবর্তন নিশ্চিত করুন
+              </AdminActionButton>
             </div>
           </form>
         )}

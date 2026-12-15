@@ -49,6 +49,15 @@ import {
   OperationType,
   type AuthPortalScope,
 } from '../lib/firebase';
+import {
+  FIREBASE_ENV_SELECTION,
+  IS_TEST_ENVIRONMENT,
+} from '../config/firebaseConfig';
+import {
+  canAutoSeedTestData,
+  TEST_SEED_PLANS,
+  TEST_SEED_RECHARGE_PACKAGES,
+} from '../utils/environmentRules';
 import { PORTAL_TAB_STORAGE_KEYS } from '../utils/sessionIsolationRules';
 import { getStoredSessionId } from './prompt11Service';
 import type {
@@ -112,6 +121,7 @@ import {
 import {
   dedupeGatewayDevices,
   extractFlexibleTimestampMs,
+  planGatewayDeviceCleanup,
   type MessagePriority,
 } from '../utils/gatewayRules';
 import {
@@ -142,6 +152,15 @@ import {
 } from '../utils/smsUtils';
 
 import { apiFetch, ApiUnavailableError } from '../config/apiConfig';
+import {
+  buildManualOrderReference,
+  isPurchaseManual,
+  isPurchaseManuallyMarkable,
+  validateManualMarkPaidInput,
+  validateManualOrderInput,
+  validateManualReverseInput,
+  type ManualOrderFormInput,
+} from '../utils/adminManualOrderRules';
 import {
   buildPairingApiErrorPresentation,
   normalizeCouponCode,
@@ -622,16 +641,26 @@ export async function ensureUserProfile(uid: string): Promise<UserProfile | null
 }
 
 /**
- * Seeds the 3 paid plans ONLY when the `plans` collection is completely empty.
- * Never overwrites edited plans on reload or rebuild.
+ * Seeds initial plans/settings ONLY when the target collection is completely empty.
+ * - In TEST mode: strictly blocked unless connected to a genuinely isolated TEST Firebase project,
+ *   and seeds clearly marked TEST plans + TEST recharge packages.
+ * - In PRODUCTION mode: exact legacy behavior (seeds INITIAL_SEED_PLANS only if empty).
+ * Never overwrites edited plans or packages on reload or rebuild.
  */
 export async function seedInitialAdminDataIfEmpty(): Promise<void> {
+  // Never seed test data into production if TEST Firebase config is not yet connected
+  if (IS_TEST_ENVIRONMENT && !canAutoSeedTestData(FIREBASE_ENV_SELECTION)) {
+    return;
+  }
+
   try {
-    const existingPlans = await getDocs(query(collection(getPortalDb(), 'plans'), limit(5)));
+    const db = getPortalDb();
+    const existingPlans = await getDocs(query(collection(db, 'plans'), limit(5)));
     if (existingPlans.empty) {
-      const batch = writeBatch(getPortalDb());
-      for (const plan of INITIAL_SEED_PLANS) {
-        batch.set(doc(getPortalDb(), 'plans', plan.id), {
+      const batch = writeBatch(db);
+      const seedList = IS_TEST_ENVIRONMENT ? TEST_SEED_PLANS : INITIAL_SEED_PLANS;
+      for (const plan of seedList) {
+        batch.set(doc(db, 'plans', plan.id), {
           ...plan,
           updatedAt: serverTimestamp(),
         });
@@ -639,23 +668,39 @@ export async function seedInitialAdminDataIfEmpty(): Promise<void> {
       await batch.commit();
     }
 
-    const publicSettingsSnap = await getDoc(doc(getPortalDb(), 'settings', 'public'));
+    if (IS_TEST_ENVIRONMENT) {
+      const existingPackages = await getDocs(query(collection(db, 'rechargePackages'), limit(5)));
+      if (existingPackages.empty) {
+        const pkgBatch = writeBatch(db);
+        for (const pkg of TEST_SEED_RECHARGE_PACKAGES) {
+          pkgBatch.set(doc(db, 'rechargePackages', pkg.id), {
+            ...pkg,
+            tenantId: null,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await pkgBatch.commit();
+      }
+    }
+
+    const publicSettingsSnap = await getDoc(doc(db, 'settings', 'public'));
     if (!publicSettingsSnap.exists()) {
-      await setDoc(doc(getPortalDb(), 'settings', 'public'), {
+      await setDoc(doc(db, 'settings', 'public'), {
         ...DEFAULT_PUBLIC_SETTINGS,
         updatedAt: serverTimestamp(),
       });
     }
 
-    const simAlertsSnap = await getDoc(doc(getPortalDb(), 'settings', 'simAlerts'));
+    const simAlertsSnap = await getDoc(doc(db, 'settings', 'simAlerts'));
     if (!simAlertsSnap.exists()) {
-      await setDoc(doc(getPortalDb(), 'settings', 'simAlerts'), {
+      await setDoc(doc(db, 'settings', 'simAlerts'), {
         ...DEFAULT_SIM_ALERT_SETTINGS,
         updatedAt: serverTimestamp(),
       });
     }
 
-    const bootstrapRef = doc(getPortalDb(), 'settings', 'bootstrap');
+    const bootstrapRef = doc(db, 'settings', 'bootstrap');
     const bootstrapSnap = await getDoc(bootstrapRef);
     if (bootstrapSnap.exists() && bootstrapSnap.data()?.plansSeeded === false) {
       await updateDoc(bootstrapRef, { plansSeeded: true });
@@ -1732,7 +1777,10 @@ function sortGatewayDevicesNewestFirst(items: GatewayDeviceRecord[]): GatewayDev
 export function subscribeGatewayDevices(
   onChange: (devices: GatewayDeviceRecord[]) => void,
   tenantId: string | null = null,
-  options?: { includeUnscopedOwnerDevices?: boolean }
+  options?: {
+    includeUnscopedOwnerDevices?: boolean;
+    onRawChange?: (rawDevices: GatewayDeviceRecord[]) => void;
+  }
 ): Unsubscribe {
   const includeUnscoped = Boolean(options?.includeUnscopedOwnerDevices);
   const scopeTid = normalizeDeviceTenantId(tenantId);
@@ -1740,8 +1788,8 @@ export function subscribeGatewayDevices(
   // Also query without where('tenantId') when includeUnscopedOwnerDevices is true so owner devices with tenantId null always show.
   const q =
     scopeTid && !includeUnscoped
-      ? query(collection(getPortalDb(), 'gatewayDevices'), where('tenantId', '==', scopeTid), limit(80))
-      : query(collection(getPortalDb(), 'gatewayDevices'), limit(100));
+      ? query(collection(getPortalDb(), 'gatewayDevices'), where('tenantId', '==', scopeTid), limit(200))
+      : query(collection(getPortalDb(), 'gatewayDevices'), limit(250));
   return onSnapshot(
     q,
     (snap) => {
@@ -1756,6 +1804,7 @@ export function subscribeGatewayDevices(
       const scopedItems = rawItems.filter((d) =>
         matchesGatewayDeviceScope(d.tenantId, scopeTid, includeUnscoped)
       );
+      options?.onRawChange?.(scopedItems);
       const items = sortGatewayDevicesNewestFirst(dedupeGatewayDevices(scopedItems));
       if (import.meta.env.DEV) {
         console.debug('[SendX][GatewayDevices:sub]', {
@@ -1780,14 +1829,17 @@ export function subscribeGatewayDevices(
 
 export async function fetchGatewayDevicesOnce(
   tenantId: string | null = null,
-  options?: { includeUnscopedOwnerDevices?: boolean }
+  options?: {
+    includeUnscopedOwnerDevices?: boolean;
+    onRawChange?: (rawDevices: GatewayDeviceRecord[]) => void;
+  }
 ): Promise<GatewayDeviceRecord[]> {
   const includeUnscoped = Boolean(options?.includeUnscopedOwnerDevices);
   const scopeTid = normalizeDeviceTenantId(tenantId);
   const q =
     scopeTid && !includeUnscoped
-      ? query(collection(getPortalDb(), 'gatewayDevices'), where('tenantId', '==', scopeTid), limit(80))
-      : query(collection(getPortalDb(), 'gatewayDevices'), limit(100));
+      ? query(collection(getPortalDb(), 'gatewayDevices'), where('tenantId', '==', scopeTid), limit(200))
+      : query(collection(getPortalDb(), 'gatewayDevices'), limit(250));
   const snap = await getDocs(q);
   const rawItems = snap.docs.map((d) => {
     const data = d.data() as Omit<GatewayDeviceRecord, 'id'>;
@@ -1800,6 +1852,7 @@ export async function fetchGatewayDevicesOnce(
   const scopedItems = rawItems.filter((d) =>
     matchesGatewayDeviceScope(d.tenantId, scopeTid, includeUnscoped)
   );
+  options?.onRawChange?.(scopedItems);
   const items = sortGatewayDevicesNewestFirst(dedupeGatewayDevices(scopedItems));
   if (import.meta.env.DEV) {
     console.debug('[SendX][GatewayDevices:poll]', {
@@ -2667,24 +2720,706 @@ export async function testAdminPayVerifyConnection(): Promise<{
   };
 }
 
+export interface ManualMarkPaidRequestOptions {
+  paymentMethod?: string;
+  trxId?: string;
+  note?: string;
+  reason?: string;
+  targetUserId?: string | null;
+}
+
 export async function markPurchasePaidManually(
   purchaseId: string,
-  reason: string
+  reasonOrOptions: string | ManualMarkPaidRequestOptions
 ): Promise<{ message: string }> {
-  const token = await getAuthBearerToken();
-  const res = await tenantFetch(`/api/admin/purchases/${encodeURIComponent(purchaseId)}/mark-paid`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ reason }),
-  });
-  const data = (await res.json()) as { ok?: boolean; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'ম্যানুয়াল পেমেন্ট সম্পন্ন করা যায়নি।');
+  const opts: ManualMarkPaidRequestOptions =
+    typeof reasonOrOptions === 'string'
+      ? { reason: reasonOrOptions, note: reasonOrOptions, paymentMethod: 'নগদ' }
+      : reasonOrOptions;
+
+  const parsed = validateManualMarkPaidInput(opts);
+  if (!parsed.ok) {
+    throw new Error(parsed.errorBn);
   }
-  return { message: data.message || 'পরিশোধিত হিসেবে চিহ্নিত হয়েছে।' };
+  const clean = parsed.data;
+
+  // 1. Try server-authoritative route first
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch(`/api/admin/purchases/${encodeURIComponent(purchaseId)}/mark-paid`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        paymentMethod: clean.paymentMethod,
+        trxId: clean.trxId,
+        note: clean.note,
+        reason: clean.reason,
+        targetUserId: clean.targetUserId,
+      }),
+    });
+    let data: { ok?: boolean; message?: string } = {};
+    try {
+      data = (await res.json()) as typeof data;
+    } catch {
+      data = {};
+    }
+    if (res.ok && data.ok) {
+      return { message: data.message || 'পরিশোধিত হিসেবে চিহ্নিত হয়েছে।' };
+    }
+    if (res.status !== 404 && res.status !== 501) {
+      throw new Error(data.message || 'ম্যানুয়াল পেমেন্ট সম্পন্ন করা যায়নি।');
+    }
+  } catch (err) {
+    if (
+      !(err instanceof ApiUnavailableError) &&
+      err instanceof Error &&
+      !err.message.includes('404') &&
+      !err.message.includes('501')
+    ) {
+      throw err;
+    }
+  }
+
+  // 2. Direct atomic Firestore transaction fallback (for Worker deployments without this route)
+  const db = getPortalDb();
+  const auth = getPortalAuth();
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('অ্যাডমিন সেশন পাওয়া যায়নি। আবার লগইন করুন।');
+  }
+  const adminUid = currentUser.uid;
+  const adminName = (currentUser.displayName || currentUser.email || 'সুপার অ্যাডমিন').slice(0, 100);
+  const adminEmail = (currentUser.email || '').slice(0, 160);
+
+  const purchaseRef = doc(db, 'purchases', purchaseId);
+  const preSnap = await getDoc(purchaseRef);
+  if (!preSnap.exists()) {
+    throw new Error('অর্ডারটি পাওয়া যায়নি।');
+  }
+  const preData = preSnap.data() as Partial<PurchaseRecord>;
+  const targetUserId = String(preData.userId || '').trim() || clean.targetUserId || '';
+  if (!targetUserId) {
+    throw new Error('এই অতিথি অর্ডারটির জন্য একটি নিবন্ধিত মার্চেন্ট অ্যাকাউন্ট নির্বাচন করুন।');
+  }
+
+  const userRef = doc(db, 'users', targetUserId);
+  const randSuffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const ledgerRef = doc(db, 'wallets', targetUserId, 'ledger', `man_${randSuffix}`);
+  const auditRef = doc(db, 'paymentAudits', `aud_${randSuffix}`);
+  const adminAuditRef = doc(db, 'adminAudits', `aad_${randSuffix}`);
+
+  const txResult = await runTransaction(db, async (tx) => {
+    const [pSnap, uSnap] = await Promise.all([tx.get(purchaseRef), tx.get(userRef)]);
+    if (!pSnap.exists()) throw new Error('অর্ডারটি পাওয়া যায়নি।');
+    const p = pSnap.data() as Partial<PurchaseRecord>;
+
+    if (p.status === 'paid' || p.status === 'paid_unclaimed') {
+      throw new Error('এই অর্ডারটি ইতিমধ্যেই পরিশোধিত হিসেবে চিহ্নিত আছে।');
+    }
+    if (!isPurchaseManuallyMarkable({ status: p.status ?? 'expired', isReversal: p.isReversal })) {
+      throw new Error('এই অর্ডারটি ম্যানুয়ালি পরিশোধিত চিহ্নিত করা যাবে না।');
+    }
+    if (!uSnap.exists()) throw new Error('মার্চেন্ট অ্যাকাউন্ট পাওয়া যায়নি।');
+
+    const u = uSnap.data() as Partial<UserProfile>;
+    const smsCount = Math.max(0, Math.floor(Number(p.smsCount || 0)));
+    const amountBdt = Number(p.amountBdt || 0);
+    const prevBalance = Math.max(0, Math.floor(Number(u.smsBalance || 0)));
+    const nextBalance = prevBalance + smsCount;
+    const nextTotalGiven = Math.max(0, Math.floor(Number(u.totalCreditsGiven || 0))) + smsCount;
+    const effectiveTrx = clean.trxId || (typeof p.transactionId === 'string' && p.transactionId.trim() ? p.transactionId.trim() : null);
+    const tenantId = typeof p.tenantId === 'string' && p.tenantId.trim() ? p.tenantId.trim() : null;
+    const merchantName = String(u.name || p.userName || p.buyerName || 'মার্চেন্ট');
+    const refCode = String(p.reference || purchaseId);
+
+    const purchaseUpdate: Record<string, unknown> = {
+      status: 'paid',
+      isManual: true,
+      paymentMethod: clean.paymentMethod,
+      transactionId: effectiveTrx,
+      paidAmountBdt: amountBdt,
+      paidAt: serverTimestamp(),
+      manualNote: clean.note,
+      manualMarkReason: clean.reason,
+      manualMarkedBy: adminUid,
+      manualMarkedByName: adminName,
+      updatedAt: serverTimestamp(),
+    };
+    if (!String(p.userId || '').trim()) {
+      purchaseUpdate.userId = targetUserId;
+      purchaseUpdate.userName = merchantName;
+      purchaseUpdate.userEmail = String(u.email || p.buyerEmail || '');
+    }
+    tx.update(purchaseRef, purchaseUpdate);
+
+    const userUpdate: Record<string, unknown> = {
+      smsBalance: nextBalance,
+      totalCreditsGiven: nextTotalGiven,
+      updatedAt: serverTimestamp(),
+    };
+    if (p.type === 'plan' && p.planId && p.planName) {
+      userUpdate.planId = p.planId;
+      userUpdate.planName = p.planName;
+    }
+    tx.update(userRef, userUpdate);
+
+    if (smsCount > 0) {
+      tx.set(ledgerRef, {
+        ...(tenantId ? { tenantId } : {}),
+        userId: targetUserId,
+        type: 'credit',
+        amount: smsCount,
+        balanceAfter: nextBalance,
+        reason: `ম্যানুয়াল পেমেন্ট নিশ্চিত (${refCode})`.slice(0, 200),
+        createdBy: adminUid,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    const orderCategory: 'plan' | 'recharge' = p.type === 'plan' ? 'plan' : 'recharge';
+    tx.set(auditRef, {
+      ...(tenantId ? { tenantId } : {}),
+      purchaseId,
+      reference: refCode,
+      userId: targetUserId,
+      userName: merchantName,
+      smsCount,
+      amountBdt,
+      reason: clean.reason,
+      action: 'manual_mark_paid',
+      orderCategory,
+      paymentMethod: clean.paymentMethod,
+      trxId: effectiveTrx,
+      note: clean.note,
+      adminUid,
+      adminName,
+      adminEmail,
+      createdAt: serverTimestamp(),
+    });
+
+    tx.set(adminAuditRef, {
+      ...(tenantId ? { tenantId } : {}),
+      category: 'money',
+      action: 'manual_mark_paid',
+      detailBn: `${merchantName}-এর ${refCode} অর্ডারে ${smsCount} SMS (${clean.paymentMethod}${effectiveTrx ? ` · ${effectiveTrx}` : ''}) ম্যানুয়ালি পরিশোধিত চিহ্নিত করা হয়েছে।`,
+      reason: clean.reason,
+      targetId: purchaseId,
+      targetLabel: refCode,
+      beforeValue: `অপেক্ষমাণ (ব্যালেন্স ${prevBalance} SMS)`,
+      afterValue: `পরিশোধিত ৳${amountBdt} (ব্যালেন্স ${nextBalance} SMS)`,
+      actorRole: 'owner',
+      adminUid,
+      adminName,
+      adminEmail,
+      createdAt: serverTimestamp(),
+    });
+
+    return { smsCount };
+  });
+
+  return {
+    message: `${txResult.smsCount} SMS গ্রাহকের ওয়ালেটে যোগ হয়েছে এবং অডিট লগ সংরক্ষিত হয়েছে।`,
+  };
+}
+
+export async function adminCreateManualOrderApi(
+  input: ManualOrderFormInput,
+  context: {
+    plans: readonly PlanRecord[];
+    packages: readonly RechargePackageRecord[];
+    topUpRateBdt: number;
+    tenantId?: string | null;
+  }
+): Promise<{
+  purchaseId: string;
+  reference: string;
+  smsCount: number;
+  amountBdt: number;
+  alreadyProcessed?: boolean;
+  message: string;
+}> {
+  const parsed = validateManualOrderInput(input, context);
+  if (!parsed.ok) {
+    throw new Error(parsed.errorBn);
+  }
+  const clean = parsed.data;
+
+  // 1. Try server-authoritative route first
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch('/api/admin/manual-orders', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        userId: clean.userId,
+        orderType: clean.orderType,
+        planId: clean.planId,
+        planChangeType: clean.planChangeType,
+        packageId: clean.packageId,
+        smsCount: clean.smsCount,
+        amountBdt: clean.amountBdt,
+        priceOverrideReason: clean.priceOverrideReason,
+        paymentMethod: clean.paymentMethod,
+        trxId: clean.trxId,
+        note: clean.note,
+        idempotencyKey: clean.idempotencyKey,
+      }),
+    });
+    let data: {
+      ok?: boolean;
+      alreadyProcessed?: boolean;
+      purchaseId?: string;
+      reference?: string;
+      smsCount?: number;
+      amountBdt?: number;
+      message?: string;
+    } = {};
+    try {
+      data = (await res.json()) as typeof data;
+    } catch {
+      data = {};
+    }
+    if (res.ok && data.ok && data.purchaseId) {
+      return {
+        purchaseId: data.purchaseId,
+        reference: data.reference || buildManualOrderReference(clean.orderType, clean.idempotencyKey),
+        smsCount: Number(data.smsCount ?? clean.smsCount),
+        amountBdt: Number(data.amountBdt ?? clean.amountBdt),
+        alreadyProcessed: Boolean(data.alreadyProcessed),
+        message: data.message || 'ম্যানুয়াল অর্ডার তৈরি হয়েছে।',
+      };
+    }
+    if (res.status !== 404 && res.status !== 501) {
+      throw new Error(data.message || 'ম্যানুয়াল অর্ডার তৈরি করা যায়নি।');
+    }
+  } catch (err) {
+    if (
+      !(err instanceof ApiUnavailableError) &&
+      err instanceof Error &&
+      !err.message.includes('404') &&
+      !err.message.includes('501')
+    ) {
+      throw err;
+    }
+  }
+
+  // 2. Direct atomic Firestore transaction fallback (deterministic doc ID prevents double-crediting)
+  const db = getPortalDb();
+  const auth = getPortalAuth();
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('অ্যাডমিন সেশন পাওয়া যায়নি। আবার লগইন করুন।');
+  }
+  const adminUid = currentUser.uid;
+  const adminName = (currentUser.displayName || currentUser.email || 'সুপার অ্যাডমিন').slice(0, 100);
+  const adminEmail = (currentUser.email || '').slice(0, 160);
+
+  const purchaseId = `man_${clean.idempotencyKey}`;
+  const reference = buildManualOrderReference(clean.orderType, clean.idempotencyKey);
+  const purchaseRef = doc(db, 'purchases', purchaseId);
+  const userRef = doc(db, 'users', clean.userId);
+  const ledgerRef = doc(db, 'wallets', clean.userId, 'ledger', `led_${clean.idempotencyKey}`);
+  const auditRef = doc(db, 'paymentAudits', `aud_${clean.idempotencyKey}`);
+  const adminAuditRef = doc(db, 'adminAudits', `aad_${clean.idempotencyKey}`);
+
+  const txResult = await runTransaction(db, async (tx) => {
+    const [existingSnap, uSnap] = await Promise.all([tx.get(purchaseRef), tx.get(userRef)]);
+    if (existingSnap.exists()) {
+      const prev = existingSnap.data();
+      return {
+        alreadyProcessed: true,
+        reference: String(prev.reference || reference),
+        smsCount: Number(prev.smsCount || clean.smsCount),
+        amountBdt: Number(prev.amountBdt || clean.amountBdt),
+      };
+    }
+    if (!uSnap.exists()) throw new Error('মার্চেন্ট অ্যাকাউন্ট পাওয়া যায়নি।');
+
+    const u = uSnap.data() as Partial<UserProfile>;
+    const tenantId =
+      (typeof u.tenantId === 'string' && u.tenantId.trim()) ||
+      (typeof context.tenantId === 'string' && context.tenantId.trim()) ||
+      null;
+    const prevBalance = Math.max(0, Math.floor(Number(u.smsBalance || 0)));
+    const nextBalance = prevBalance + clean.smsCount;
+    const nextTotalGiven = Math.max(0, Math.floor(Number(u.totalCreditsGiven || 0))) + clean.smsCount;
+    const merchantName = String(u.name || 'মার্চেন্ট');
+    const merchantEmail = String(u.email || '');
+    const merchantPhone = typeof u.phone === 'string' ? u.phone : null;
+
+    tx.set(purchaseRef, {
+      ...(tenantId ? { tenantId } : {}),
+      reference,
+      userId: clean.userId,
+      userName: merchantName,
+      userEmail: merchantEmail,
+      buyerName: merchantName,
+      buyerPhone: merchantPhone,
+      buyerEmail: merchantEmail,
+      type: clean.orderType,
+      planId: clean.planId,
+      planName: clean.planName,
+      packageId: clean.packageId,
+      packageName: clean.packageName,
+      changeType: clean.planChangeType,
+      smsCount: clean.smsCount,
+      amountBdt: clean.amountBdt,
+      originalAmountBdt: clean.defaultAmountBdt,
+      priceOverrideReason: clean.priceOverrideReason,
+      status: 'paid',
+      source: 'manual',
+      isManual: true,
+      paymentMethod: clean.paymentMethod,
+      manualNote: clean.note,
+      idempotencyKey: clean.idempotencyKey,
+      websiteId: null,
+      websiteName: null,
+      checkoutUrl: null,
+      transactionId: clean.trxId,
+      paidAmountBdt: clean.amountBdt,
+      paidAt: serverTimestamp(),
+      expiresAt: null,
+      manualMarkReason: clean.effectiveReason,
+      manualMarkedBy: adminUid,
+      manualMarkedByName: adminName,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const userUpdate: Record<string, unknown> = {
+      smsBalance: nextBalance,
+      totalCreditsGiven: nextTotalGiven,
+      updatedAt: serverTimestamp(),
+    };
+    if (clean.orderType === 'plan' && clean.planId && clean.planName) {
+      userUpdate.planId = clean.planId;
+      userUpdate.planName = clean.planName;
+    }
+    tx.update(userRef, userUpdate);
+
+    tx.set(ledgerRef, {
+      ...(tenantId ? { tenantId } : {}),
+      userId: clean.userId,
+      type: 'credit',
+      amount: clean.smsCount,
+      balanceAfter: nextBalance,
+      reason: `ম্যানুয়াল ${clean.orderType === 'plan' ? `প্ল্যান (${clean.planName})` : clean.orderType === 'package' ? `প্যাকেজ (${clean.packageName})` : 'রিচার্জ'} — ${reference}`.slice(0, 200),
+      createdBy: adminUid,
+      createdAt: serverTimestamp(),
+    });
+
+    const itemLabel =
+      clean.orderType === 'plan'
+        ? `প্ল্যান (${clean.planName})`
+        : clean.orderType === 'package'
+          ? `প্যাকেজ (${clean.packageName})`
+          : 'SMS টপ-আপ';
+
+    tx.set(auditRef, {
+      ...(tenantId ? { tenantId } : {}),
+      purchaseId,
+      reference,
+      userId: clean.userId,
+      userName: merchantName,
+      smsCount: clean.smsCount,
+      amountBdt: clean.amountBdt,
+      reason: clean.effectiveReason,
+      action: 'manual_order_created',
+      orderCategory: clean.orderType === 'plan' ? 'plan' : 'recharge',
+      paymentMethod: clean.paymentMethod,
+      trxId: clean.trxId,
+      note: clean.note || clean.priceOverrideReason || null,
+      adminUid,
+      adminName,
+      adminEmail,
+      createdAt: serverTimestamp(),
+    });
+
+    tx.set(adminAuditRef, {
+      ...(tenantId ? { tenantId } : {}),
+      category: 'money',
+      action: 'manual_order_created',
+      detailBn: `${merchantName}-এর জন্য ম্যানুয়াল ${itemLabel} অর্ডার (${reference}) তৈরি করে ${clean.smsCount} SMS যোগ করা হয়েছে (৳${clean.amountBdt} · ${clean.paymentMethod}).`,
+      reason: clean.effectiveReason,
+      targetId: purchaseId,
+      targetLabel: reference,
+      beforeValue: `ব্যালেন্স ${prevBalance} SMS`,
+      afterValue: `৳${clean.amountBdt} · ব্যালেন্স ${nextBalance} SMS`,
+      actorRole: 'owner',
+      adminUid,
+      adminName,
+      adminEmail,
+      createdAt: serverTimestamp(),
+    });
+
+    return {
+      alreadyProcessed: false,
+      reference,
+      smsCount: clean.smsCount,
+      amountBdt: clean.amountBdt,
+    };
+  });
+
+  return {
+    purchaseId,
+    reference: txResult.reference,
+    smsCount: txResult.smsCount,
+    amountBdt: txResult.amountBdt,
+    alreadyProcessed: txResult.alreadyProcessed,
+    message: txResult.alreadyProcessed
+      ? 'এই ম্যানুয়াল অর্ডারটি ইতিমধ্যেই সম্পন্ন হয়েছে (দ্বিগুণ ক্রেডিট হয়নি)।'
+      : `ম্যানুয়াল অর্ডার (${txResult.reference}) তৈরি হয়েছে এবং ${txResult.smsCount} SMS ক্রেডিট করা হয়েছে।`,
+  };
+}
+
+export async function adminReverseManualOrderApi(
+  purchaseId: string,
+  reason: string
+): Promise<{ reversalId: string; reference: string; debitedSms: number; message: string }> {
+  const parsed = validateManualReverseInput({ reason });
+  if (!parsed.ok) {
+    throw new Error(parsed.errorBn);
+  }
+  const cleanReason = parsed.reason;
+
+  // 1. Try server-authoritative route first
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch(`/api/admin/purchases/${encodeURIComponent(purchaseId)}/reverse`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ reason: cleanReason }),
+    });
+    let data: {
+      ok?: boolean;
+      reversalId?: string;
+      reference?: string;
+      debitedSms?: number;
+      message?: string;
+    } = {};
+    try {
+      data = (await res.json()) as typeof data;
+    } catch {
+      data = {};
+    }
+    if (res.ok && data.ok) {
+      return {
+        reversalId: data.reversalId || `rev_${purchaseId}`,
+        reference: data.reference || `REV-${purchaseId}`,
+        debitedSms: Number(data.debitedSms ?? 0),
+        message: data.message || 'রিভার্স এন্ট্রি সংরক্ষিত হয়েছে।',
+      };
+    }
+    if (res.status !== 404 && res.status !== 501) {
+      throw new Error(data.message || 'রিভার্স এন্ট্রি তৈরি করা যায়নি।');
+    }
+  } catch (err) {
+    if (
+      !(err instanceof ApiUnavailableError) &&
+      err instanceof Error &&
+      !err.message.includes('404') &&
+      !err.message.includes('501')
+    ) {
+      throw err;
+    }
+  }
+
+  // 2. Direct atomic Firestore transaction fallback
+  const db = getPortalDb();
+  const auth = getPortalAuth();
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('অ্যাডমিন সেশন পাওয়া যায়নি। আবার লগইন করুন।');
+  }
+  const adminUid = currentUser.uid;
+  const adminName = (currentUser.displayName || currentUser.email || 'সুপার অ্যাডমিন').slice(0, 100);
+  const adminEmail = (currentUser.email || '').slice(0, 160);
+
+  const origRef = doc(db, 'purchases', purchaseId);
+  const preSnap = await getDoc(origRef);
+  if (!preSnap.exists()) {
+    throw new Error('অর্ডারটি পাওয়া যায়নি।');
+  }
+  const preData = preSnap.data() as Partial<PurchaseRecord>;
+  const targetUserId = String(preData.userId || '').trim();
+  if (!targetUserId) {
+    throw new Error('এই অর্ডারের সাথে কোনো মার্চেন্ট যুক্ত নেই।');
+  }
+
+  const reversalId = `rev_${purchaseId}`;
+  const reversalRef = doc(db, 'purchases', reversalId);
+  const userRef = doc(db, 'users', targetUserId);
+  const ledgerRef = doc(db, 'wallets', targetUserId, 'ledger', `led_rev_${purchaseId}`);
+  const auditRef = doc(db, 'paymentAudits', `aud_rev_${purchaseId}`);
+  const adminAuditRef = doc(db, 'adminAudits', `aad_rev_${purchaseId}`);
+
+  const txResult = await runTransaction(db, async (tx) => {
+    const [origSnap, revSnap, uSnap] = await Promise.all([
+      tx.get(origRef),
+      tx.get(reversalRef),
+      tx.get(userRef),
+    ]);
+    if (!origSnap.exists()) throw new Error('অর্ডারটি পাওয়া যায়নি।');
+    const orig = origSnap.data() as Partial<PurchaseRecord>;
+
+    if (orig.reversedById || revSnap.exists()) {
+      throw new Error('এই অর্ডারটির রিভার্স এন্ট্রি ইতিমধ্যেই তৈরি করা হয়েছে।');
+    }
+    if (
+      orig.isReversal ||
+      orig.status !== 'paid' ||
+      !isPurchaseManual({
+        isManual: orig.isManual,
+        source: orig.source ?? 'panel',
+        manualMarkedBy: orig.manualMarkedBy ?? null,
+        manualMarkReason: orig.manualMarkReason ?? null,
+      })
+    ) {
+      throw new Error('শুধুমাত্র পরিশোধিত ম্যানুয়াল অর্ডারেই রিভার্স এন্ট্রি করা যাবে।');
+    }
+    if (!uSnap.exists()) throw new Error('মার্চেন্ট অ্যাকাউন্ট পাওয়া যায়নি।');
+
+    const u = uSnap.data() as Partial<UserProfile>;
+    const tenantId = typeof orig.tenantId === 'string' && orig.tenantId.trim() ? orig.tenantId.trim() : null;
+    const origSms = Math.max(0, Math.floor(Number(orig.smsCount || 0)));
+    const origAmount = Number(orig.paidAmountBdt ?? orig.amountBdt ?? 0);
+    const prevBalance = Math.max(0, Math.floor(Number(u.smsBalance || 0)));
+    const prevTotalGiven = Math.max(0, Math.floor(Number(u.totalCreditsGiven || 0)));
+    const debitedSms = Math.min(prevBalance, origSms);
+    const nextBalance = prevBalance - debitedSms;
+    const nextTotalGiven = Math.max(0, prevTotalGiven - origSms);
+    const origRefCode = String(orig.reference || purchaseId);
+    const reversalRefCode = `REV-${origRefCode}`.slice(0, 64);
+    const merchantName = String(u.name || orig.userName || 'মার্চেন্ট');
+
+    tx.update(origRef, {
+      status: 'refunded',
+      refundReason: cleanReason,
+      refundedAt: serverTimestamp(),
+      reversedById: reversalId,
+      reversedByUid: adminUid,
+      reversedByName: adminName,
+      reversedAt: serverTimestamp(),
+      reversalReason: cleanReason,
+      updatedAt: serverTimestamp(),
+    });
+
+    tx.set(reversalRef, {
+      ...(tenantId ? { tenantId } : {}),
+      reference: reversalRefCode,
+      userId: targetUserId,
+      userName: merchantName,
+      userEmail: String(u.email || orig.userEmail || ''),
+      buyerName: merchantName,
+      buyerPhone: typeof u.phone === 'string' ? u.phone : orig.buyerPhone ?? null,
+      buyerEmail: String(u.email || orig.userEmail || ''),
+      type: orig.type || 'topup',
+      planId: orig.planId ?? null,
+      planName: orig.planName ?? null,
+      packageId: orig.packageId ?? null,
+      packageName: orig.packageName ?? null,
+      changeType: orig.changeType ?? null,
+      smsCount: -origSms,
+      amountBdt: -Math.abs(origAmount),
+      paidAmountBdt: -Math.abs(origAmount),
+      status: 'refunded',
+      source: 'manual',
+      isManual: true,
+      isReversal: true,
+      reversalOfPurchaseId: purchaseId,
+      reversalOfReference: origRefCode,
+      reversalReason: cleanReason,
+      paymentMethod: orig.paymentMethod ?? null,
+      manualNote: cleanReason,
+      websiteId: null,
+      websiteName: null,
+      checkoutUrl: null,
+      transactionId: orig.transactionId ?? null,
+      paidAt: serverTimestamp(),
+      expiresAt: null,
+      manualMarkReason: `রিভার্স এন্ট্রি (${origRefCode}): ${cleanReason}`.slice(0, 240),
+      manualMarkedBy: adminUid,
+      manualMarkedByName: adminName,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    tx.update(userRef, {
+      smsBalance: nextBalance,
+      totalCreditsGiven: nextTotalGiven,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (debitedSms > 0) {
+      tx.set(ledgerRef, {
+        ...(tenantId ? { tenantId } : {}),
+        userId: targetUserId,
+        type: 'debit',
+        amount: debitedSms,
+        balanceAfter: nextBalance,
+        reason: `রিভার্স এন্ট্রি (${origRefCode}): ${cleanReason}`.slice(0, 200),
+        createdBy: adminUid,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    const orderCategory: 'plan' | 'recharge' = orig.type === 'plan' ? 'plan' : 'recharge';
+    tx.set(auditRef, {
+      ...(tenantId ? { tenantId } : {}),
+      purchaseId: reversalId,
+      reference: reversalRefCode,
+      reversalOfPurchaseId: purchaseId,
+      userId: targetUserId,
+      userName: merchantName,
+      smsCount: -origSms,
+      amountBdt: -Math.abs(origAmount),
+      reason: cleanReason,
+      action: 'manual_order_reversed',
+      orderCategory,
+      paymentMethod: orig.paymentMethod ?? null,
+      trxId: orig.transactionId ?? null,
+      note: cleanReason,
+      adminUid,
+      adminName,
+      adminEmail,
+      createdAt: serverTimestamp(),
+    });
+
+    tx.set(adminAuditRef, {
+      ...(tenantId ? { tenantId } : {}),
+      category: 'money',
+      action: 'manual_order_reversed',
+      detailBn: `${merchantName}-এর ম্যানুয়াল অর্ডার ${origRefCode} (৳${origAmount})-এর বিপরীতে রিভার্স এন্ট্রি (${reversalRefCode}) তৈরি করা হয়েছে (${debitedSms} SMS সমন্বয়)।`,
+      reason: cleanReason,
+      targetId: reversalId,
+      targetLabel: reversalRefCode,
+      beforeValue: `পরিশোধিত ৳${origAmount} (ব্যালেন্স ${prevBalance} SMS)`,
+      afterValue: `রিভার্স এন্ট্রি (ব্যালেন্স ${nextBalance} SMS)`,
+      actorRole: 'owner',
+      adminUid,
+      adminName,
+      adminEmail,
+      createdAt: serverTimestamp(),
+    });
+
+    return { reversalRefCode, debitedSms };
+  });
+
+  return {
+    reversalId,
+    reference: txResult.reversalRefCode,
+    debitedSms: txResult.debitedSms,
+    message: `রিভার্স এন্ট্রি (${txResult.reversalRefCode}) সংরক্ষিত হয়েছে এবং ${txResult.debitedSms} SMS সমন্বয় করা হয়েছে।`,
+  };
 }
 
 export interface CheckoutCreateResult {
@@ -2692,6 +3427,7 @@ export interface CheckoutCreateResult {
   reference: string;
   type: 'plan' | 'topup' | 'package';
   planName: string | null;
+  packageId?: string | null;
   packageName?: string | null;
   smsCount: number;
   amountBdt: number;
@@ -2699,13 +3435,33 @@ export interface CheckoutCreateResult {
   expiresAtMs: number;
   checkoutUrl: string | null;
   warningBn: string | null;
+  reused?: boolean;
+}
+
+export class CheckoutRequestError extends Error {
+  errorCode?: string;
+  reference?: string;
+  purchaseId?: string;
+  canRetry?: boolean;
+
+  constructor(
+    message: string,
+    opts?: { errorCode?: string; reference?: string; purchaseId?: string; canRetry?: boolean }
+  ) {
+    super(message);
+    this.name = 'CheckoutRequestError';
+    this.errorCode = opts?.errorCode;
+    this.reference = opts?.reference;
+    this.purchaseId = opts?.purchaseId;
+    this.canRetry = opts?.canRetry;
+  }
 }
 
 export async function createCustomerCheckout(
   payload:
-    | { type: 'plan'; planId: string }
-    | { type: 'topup'; smsCount: number }
-    | { type: 'package'; packageId: string }
+    | { type: 'plan'; planId: string; idempotencyKey?: string; retryReference?: string }
+    | { type: 'topup'; smsCount: number; idempotencyKey?: string; retryReference?: string }
+    | { type: 'package'; packageId: string; idempotencyKey?: string; retryReference?: string }
 ): Promise<CheckoutCreateResult> {
   const token = await getAuthBearerToken();
   const res = await tenantFetch('/api/payments/create-checkout', {
@@ -2716,14 +3472,49 @@ export async function createCustomerCheckout(
     },
     body: JSON.stringify(payload),
   });
-  const data = (await res.json()) as Partial<CheckoutCreateResult> & {
+  const data = (await res.json().catch(() => ({}))) as Partial<CheckoutCreateResult> & {
     ok?: boolean;
+    errorCode?: string;
     message?: string;
+    messageBn?: string;
+    error?: string;
+    canRetry?: boolean;
   };
+  const errMsg =
+    (typeof data.message === 'string' && data.message.trim()) ||
+    (typeof data.messageBn === 'string' && data.messageBn.trim()) ||
+    (typeof data.warningBn === 'string' && data.warningBn.trim()) ||
+    (typeof data.error === 'string' && data.error.trim()) ||
+    'PayVerify পেমেন্ট সেশন তৈরি করা যায়নি। অনুগ্রহ করে একটু পর আবার চেষ্টা করুন।';
+
   if (!res.ok || !data.ok || !data.reference) {
-    throw new Error(data.message || 'পেমেন্ট অর্ডার তৈরি করা যায়নি।');
+    throw new CheckoutRequestError(errMsg, {
+      errorCode: typeof data.errorCode === 'string' ? data.errorCode : undefined,
+      reference: typeof data.reference === 'string' ? data.reference : undefined,
+      purchaseId: typeof data.purchaseId === 'string' ? data.purchaseId : undefined,
+      canRetry: data.canRetry !== false,
+    });
   }
-  return data as CheckoutCreateResult;
+
+  const checkoutUrl = typeof data.checkoutUrl === 'string' ? data.checkoutUrl.trim() : '';
+  if (!/^https?:\/\//i.test(checkoutUrl)) {
+    throw new CheckoutRequestError(
+      (typeof data.warningBn === 'string' && data.warningBn.trim()) ||
+        (typeof data.message === 'string' && data.message.trim()) ||
+        'PayVerify পেমেন্ট লিংক তৈরি হয়নি। পেমেন্ট সেটিংস (Base URL, Store ID, Store API Key) যাচাই করুন।',
+      {
+        errorCode: typeof data.errorCode === 'string' ? data.errorCode : 'PAYVERIFY_MISSING_CHECKOUT_URL',
+        reference: typeof data.reference === 'string' ? data.reference : undefined,
+        purchaseId: typeof data.purchaseId === 'string' ? data.purchaseId : undefined,
+        canRetry: true,
+      }
+    );
+  }
+
+  return {
+    ...(data as CheckoutCreateResult),
+    checkoutUrl,
+  };
 }
 
 export async function saveCustomerWebhookConfig(payload: {
@@ -5702,6 +6493,100 @@ export async function adminDismissGatewayAlertApi(alertId: string): Promise<{ me
     throw new Error(data.message || 'সতর্কতা মুছে ফেলা যায়নি।');
   }
   return { message: data.message || 'সতর্কতা মুছে ফেলা হয়েছে।' };
+}
+
+export async function adminCleanupGatewayDevicesApi(
+  tenantId: string | null = null,
+  options?: { includeUnscopedOwnerDevices?: boolean }
+): Promise<{ deletedCount: number; keptCount: number; message: string }> {
+  // 1. Try server-authoritative cleanup endpoint first
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch('/api/admin/gateway/cleanup', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({}),
+    });
+    let data: { ok?: boolean; deletedCount?: number; keptCount?: number; message?: string } = {};
+    try {
+      data = (await res.json()) as typeof data;
+    } catch {
+      data = {};
+    }
+    if (res.ok && data.ok) {
+      return {
+        deletedCount: Number(data.deletedCount ?? 0),
+        keptCount: Number(data.keptCount ?? 0),
+        message:
+          data.message ||
+          `${Number(data.deletedCount ?? 0)}টি পুরনো ও ডুপ্লিকেট ফোনের রেকর্ড পরিষ্কার করা হয়েছে।`,
+      };
+    }
+    if (res.status !== 404 && res.status !== 501) {
+      throw new Error(data.message || 'পুরনো ফোনের ডেটা পরিষ্কার করা যায়নি।');
+    }
+  } catch (err) {
+    if (
+      !(err instanceof ApiUnavailableError) &&
+      err instanceof Error &&
+      !err.message.includes('404') &&
+      !err.message.includes('501')
+    ) {
+      throw err;
+    }
+  }
+
+  // 2. Direct Firestore fallback (uses the exact same safe planGatewayDeviceCleanup logic)
+  const includeUnscoped = Boolean(options?.includeUnscopedOwnerDevices);
+  const scopeTid = normalizeDeviceTenantId(tenantId);
+  const db = getPortalDb();
+  const q =
+    scopeTid && !includeUnscoped
+      ? query(collection(db, 'gatewayDevices'), where('tenantId', '==', scopeTid), limit(200))
+      : query(collection(db, 'gatewayDevices'), limit(250));
+  const snap = await getDocs(q);
+  const rawItems = snap.docs
+    .map((d) => {
+      const data = d.data() as Omit<GatewayDeviceRecord, 'id'>;
+      return {
+        ...data,
+        id: d.id,
+        uid: data.uid || d.id,
+      };
+    })
+    .filter((d) => matchesGatewayDeviceScope(d.tenantId, scopeTid, includeUnscoped));
+
+  const plan = planGatewayDeviceCleanup(rawItems, Date.now());
+  if (plan.removableCount === 0) {
+    return {
+      deletedCount: 0,
+      keptCount: plan.keepUids.length,
+      message: 'পরিষ্কার করার মতো কোনো পুরনো বা ডুপ্লিকেট ফোনের রেকর্ড নেই।',
+    };
+  }
+
+  let deletedCount = 0;
+  try {
+    for (const removeUid of plan.removeUids) {
+      await deleteDoc(doc(db, 'gatewayDevices', removeUid));
+      deletedCount += 1;
+    }
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'অনুমতি নেই — শুধুমাত্র সুপার অ্যাডমিন পুরনো ফোনের ডেটা পরিষ্কার করতে পারবেন।'
+        : 'পুরনো ফোনের ডেটা পরিষ্কার করা যায়নি।'
+    );
+  }
+
+  return {
+    deletedCount,
+    keptCount: plan.keepUids.length,
+    message: `${deletedCount}টি পুরনো ও ডুপ্লিকেট ফোনের রেকর্ড পরিষ্কার করা হয়েছে।`,
+  };
 }
 
 export async function fetchAdminAuditsApi(): Promise<{

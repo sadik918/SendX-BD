@@ -7,6 +7,7 @@ import {
   KeyRound,
   Lock,
   RefreshCw,
+  Save,
   ShieldAlert,
   ShieldCheck,
   Trash2,
@@ -30,6 +31,7 @@ import { DEFAULT_SECURITY_SETTINGS } from '../../utils/prompt11Rules';
 import { formatNumber } from '../../utils/smsUtils';
 import { useOffline } from '../OfflineContext';
 import { usePreferences } from '../PreferencesContext';
+import { AdminActionButton, AdminConfirmDialog, AdminSwitch } from './AdminActionUI';
 
 interface AdminSecuritySettingsProps {
   customers: UserProfile[];
@@ -62,6 +64,13 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
   const [resetReason, setResetReason] = useState('');
   const [resetIdentityVerified, setResetIdentityVerified] = useState(false);
   const [resetting2fa, setResetting2fa] = useState(false);
+  const [confirmReset2faOpen, setConfirmReset2faOpen] = useState(false);
+
+  // Account deletion confirmation
+  const [confirmDeletionTarget, setConfirmDeletionTarget] =
+    useState<DataDeletionRequestRecord | null>(null);
+  const [approvingDeletion, setApprovingDeletion] = useState(false);
+  const [unlockingId, setUnlockingId] = useState<string | null>(null);
 
   // Feedback
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -135,6 +144,7 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
 
   const handleUnlock = async (guardId: string) => {
     if (!isOnline) return;
+    setUnlockingId(guardId);
     try {
       const msg = await unlockLoginGuardApi(guardId);
       setLockedAccounts((prev) => prev.filter((item) => item.id !== guardId));
@@ -145,14 +155,26 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
         ok: false,
         text: err instanceof Error ? err.message : 'লক খোলা যায়নি।',
       });
+    } finally {
+      setUnlockingId(null);
     }
   };
 
-  const handleReset2fa = async (e: React.FormEvent) => {
+  const handleRequestReset2fa = (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
     if (!isOnline) {
       setFeedback({ ok: false, text: getBlockedMessage() });
+      return;
+    }
+    setConfirmReset2faOpen(true);
+  };
+
+  const handleConfirmReset2fa = async () => {
+    setFeedback(null);
+    if (!isOnline) {
+      setFeedback({ ok: false, text: getBlockedMessage() });
+      setConfirmReset2faOpen(false);
       return;
     }
     setResetting2fa(true);
@@ -165,6 +187,7 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
       setResetTargetUid('');
       setResetReason('');
       setResetIdentityVerified(false);
+      setConfirmReset2faOpen(false);
       setFeedback({ ok: true, text: msg });
       onShowToast?.(msg, 'success');
       await loadAll();
@@ -178,10 +201,12 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
     }
   };
 
-  const handleApproveDeletion = async (reqItem: DataDeletionRequestRecord) => {
-    if (!isOnline) return;
+  const handleConfirmApproveDeletion = async () => {
+    if (!confirmDeletionTarget || !isOnline) return;
+    setApprovingDeletion(true);
     try {
-      const msg = await approveDeletionRequestApi(reqItem.userId);
+      const msg = await approveDeletionRequestApi(confirmDeletionTarget.userId);
+      setConfirmDeletionTarget(null);
       setFeedback({ ok: true, text: msg });
       onShowToast?.(msg, 'success');
       await loadAll();
@@ -190,6 +215,8 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
         ok: false,
         text: err instanceof Error ? err.message : 'অনুমোদন করা যায়নি।',
       });
+    } finally {
+      setApprovingDeletion(false);
     }
   };
 
@@ -201,15 +228,14 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">
           {tr('নিরাপত্তা ও কাস্টম ডোমেইন', 'Security & Custom Domain')}
         </h1>
-        <button
-          type="button"
+        <AdminActionButton
+          variant="secondary"
+          icon={<RefreshCw />}
+          loading={loading}
           onClick={() => void loadAll()}
-          disabled={loading}
-          className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-xs font-semibold text-[#122622] inline-flex items-center gap-1.5 cursor-pointer"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           {tr('রিফ্রেশ', 'Refresh')}
-        </button>
+        </AdminActionButton>
       </div>
 
       {feedback && (
@@ -245,14 +271,13 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
                 <span className="px-2.5 py-0.5 rounded-full bg-[#EEF6F4] text-[#0E6B5C] text-xs font-bold">
                   {tr('সংরক্ষিত', 'Saved')}
                 </span>
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="secondary"
+                  icon={<Edit3 />}
                   onClick={() => setDomainEditing(true)}
-                  className="min-h-[34px] px-3 rounded-lg border border-[#D8D1C5] bg-white text-xs font-semibold text-[#122622] inline-flex items-center gap-1 cursor-pointer"
                 >
-                  <Edit3 className="w-3.5 h-3.5" />
                   {tr('সম্পাদনা', 'Edit')}
-                </button>
+                </AdminActionButton>
               </div>
             )}
           </div>
@@ -420,17 +445,12 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
                 )}
               </p>
             </div>
-            <label className="inline-flex items-center gap-2 text-sm font-semibold text-[#122622] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={settings.captchaEnabled}
-                onChange={(e) =>
-                  setSettings((s) => ({ ...s, captchaEnabled: e.target.checked }))
-                }
-                className="w-4 h-4 accent-[#0E6B5C]"
-              />
-              {tr('চালু করুন', 'Enable')}
-            </label>
+            <AdminSwitch
+              checked={settings.captchaEnabled}
+              onChange={(next) => setSettings((s) => ({ ...s, captchaEnabled: next }))}
+              ariaLabel={tr('বট সুরক্ষা চালু করুন', 'Enable bot protection')}
+              label={tr('চালু করুন', 'Enable')}
+            />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -478,14 +498,18 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
           </div>
 
           <div className="flex justify-end pt-2">
-            <button
+            <AdminActionButton
               type="submit"
-              disabled={saving || !isOnline}
+              variant="primary"
+              icon={<Save />}
+              loading={saving}
+              loadingLabel="সংরক্ষণ হচ্ছে..."
+              disabled={!isOnline}
+              disabledReason="ইন্টারনেট সংযোগ নেই"
               data-testid="save-security-settings-btn"
-              className="min-h-[44px] px-6 py-2 rounded-xl brand-bg text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
             >
-              {saving ? 'সংরক্ষণ হচ্ছে...' : 'নিরাপত্তা সেটিংস সংরক্ষণ করুন'}
-            </button>
+              নিরাপত্তা সেটিংস সংরক্ষণ করুন
+            </AdminActionButton>
           </div>
         </section>
       </form>
@@ -524,13 +548,14 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
                     {new Date(lock.lockedUntilMs).toLocaleTimeString('bn-BD')}
                   </div>
                 </div>
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="secondary"
+                  icon={<Unlock />}
+                  loading={unlockingId === lock.id}
                   onClick={() => void handleUnlock(lock.id)}
-                  className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#0E6B5C] text-white text-xs font-semibold cursor-pointer"
                 >
                   আনলক করুন
-                </button>
+                </AdminActionButton>
               </div>
             ))}
           </div>
@@ -546,7 +571,7 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
           </h2>
         </div>
 
-        <form onSubmit={handleReset2fa} className="space-y-3.5">
+        <form onSubmit={handleRequestReset2fa} className="space-y-3.5">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div className="space-y-1">
               <label className="block text-xs font-semibold text-[#3B4B46]">
@@ -604,13 +629,23 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
             </span>
           </label>
 
-          <button
+          <AdminActionButton
             type="submit"
-            disabled={resetting2fa || !resetTargetUid || !resetIdentityVerified || !isOnline}
-            className="min-h-[42px] px-5 py-2 rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] text-[#9B1C1C] text-sm font-semibold disabled:opacity-60 cursor-pointer"
+            variant="danger"
+            icon={<KeyRound />}
+            loading={resetting2fa}
+            loadingLabel="রিসেট হচ্ছে..."
+            disabled={!resetTargetUid || !resetIdentityVerified || !isOnline}
+            disabledReason={
+              !isOnline
+                ? 'ইন্টারনেট সংযোগ নেই'
+                : !resetTargetUid
+                  ? 'আগে ব্যবহারকারী নির্বাচন করুন'
+                  : 'আগে পরিচয় যাচাইয়ের চেকবক্সে টিক দিন'
+            }
           >
-            {resetting2fa ? 'রিসেট হচ্ছে...' : '2FA রিসেট করুন'}
-          </button>
+            2FA রিসেট করুন
+          </AdminActionButton>
         </form>
       </section>
 
@@ -663,20 +698,62 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
                   </div>
                 </div>
                 {reqItem.status === 'pending' && (
-                  <button
-                    type="button"
-                    onClick={() => void handleApproveDeletion(reqItem)}
-                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#9B1C1C] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  <AdminActionButton
+                    variant="danger"
+                    icon={<AlertTriangle />}
+                    disabled={!isOnline}
+                    disabledReason="ইন্টারনেট সংযোগ নেই"
+                    onClick={() => setConfirmDeletionTarget(reqItem)}
                   >
-                    <AlertTriangle className="w-3.5 h-3.5" />
                     অনুমোদন ও অ্যানোনিমাইজ
-                  </button>
+                  </AdminActionButton>
                 )}
               </div>
             ))}
           </div>
         )}
       </section>
+
+      {/* Confirm 2FA Reset */}
+      <AdminConfirmDialog
+        open={confirmReset2faOpen}
+        title="ব্যবহারকারীর 2FA রিসেট করবেন?"
+        tone="danger"
+        confirmLabel="হ্যাঁ, 2FA রিসেট করুন"
+        loadingLabel="রিসেট হচ্ছে..."
+        cancelLabel="বাতিল"
+        loading={resetting2fa}
+        onClose={() => !resetting2fa && setConfirmReset2faOpen(false)}
+        onConfirm={() => void handleConfirmReset2fa()}
+        description={
+          <>
+            নির্বাচিত ব্যবহারকারীর ২-ধাপ যাচাইকরণ (2FA) মুছে ফেলা হবে এবং তাঁর সব চলমান সেশন লগআউট
+            হয়ে যাবে। এই কাজটি অডিট লগে সংরক্ষিত থাকবে।
+          </>
+        }
+      />
+
+      {/* Confirm Permanent Account Deletion & Anonymization */}
+      <AdminConfirmDialog
+        open={Boolean(confirmDeletionTarget)}
+        title="অ্যাকাউন্ট মুছে ফেলার অনুরোধ অনুমোদন করবেন?"
+        tone="danger"
+        confirmLabel="হ্যাঁ, অনুমোদন ও অ্যানোনিমাইজ করুন"
+        loadingLabel="প্রক্রিয়াধীন..."
+        cancelLabel="বাতিল"
+        loading={approvingDeletion}
+        onClose={() => !approvingDeletion && setConfirmDeletionTarget(null)}
+        onConfirm={() => void handleConfirmApproveDeletion()}
+        description={
+          confirmDeletionTarget ? (
+            <>
+              <strong data-no-translate="true">{confirmDeletionTarget.userName}</strong> (
+              {confirmDeletionTarget.maskedEmail})-এর ব্যক্তিগত নাম, ইমেইল, কনট্যাক্ট, টেমপ্লেট ও
+              API Key স্থায়ীভাবে মুছে/অ্যানোনিমাইজ করা হবে। এই কাজটি আর ফিরিয়ে আনা যাবে না।
+            </>
+          ) : null
+        }
+      />
     </div>
   );
 }

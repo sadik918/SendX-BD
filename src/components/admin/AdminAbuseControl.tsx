@@ -5,7 +5,6 @@ import {
   Edit3,
   Lock,
   Plus,
-  ShieldAlert,
   ShieldCheck,
   Trash2,
   Unlock,
@@ -37,6 +36,12 @@ import {
 } from '../../utils/prompt09Rules';
 import { validateBdContactPhone } from '../../utils/adminTabHelpers';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
+import {
+  AdminActionButton,
+  AdminConfirmDialog,
+  AdminSegmentedControl,
+  AdminSwitch,
+} from './AdminActionUI';
 
 interface AdminAbuseControlProps {
   actorSession?: AdminActorSession;
@@ -74,6 +79,7 @@ export function AdminAbuseControl({
   const [confirmRemoveOptOut, setConfirmRemoveOptOut] = useState<AdminGlobalOptOutItem | null>(
     null
   );
+  const [confirmRemoveWord, setConfirmRemoveWord] = useState<string | null>(null);
 
   // Campaign approval action modals
   const [rejectModalCamp, setRejectModalCamp] = useState<CampaignRecord | null>(null);
@@ -200,6 +206,7 @@ export function AdminAbuseControl({
     try {
       const res = await saveAdminAbuseSettingsApi({ ...settings, blockedWords: nextWords });
       setSettings((prev) => ({ ...prev, blockedWords: res.settings.blockedWords }));
+      setConfirmRemoveWord(null);
       const okMsg = `"${word}" ব্লক তালিকা থেকে সরানো হয়েছে।`;
       setFeedback({ type: 'ok', text: okMsg });
       onShowToast?.(okMsg, 'success');
@@ -331,76 +338,37 @@ export function AdminAbuseControl({
       </div>
 
       {/* Sub-tab bar */}
-      <div className="flex flex-wrap gap-2">
-        {canApprove && (
-          <button
-            type="button"
-            onClick={() => setSubTab('approvals')}
-            className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer inline-flex items-center gap-2 ${
-              subTab === 'approvals'
-                ? 'bg-[#0E6B5C] text-white'
-                : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
-            }`}
-          >
-            <span>অনুমোদন কিউ</span>
-            {approvalQueue.length > 0 && (
-              <span
-                className={`px-2 py-0.5 rounded-full text-xs font-bold tabular-nums ${
-                  subTab === 'approvals'
-                    ? 'bg-[#E9A426] text-[#122622]'
-                    : 'bg-[#FFF3DC] text-[#8A5A00]'
-                }`}
-              >
-                {formatNumber(approvalQueue.length)}
-              </span>
-            )}
-          </button>
-        )}
-
-        {canManageAbuse && (
-          <>
-            <button
-              type="button"
-              onClick={() => setSubTab('settings')}
-              className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
-                subTab === 'settings'
-                  ? 'bg-[#0E6B5C] text-white'
-                  : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
-              }`}
-            >
-              সুরক্ষা নিয়ম ও সীমা
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSubTab('blocked_words')}
-              className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer inline-flex items-center gap-2 ${
-                subTab === 'blocked_words'
-                  ? 'bg-[#0E6B5C] text-white'
-                  : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
-              }`}
-            >
-              <span>ব্লক তালিকা</span>
-              <span className="text-xs opacity-80 tabular-nums">
-                ({formatNumber(settings.blockedWords.length)})
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSubTab('opt_outs')}
-              className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer inline-flex items-center gap-2 ${
-                subTab === 'opt_outs'
-                  ? 'bg-[#0E6B5C] text-white'
-                  : 'bg-white border border-[#E5DED3] text-[#3B4B46]'
-              }`}
-            >
-              <span>গ্লোবাল Opt-Out</span>
-              <span className="text-xs opacity-80 tabular-nums">({formatNumber(optOuts.length)})</span>
-            </button>
-          </>
-        )}
-      </div>
+      <AdminSegmentedControl<'approvals' | 'settings' | 'blocked_words' | 'opt_outs'>
+        ariaLabel="অপব্যবহার সুরক্ষা সেকশন"
+        value={subTab}
+        onChange={setSubTab}
+        options={[
+          ...(canApprove
+            ? [
+                {
+                  value: 'approvals' as const,
+                  label: 'অনুমোদন কিউ',
+                  badge: approvalQueue.length > 0 ? formatNumber(approvalQueue.length) : undefined,
+                },
+              ]
+            : []),
+          ...(canManageAbuse
+            ? [
+                { value: 'settings' as const, label: 'সুরক্ষা নিয়ম ও সীমা' },
+                {
+                  value: 'blocked_words' as const,
+                  label: 'ব্লক তালিকা',
+                  badge: formatNumber(settings.blockedWords.length),
+                },
+                {
+                  value: 'opt_outs' as const,
+                  label: 'গ্লোবাল Opt-Out',
+                  badge: formatNumber(optOuts.length),
+                },
+              ]
+            : []),
+        ]}
+      />
 
       {feedback && (
         <div
@@ -483,42 +451,43 @@ export function AdminAbuseControl({
                 <div className="flex flex-wrap gap-2 pt-1">
                   {c.status === 'pending_approval' && (
                     <>
-                      <button
-                        type="button"
-                        disabled={saving}
+                      <AdminActionButton
+                        variant="primary"
+                        icon={<CheckCircle2 />}
+                        loading={saving}
                         onClick={() => void handleApproveCampaign(c)}
-                        className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                       >
-                        <CheckCircle2 className="w-4 h-4" /> অনুমোদন ও কিউ করুন
-                      </button>
+                        অনুমোদন ও কিউ করুন
+                      </AdminActionButton>
 
                       {c.totalRecipients > 1 && (
-                        <button
-                          type="button"
+                        <AdminActionButton
+                          variant="warning"
                           disabled={saving}
                           onClick={() => {
                             setReduceModalCamp(c);
-                            setReducedCountInput(String(Math.max(1, Math.floor(c.totalRecipients / 2))));
+                            setReducedCountInput(
+                              String(Math.max(1, Math.floor(c.totalRecipients / 2)))
+                            );
                           }}
-                          className="min-h-[40px] px-4 py-2 rounded-xl bg-[#FFF8EB] border border-[#F3D79B] text-[#8A5A00] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                         >
                           কম সংখ্যায় অনুমোদন
-                        </button>
+                        </AdminActionButton>
                       )}
                     </>
                   )}
 
-                  <button
-                    type="button"
+                  <AdminActionButton
+                    variant="danger"
+                    icon={<XCircle />}
                     disabled={saving}
                     onClick={() => {
                       setRejectModalCamp(c);
                       setRejectReason('');
                     }}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] text-[#9B1C1C] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <XCircle className="w-4 h-4" /> প্রত্যাখ্যান ও ফেরত দিন
-                  </button>
+                    প্রত্যাখ্যান ও ফেরত দিন
+                  </AdminActionButton>
                 </div>
               </div>
             ))
@@ -542,24 +511,23 @@ export function AdminAbuseControl({
               </span>
             </div>
             {locked ? (
-              <button
-                type="button"
+              <AdminActionButton
+                variant="primary"
+                icon={<Edit3 />}
                 onClick={() => setLocked(false)}
-                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Edit3 className="w-3.5 h-3.5" /> সম্পাদনা করুন
-              </button>
+                সম্পাদনা করুন
+              </AdminActionButton>
             ) : (
-              <button
-                type="button"
+              <AdminActionButton
+                variant="quiet"
                 onClick={() => {
                   setLocked(true);
                   void loadAll();
                 }}
-                className="min-h-[40px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#3B4B46] cursor-pointer"
               >
                 বাতিল
-              </button>
+              </AdminActionButton>
             )}
           </div>
 
@@ -650,7 +618,7 @@ export function AdminAbuseControl({
               </div>
 
               <div className="border-t border-[#ECE5DA] pt-5 space-y-4">
-                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <div className="flex items-center justify-between gap-3">
                   <div>
                     <span className="block text-sm font-bold text-[#122622]">
                       নতুন গ্রাহকের বড় ক্যাম্পেইন অনুমোদন সিস্টেম
@@ -659,16 +627,16 @@ export function AdminAbuseControl({
                       চালু থাকলে নতুন বা কম-ব্যবহৃত অ্যাকাউন্টের বড় ক্যাম্পেইন আগে অ্যাডমিন অনুমোদনে যাবে (OTP মুক্ত)
                     </span>
                   </div>
-                  <input
-                    type="checkbox"
-                    disabled={locked}
+                  <AdminSwitch
                     checked={settings.newCustomerApprovalEnabled}
-                    onChange={(e) =>
-                      setSettings((s) => ({ ...s, newCustomerApprovalEnabled: e.target.checked }))
+                    disabled={locked}
+                    disabledReason='পরিবর্তন করতে "সম্পাদনা করুন" চাপুন'
+                    ariaLabel="নতুন গ্রাহকের বড় ক্যাম্পেইন অনুমোদন সিস্টেম"
+                    onChange={(next) =>
+                      setSettings((s) => ({ ...s, newCustomerApprovalEnabled: next }))
                     }
-                    className="w-5 h-5 accent-[#0E6B5C]"
                   />
-                </label>
+                </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div className="space-y-1">
@@ -788,7 +756,7 @@ export function AdminAbuseControl({
                   </div>
                 </div>
 
-                <label className="flex items-center justify-between gap-3 cursor-pointer pt-1">
+                <div className="flex items-center justify-between gap-3 pt-1">
                   <div>
                     <span className="block text-sm font-bold text-[#9B1C1C]">
                       ভুল নম্বরের হার সীমা ছাড়ালে স্বয়ংক্রিয় প্রেরণ স্থগিত করুন
@@ -797,27 +765,28 @@ export function AdminAbuseControl({
                       ডিফল্ট বন্ধ থাকে — চালু করলে অতিরিক্ত ভুল নম্বরের গ্রাহকের পাঠানো সাময়িকভাবে বন্ধ হবে
                     </span>
                   </div>
-                  <input
-                    type="checkbox"
-                    disabled={locked}
+                  <AdminSwitch
                     checked={settings.autoSuspendOnInvalidRate}
-                    onChange={(e) =>
-                      setSettings((s) => ({ ...s, autoSuspendOnInvalidRate: e.target.checked }))
+                    disabled={locked}
+                    disabledReason='পরিবর্তন করতে "সম্পাদনা করুন" চাপুন'
+                    ariaLabel="ভুল নম্বরের হার সীমা ছাড়ালে স্বয়ংক্রিয় প্রেরণ স্থগিত করুন"
+                    onChange={(next) =>
+                      setSettings((s) => ({ ...s, autoSuspendOnInvalidRate: next }))
                     }
-                    className="w-5 h-5 accent-[#9B1C1C]"
                   />
-                </label>
+                </div>
               </div>
 
               {!locked && (
-                <div className="pt-2 flex justify-end">
-                  <button
+                <div className="pt-3 border-t border-[#ECE5DA] flex justify-end">
+                  <AdminActionButton
                     type="submit"
-                    disabled={saving}
-                    className="min-h-[44px] px-6 py-2.5 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                    variant="primary"
+                    loading={saving}
+                    loadingLabel="সংরক্ষণ হচ্ছে..."
                   >
-                    {saving ? 'সংরক্ষণ হচ্ছে...' : 'সুরক্ষা নিয়ম সংরক্ষণ করুন'}
-                  </button>
+                    সুরক্ষা নিয়ম সংরক্ষণ করুন
+                  </AdminActionButton>
                 </div>
               )}
             </>
@@ -844,13 +813,17 @@ export function AdminAbuseControl({
                 placeholder="নতুন ব্লক শব্দ লিখুন (বাংলা বা ইংরেজি)..."
                 className="flex-1 min-w-[200px] min-h-[42px] px-3.5 rounded-xl border border-[#D8D1C5] bg-white text-sm"
               />
-              <button
+              <AdminActionButton
                 type="submit"
-                disabled={saving || !newWord.trim()}
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                variant="primary"
+                icon={<Plus />}
+                loading={saving}
+                loadingLabel="যোগ হচ্ছে..."
+                disabled={!newWord.trim()}
+                disabledReason="প্রথমে একটি ব্লক শব্দ লিখুন"
               >
-                <Plus className="w-4 h-4" /> {saving ? 'যোগ হচ্ছে...' : 'শব্দ যোগ করুন'}
-              </button>
+                শব্দ যোগ করুন
+              </AdminActionButton>
             </div>
             {wordError && (
               <p role="alert" className="text-xs font-medium text-[#B42318]">
@@ -874,9 +847,10 @@ export function AdminAbuseControl({
                   <button
                     type="button"
                     disabled={saving}
-                    onClick={() => void handleRemoveBlockedWord(w)}
+                    onClick={() => setConfirmRemoveWord(w)}
                     aria-label={`${w} সরান`}
-                    className="text-[#9B1C1C] hover:bg-[#FDF2F2] rounded-full p-0.5 cursor-pointer"
+                    title={`${w} সরান`}
+                    className="text-[#9B1C1C] hover:bg-[#FDF2F2] rounded-full p-1 cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -914,13 +888,15 @@ export function AdminAbuseControl({
                   placeholder="কারণ (যেমন: প্রাপকের অভিযোগ)"
                   className="min-h-[42px] px-3.5 rounded-xl border border-[#D8D1C5] text-sm"
                 />
-                <button
+                <AdminActionButton
                   type="submit"
-                  disabled={saving}
-                  className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  variant="primary"
+                  icon={<UserX />}
+                  loading={saving}
+                  loadingLabel="যোগ হচ্ছে..."
                 >
-                  <UserX className="w-4 h-4" /> {saving ? 'যোগ হচ্ছে...' : 'Opt-Out যোগ করুন'}
-                </button>
+                  Opt-Out যোগ করুন
+                </AdminActionButton>
               </div>
               {optPhoneError && (
                 <p role="alert" className="text-xs font-medium text-[#B42318]">
@@ -948,14 +924,14 @@ export function AdminAbuseControl({
                         {o.reason || 'কোনো কারণ উল্লেখ নেই'} · যোগ করেছেন: {o.addedByName}
                       </p>
                     </div>
-                    <button
-                      type="button"
+                    <AdminActionButton
+                      variant="danger"
+                      icon={<Trash2 />}
                       disabled={saving}
                       onClick={() => setConfirmRemoveOptOut(o)}
-                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] text-xs font-semibold text-[#9B1C1C] inline-flex items-center gap-1 cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" /> সরান
-                    </button>
+                      সরান
+                    </AdminActionButton>
                   </div>
                 ))}
               </div>
@@ -992,21 +968,23 @@ export function AdminAbuseControl({
               placeholder="প্রত্যাখ্যানের কারণ বাংলায় লিখুন..."
               className="w-full px-3 py-2 rounded-xl border border-[#D8D1C5] text-sm"
             />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
+            <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+              <AdminActionButton
+                variant="quiet"
+                disabled={saving}
                 onClick={() => setRejectModalCamp(null)}
-                className="min-h-[40px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#3B4B46] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
+              </AdminActionButton>
+              <AdminActionButton
                 type="submit"
-                disabled={saving || !rejectReason.trim()}
-                className="min-h-[40px] px-4 rounded-xl bg-[#9B1C1C] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                variant="dangerSolid"
+                loading={saving}
+                disabled={!rejectReason.trim()}
+                disabledReason="প্রত্যাখ্যানের কারণ লিখুন"
               >
                 প্রত্যাখ্যান ও ফেরত নিশ্চিত করুন
-              </button>
+              </AdminActionButton>
             </div>
           </form>
         </div>
@@ -1041,57 +1019,59 @@ export function AdminAbuseControl({
               onChange={(e) => setReducedCountInput(e.target.value)}
               className="w-full min-h-[42px] px-3 rounded-xl border border-[#D8D1C5] text-sm tabular-nums"
             />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
+            <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-[#ECE5DA]">
+              <AdminActionButton
+                variant="quiet"
+                disabled={saving}
                 onClick={() => setReduceModalCamp(null)}
-                className="min-h-[40px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#3B4B46] cursor-pointer"
               >
                 বাতিল
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="min-h-[40px] px-4 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold cursor-pointer"
-              >
+              </AdminActionButton>
+              <AdminActionButton type="submit" variant="primary" loading={saving}>
                 প্রস্তাব পাঠান
-              </button>
+              </AdminActionButton>
             </div>
           </form>
         </div>
       )}
 
-      {/* Confirm Remove Global Opt-Out Modal */}
-      {confirmRemoveOptOut && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
-          <div className="bg-white rounded-[16px] max-w-sm w-full p-5 space-y-4 shadow-xl">
-            <div className="flex items-center gap-2 text-[#9B1C1C]">
-              <ShieldAlert className="w-5 h-5" />
-              <h3 className="text-base font-bold">Opt-Out নম্বর অপসারণ নিশ্চিত করুন</h3>
-            </div>
-            <p className="text-sm text-[#3B4B46]">
-              আপনি কি নিশ্চিত যে <span className="font-mono font-bold">{confirmRemoveOptOut.maskedPhone}</span> গ্লোবাল Opt-Out তালিকা থেকে সরাতে চান? এই কাজটি অডিট লগে সংরক্ষিত হবে।
+      {/* Confirm Remove Global Opt-Out Dialog */}
+      <AdminConfirmDialog
+        open={Boolean(confirmRemoveOptOut)}
+        title="Opt-Out নম্বর অপসারণ নিশ্চিত করুন"
+        tone="danger"
+        loading={saving}
+        confirmLabel="হ্যাঁ, অপসারণ করুন"
+        onClose={() => setConfirmRemoveOptOut(null)}
+        onConfirm={() => void handleConfirmRemoveOptOut()}
+        description={
+          confirmRemoveOptOut ? (
+            <p>
+              আপনি কি নিশ্চিত যে{' '}
+              <span className="font-mono font-bold">{confirmRemoveOptOut.maskedPhone}</span>{' '}
+              গ্লোবাল Opt-Out তালিকা থেকে সরাতে চান? এই কাজটি অডিট লগে সংরক্ষিত হবে।
             </p>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmRemoveOptOut(null)}
-                className="min-h-[40px] px-4 rounded-xl border border-[#D8D1C5] text-sm font-semibold cursor-pointer"
-              >
-                বাতিল
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => void handleConfirmRemoveOptOut()}
-                className="min-h-[40px] px-4 rounded-xl bg-[#9B1C1C] text-white text-sm font-semibold cursor-pointer"
-              >
-                হ্যাঁ, অপসারণ করুন
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          ) : null
+        }
+      />
+
+      {/* Confirm Remove Blocked Word Dialog */}
+      <AdminConfirmDialog
+        open={Boolean(confirmRemoveWord)}
+        title="ব্লক শব্দ সরাবেন?"
+        tone="danger"
+        loading={saving}
+        confirmLabel="হ্যাঁ, সরান"
+        onClose={() => setConfirmRemoveWord(null)}
+        onConfirm={() => confirmRemoveWord && void handleRemoveBlockedWord(confirmRemoveWord)}
+        description={
+          confirmRemoveWord ? (
+            <p>
+              <strong>&ldquo;{confirmRemoveWord}&rdquo;</strong> ব্লক তালিকা থেকে সরিয়ে দিলে এই শব্দযুক্ত ক্যাম্পেইন আর স্বয়ংক্রিয়ভাবে অনুমোদন কিউয়ে আটকাবে না।
+            </p>
+          ) : null
+        }
+      />
     </div>
   );
 }

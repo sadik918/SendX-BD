@@ -42,6 +42,11 @@ import { formatDateOnly, formatDateTime, formatNumber } from '../../utils/smsUti
 import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
 import { usePreferences } from '../PreferencesContext';
+import {
+  AdminActionButton,
+  AdminConfirmDialog,
+  AdminSegmentedControl,
+} from './AdminActionUI';
 
 interface AdminLicencesProps {
   licences: LicenceRecord[];
@@ -107,6 +112,7 @@ function TenantSelfServiceLicenceView({
 
   const [durationHours, setDurationHours] = useState<number>(24);
   const [supportBusy, setSupportBusy] = useState(false);
+  const [confirmRevokeSupport, setConfirmRevokeSupport] = useState(false);
   const [seedBusy, setSeedBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -186,14 +192,13 @@ function TenantSelfServiceLicenceView({
           {tr('লাইসেন্স ও ব্যবহারের সীমা', 'Licence & Usage Limits')}
         </h1>
         {onRefresh && (
-          <button
-            type="button"
+          <AdminActionButton
+            variant="secondary"
+            icon={<RefreshCw />}
             onClick={onRefresh}
-            className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm font-semibold text-[#122622] inline-flex items-center gap-2 cursor-pointer"
           >
-            <RefreshCw className="w-4 h-4" />
             {tr('রিফ্রেশ', 'Refresh')}
-          </button>
+          </AdminActionButton>
         )}
       </div>
 
@@ -289,18 +294,16 @@ function TenantSelfServiceLicenceView({
             {tr('অনুমোদিত কোটা ও বর্তমান ব্যবহার', 'Allowed Quotas & Current Usage')}
           </h2>
           {tenantStatus.edition !== 'single_user' && (
-            <button
-              type="button"
-              disabled={seedBusy}
+            <AdminActionButton
+              variant="secondary"
+              icon={<Plus />}
+              loading={seedBusy}
+              loadingLabel={tr('তৈরি হচ্ছে...', 'Creating...')}
               onClick={() => void handleSeedPlans()}
               data-testid="seed-tenant-plans-btn"
-              className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-[#D8D1C5] bg-white hover:bg-[#FAF6F0] text-xs font-semibold text-[#122622] inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
             >
-              <Plus className="w-3.5 h-3.5 brand-text" />
-              {seedBusy
-                ? tr('তৈরি হচ্ছে...', 'Creating...')
-                : tr('নতুন স্টার্টার প্ল্যান তৈরি করুন', 'Create Starter Plans')}
-            </button>
+              {tr('নতুন স্টার্টার প্ল্যান তৈরি করুন', 'Create Starter Plans')}
+            </AdminActionButton>
           )}
         </div>
 
@@ -382,30 +385,27 @@ function TenantSelfServiceLicenceView({
           )}
 
           {support.enabled ? (
-            <button
-              type="button"
-              disabled={supportBusy}
-              onClick={() => void handleToggleSupport(false)}
+            <AdminActionButton
+              variant="danger"
+              icon={<ShieldAlert />}
+              loading={supportBusy}
+              loadingLabel={tr('বন্ধ হচ্ছে...', 'Disabling...')}
+              onClick={() => setConfirmRevokeSupport(true)}
               data-testid="disable-support-access-btn"
-              className="min-h-[42px] px-4 py-2 rounded-xl border border-[#F0C8C8] bg-[#FDF2F2] text-[#9B1C1C] text-sm font-semibold disabled:opacity-60 cursor-pointer"
             >
-              {supportBusy
-                ? tr('বন্ধ হচ্ছে...', 'Disabling...')
-                : tr('সাপোর্ট-অ্যাক্সেস এখনই বন্ধ করুন', 'Revoke Support Access')}
-            </button>
+              {tr('সাপোর্ট-অ্যাক্সেস এখনই বন্ধ করুন', 'Revoke Support Access')}
+            </AdminActionButton>
           ) : (
-            <button
-              type="button"
-              disabled={supportBusy}
+            <AdminActionButton
+              variant="primary"
+              icon={<CheckCircle2 />}
+              loading={supportBusy}
+              loadingLabel={tr('চালু হচ্ছে...', 'Enabling...')}
               onClick={() => void handleToggleSupport(true)}
               data-testid="enable-support-access-btn"
-              className="min-h-[42px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer"
             >
-              <CheckCircle2 className="w-4 h-4" />
-              {supportBusy
-                ? tr('চালু হচ্ছে...', 'Enabling...')
-                : tr('সাপোর্ট-অ্যাক্সেস চালু করুন', 'Enable Support Access')}
-            </button>
+              {tr('সাপোর্ট-অ্যাক্সেস চালু করুন', 'Enable Support Access')}
+            </AdminActionButton>
           )}
 
           {support.enabled && support.remainingHours !== null && (
@@ -443,6 +443,26 @@ function TenantSelfServiceLicenceView({
           </div>
         )}
       </div>
+
+      <AdminConfirmDialog
+        open={confirmRevokeSupport}
+        title="সাপোর্ট-অ্যাক্সেস বন্ধ করবেন?"
+        tone="danger"
+        confirmLabel="হ্যাঁ, এখনই বন্ধ করুন"
+        loadingLabel="বন্ধ হচ্ছে..."
+        cancelLabel="বাতিল"
+        loading={supportBusy}
+        onClose={() => !supportBusy && setConfirmRevokeSupport(false)}
+        onConfirm={() => {
+          void handleToggleSupport(false).then(() => setConfirmRevokeSupport(false));
+        }}
+        description={
+          <>
+            সাপোর্ট-অ্যাক্সেস বন্ধ করলে মূল প্ল্যাটফর্ম মালিক আর আপনার গেটওয়ে কিউ বা ডেলিভারি ত্রুটি
+            পরিদর্শন করতে পারবেন না।
+          </>
+        }
+      />
     </div>
   );
 }
@@ -702,24 +722,24 @@ function PlatformLicencesManager({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">লাইসেন্স</h1>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setMobileFilterOpen(true)}
-            className="md:hidden min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm font-semibold text-[#2A3A35] inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Filter className="w-4 h-4" />
-            ফিল্টার{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
-          </button>
-          <button
-            type="button"
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="md:hidden">
+            <AdminActionButton
+              variant="secondary"
+              icon={<Filter />}
+              onClick={() => setMobileFilterOpen(true)}
+            >
+              ফিল্টার{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
+            </AdminActionButton>
+          </div>
+          <AdminActionButton
+            variant="primary"
+            icon={<Plus />}
             onClick={handleOpenCreate}
             data-testid="create-licence-btn"
-            className="min-h-[44px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
           >
-            <Plus className="w-4 h-4" />
             নতুন লাইসেন্স
-          </button>
+          </AdminActionButton>
         </div>
       </div>
 
@@ -735,51 +755,31 @@ function PlatformLicencesManager({
       <div className="hidden md:flex flex-wrap items-center justify-between gap-3 card-surface p-4 border border-[#ECE5DA]">
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold text-[#5A6A65]">অবস্থা:</span>
-          {(
-            [
-              { id: 'all', label: 'সব' },
-              { id: 'active', label: 'সক্রিয়' },
-              { id: 'expired', label: 'মেয়াদ শেষ' },
-              { id: 'revoked', label: 'বন্ধ করা' },
-            ] as const
-          ).map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => setStatusFilter(f.id)}
-              className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                statusFilter === f.id
-                  ? 'brand-bg text-white'
-                  : 'bg-[#FAF6F0] text-[#3B4B46] hover:bg-[#F0EAE1]'
-              }`}
-            >
-              {f.label}
-            </button>
-          ))}
+          <AdminSegmentedControl
+            ariaLabel="লাইসেন্স অবস্থা ফিল্টার"
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={[
+              { value: 'all', label: 'সব' },
+              { value: 'active', label: 'সক্রিয়' },
+              { value: 'expired', label: 'মেয়াদ শেষ' },
+              { value: 'revoked', label: 'বন্ধ করা' },
+            ]}
+          />
         </div>
 
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold text-[#5A6A65]">এডিশন:</span>
-          {(
-            [
-              { id: 'all', label: 'সব' },
-              { id: 'single_user', label: 'Single-User' },
-              { id: 'provider', label: 'Provider' },
-            ] as const
-          ).map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => setEditionFilter(f.id)}
-              className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                editionFilter === f.id
-                  ? 'brand-bg text-white'
-                  : 'bg-[#FAF6F0] text-[#3B4B46] hover:bg-[#F0EAE1]'
-              }`}
-            >
-              {f.label}
-            </button>
-          ))}
+          <AdminSegmentedControl
+            ariaLabel="লাইসেন্স এডিশন ফিল্টার"
+            value={editionFilter}
+            onChange={setEditionFilter}
+            options={[
+              { value: 'all', label: 'সব' },
+              { value: 'single_user', label: 'Single-User' },
+              { value: 'provider', label: 'Provider' },
+            ]}
+          />
         </div>
       </div>
 
@@ -852,17 +852,17 @@ function PlatformLicencesManager({
                   <span className="text-[11px] text-[#6B7A75] tabular-nums">
                     তৈরি: {formatDateOnly(lic.createdAt)} · সংরক্ষিত
                   </span>
-                  <button
-                    type="button"
+                  <AdminActionButton
+                    variant="secondary"
+                    icon={<Eye />}
                     onClick={() => {
                       setSelectedId(lic.id);
                       setActionMode(null);
                       setActionFeedback(null);
                     }}
-                    className="min-h-[38px] px-3.5 py-1.5 rounded-lg brand-soft-bg brand-text text-xs font-semibold cursor-pointer"
                   >
                     বিস্তারিত
-                  </button>
+                  </AdminActionButton>
                 </div>
               </div>
             ))}
@@ -929,17 +929,17 @@ function PlatformLicencesManager({
                         </span>
                       </td>
                       <td className="px-4 py-3.5 text-right whitespace-nowrap">
-                        <button
-                          type="button"
+                        <AdminActionButton
+                          variant="secondary"
+                          icon={<Eye />}
                           onClick={() => {
                             setSelectedId(lic.id);
                             setActionMode(null);
                             setActionFeedback(null);
                           }}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] cursor-pointer"
                         >
                           বিস্তারিত
-                        </button>
+                        </AdminActionButton>
                       </td>
                     </tr>
                   ))}
@@ -1011,23 +1011,21 @@ function PlatformLicencesManager({
           </div>
 
           <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
+            <AdminActionButton
+              variant="quiet"
               onClick={() => {
                 setStatusFilter('all');
                 setEditionFilter('all');
               }}
-              className="min-h-[42px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
             >
               রিসেট
-            </button>
-            <button
-              type="button"
+            </AdminActionButton>
+            <AdminActionButton
+              variant="primary"
               onClick={() => setMobileFilterOpen(false)}
-              className="min-h-[42px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer"
             >
               প্রয়োগ করুন
-            </button>
+            </AdminActionButton>
           </div>
         </div>
       </Modal>
@@ -1197,21 +1195,22 @@ function PlatformLicencesManager({
           )}
 
           <div className="flex justify-end gap-2.5 pt-2">
-            <button
-              type="button"
+            <AdminActionButton
+              variant="quiet"
               disabled={creating}
               onClick={() => setCreateOpen(false)}
-              className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
             >
               বাতিল
-            </button>
-            <button
+            </AdminActionButton>
+            <AdminActionButton
               type="submit"
-              disabled={creating}
-              className="min-h-[44px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
+              variant="primary"
+              icon={<Plus />}
+              loading={creating}
+              loadingLabel="তৈরি হচ্ছে..."
             >
-              {creating ? 'তৈরি হচ্ছে...' : 'লাইসেন্স তৈরি করুন'}
-            </button>
+              লাইসেন্স তৈরি করুন
+            </AdminActionButton>
           </div>
         </form>
       </Modal>
@@ -1254,21 +1253,19 @@ function PlatformLicencesManager({
             </div>
 
             <div className="flex flex-wrap justify-end gap-2.5">
-              <button
-                type="button"
+              <AdminActionButton
+                variant="primary"
+                icon={copiedNewKey ? <Check /> : <Copy />}
                 onClick={() => void handleCopyKey(createdResult.licenceKey)}
-                className="min-h-[44px] px-4 py-2 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
               >
-                {copiedNewKey ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
                 {copiedNewKey ? 'কপি হয়েছে' : 'কী কপি করুন'}
-              </button>
-              <button
-                type="button"
+              </AdminActionButton>
+              <AdminActionButton
+                variant="quiet"
                 onClick={() => setCreatedResult(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
               >
                 সংরক্ষণ করেছি, বন্ধ করুন
-              </button>
+              </AdminActionButton>
             </div>
           </div>
         )}
@@ -1386,51 +1383,46 @@ function PlatformLicencesManager({
 
               {/* Action Buttons */}
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="secondary"
+                  icon={<Calendar />}
                   onClick={() => openDetailAction('extend')}
-                  className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Calendar className="w-3.5 h-3.5 brand-text" />
                   মেয়াদ বাড়ান
-                </button>
+                </AdminActionButton>
 
                 {selectedLicence.status === 'revoked' ? (
-                  <button
-                    type="button"
+                  <AdminActionButton
+                    variant="primary"
+                    icon={<RefreshCw />}
                     onClick={() => openDetailAction('reactivate')}
-                    className="min-h-[40px] px-3 py-1.5 rounded-xl brand-bg text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
                     পুনরায় চালু করুন
-                  </button>
+                  </AdminActionButton>
                 ) : (
-                  <button
-                    type="button"
+                  <AdminActionButton
+                    variant="danger"
+                    icon={<ShieldAlert />}
                     onClick={() => openDetailAction('revoke')}
-                    className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#F0C8C8] bg-[#FDF2F2] text-[#9B1C1C] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <ShieldAlert className="w-3.5 h-3.5" />
                     বন্ধ করুন
-                  </button>
+                  </AdminActionButton>
                 )}
 
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="warning"
+                  icon={<RotateCcw />}
                   onClick={() => openDetailAction('reset_binding')}
-                  className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#F3D79B] bg-[#FFF8EB] text-[#8A5A00] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
                   ফোন বাইন্ডিং রিসেট
-                </button>
+                </AdminActionButton>
 
-                <button
-                  type="button"
+                <AdminActionButton
+                  variant="secondary"
                   onClick={() => openDetailAction('note')}
-                  className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#D8D1C5] text-xs font-semibold text-[#4E5E59] hover:bg-[#FAF6F0] cursor-pointer"
                 >
                   নোট সম্পাদনা
-                </button>
+                </AdminActionButton>
               </div>
 
               {/* Action Confirmation Inline Form */}
@@ -1509,21 +1501,21 @@ function PlatformLicencesManager({
                   )}
 
                   <div className="flex justify-end gap-2">
-                    <button
-                      type="button"
+                    <AdminActionButton
+                      variant="quiet"
                       disabled={actionSaving}
                       onClick={() => setActionMode(null)}
-                      className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-[#D8D1C5] bg-white text-xs font-semibold text-[#4E5E59] cursor-pointer"
                     >
                       বাতিল
-                    </button>
-                    <button
+                    </AdminActionButton>
+                    <AdminActionButton
                       type="submit"
-                      disabled={actionSaving}
-                      className="min-h-[38px] px-4 py-1.5 rounded-lg brand-bg text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+                      variant={actionMode === 'revoke' ? 'dangerSolid' : 'primary'}
+                      loading={actionSaving}
+                      loadingLabel="সংরক্ষণ হচ্ছে..."
                     >
-                      {actionSaving ? 'সংরক্ষণ হচ্ছে...' : 'নিশ্চিত করুন'}
-                    </button>
+                      নিশ্চিত করুন
+                    </AdminActionButton>
                   </div>
                 </form>
               )}

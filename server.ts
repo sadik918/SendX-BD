@@ -114,7 +114,14 @@ import {
 import { evaluateTenantBoundary, normalizeTenantId } from './src/utils/prompt13Rules';
 import { registerFeatureRoutes } from './src/server/featureRoutes';
 
-import firebaseConfig from './src/config/firebaseConfig';
+import firebaseConfig, {
+  APP_ENVIRONMENT,
+  FIREBASE_ENV_SELECTION,
+} from './src/config/firebaseConfig';
+import {
+  isEnvironmentHeaderMismatch,
+  SENDX_ENV_HEADER,
+} from './src/utils/environmentRules';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -722,6 +729,10 @@ async function startServer() {
     const allowed = new Set<string>([
       'https://sendxbd.web.app',
       'https://sendxbd.firebaseapp.com',
+      'https://sendx-bd-test.web.app',
+      'https://sendx-bd-test.firebaseapp.com',
+      'https://sendxbd-test.web.app',
+      'https://sendxbd-test.firebaseapp.com',
       'http://localhost:3000',
       'http://127.0.0.1:3000',
     ]);
@@ -771,7 +782,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Authorization, Content-Type, X-API-Key, Idempotency-Key, X-Device-Key, x-sendx-session, x-sendx-tenant, x-sendx-tenant-slug'
+        'Authorization, Content-Type, X-API-Key, Idempotency-Key, X-Device-Key, X-SendX-Env, x-sendx-session, x-sendx-tenant, x-sendx-tenant-slug'
       );
       res.setHeader('Access-Control-Max-Age', '600');
     }
@@ -785,10 +796,24 @@ async function startServer() {
   // Global security headers, CSP (with per-website /recharge frame-ancestors), rate limits & maintenance guard
   app.use(createPrompt11Middleware(getBackendService));
 
-  // Basic security headers for API responses
-  app.use('/api', (_req, res, next) => {
+  // Basic security headers + strict TEST/PRODUCTION cross-environment isolation guard
+  app.use('/api', (req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader(SENDX_ENV_HEADER, APP_ENVIRONMENT);
+
+    if (req.path !== '/v1/health' && req.path !== '/environment') {
+      const clientEnv = req.header(SENDX_ENV_HEADER);
+      if (isEnvironmentHeaderMismatch(APP_ENVIRONMENT, clientEnv)) {
+        res.status(409).json({
+          ok: false,
+          errorCode: 'ENVIRONMENT_MISMATCH',
+          message:
+            'টেস্ট এবং প্রোডাকশন পরিবেশের মধ্যে ক্রস-রিকোয়েস্ট অনুমোদিত নয়। সঠিক সাইট ও API URL ব্যবহার করুন।',
+        });
+        return;
+      }
+    }
     next();
   });
 
@@ -799,7 +824,22 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
+      environment: APP_ENVIRONMENT,
       time: new Date().toISOString(),
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 0a. Public Environment Metadata (/api/environment — non-sensitive only)
+  // ---------------------------------------------------------------------------
+  app.get('/api/environment', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      environment: APP_ENVIRONMENT,
+      projectId: firebaseConfig.projectId,
+      isTestProjectConfigured: FIREBASE_ENV_SELECTION.isTestProjectConfigured,
+      isIsolated: FIREBASE_ENV_SELECTION.isIsolated,
     });
   });
 

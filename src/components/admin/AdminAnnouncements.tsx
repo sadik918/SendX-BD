@@ -21,9 +21,14 @@ import {
   validateAnnouncementInput,
 } from '../../utils/adminTabHelpers';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
-import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
 import { usePreferences } from '../PreferencesContext';
+import {
+  AdminActionButton,
+  AdminConfirmDialog,
+  AdminSegmentedControl,
+  AdminSwitch,
+} from './AdminActionUI';
 
 interface AdminAnnouncementsProps {
   adminUid: string;
@@ -324,26 +329,19 @@ export function AdminAnnouncements({
               <span className="block text-xs font-semibold text-[#2A3A35]">
                 {tr('ধরন / রঙ', 'Banner Tone')}
               </span>
-              <div className="grid grid-cols-3 gap-2">
-                {(['info', 'warning', 'success'] as const).map((t) => {
+              <AdminSegmentedControl<AnnouncementTone>
+                ariaLabel={tr('ধরন / রঙ', 'Banner Tone')}
+                value={tone}
+                onChange={setTone}
+                className="w-full"
+                options={(['info', 'warning', 'success'] as const).map((t) => {
                   const cfg = toneStyles(t);
-                  const active = tone === t;
-                  return (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => setTone(t)}
-                      className={`min-h-[38px] px-2.5 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer transition-colors ${
-                        active
-                          ? 'bg-[#0E6B5C] text-white border-[#0E6B5C]'
-                          : 'bg-white text-[#4E5E59] border-[#D8D1C5] hover:bg-[#FAF6F0]'
-                      }`}
-                    >
-                      {tr(cfg.labelBn, cfg.labelEn)}
-                    </button>
-                  );
+                  return {
+                    value: t,
+                    label: tr(cfg.labelBn, cfg.labelEn),
+                  };
                 })}
-              </div>
+              />
             </div>
 
             {/* Schedule Window */}
@@ -432,15 +430,12 @@ export function AdminAnnouncements({
               </p>
             )}
 
-            <label className="flex items-center gap-2.5 text-xs font-semibold text-[#2A3A35] cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={isActive}
-                onChange={(e) => setIsActive(e.target.checked)}
-                className="w-4 h-4 accent-[#0E6B5C]"
-              />
-              <span>{tr('তৈরি করার সাথে সাথে সক্রিয় রাখুন', 'Publish active immediately')}</span>
-            </label>
+            <AdminSwitch
+              checked={isActive}
+              onChange={setIsActive}
+              ariaLabel={tr('তৈরি করার সাথে সাথে সক্রিয় রাখুন', 'Publish active immediately')}
+              label={tr('তৈরি করার সাথে সাথে সক্রিয় রাখুন', 'Publish active immediately')}
+            />
 
             {/* Live Merchant Preview */}
             <div className="space-y-1.5 pt-1">
@@ -476,16 +471,18 @@ export function AdminAnnouncements({
               </div>
             </div>
 
-            <button
+            <AdminActionButton
               type="submit"
-              disabled={saving || !isOnline}
-              className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+              variant="primary"
+              fullWidth
+              icon={<Plus />}
+              loading={saving}
+              loadingLabel={tr('সংরক্ষণ হচ্ছে...', 'Publishing...')}
+              disabled={!isOnline}
+              disabledReason="ইন্টারনেট সংযোগ বিচ্ছিন্ন"
             >
-              <Plus className="w-4 h-4" />
-              {saving
-                ? tr('সংরক্ষণ হচ্ছে...', 'Publishing...')
-                : tr('ঘোষণা যুক্ত করুন', 'Publish Announcement')}
-            </button>
+              {tr('ঘোষণা যুক্ত করুন', 'Publish Announcement')}
+            </AdminActionButton>
           </form>
         </section>
 
@@ -568,28 +565,25 @@ export function AdminAnnouncements({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          disabled={togglingId === item.id || !isOnline}
+                      <div className="flex items-center gap-2 shrink-0">
+                        <AdminActionButton
+                          variant={item.isActive ? 'warning' : 'secondary'}
+                          icon={<Power />}
+                          loading={togglingId === item.id}
+                          disabled={!isOnline}
+                          disabledReason="ইন্টারনেট সংযোগ বিচ্ছিন্ন"
                           onClick={() => void handleToggle(item)}
-                          className={`min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
-                            item.isActive
-                              ? 'border-[#D8D1C5] text-[#4E5E59] hover:bg-[#FAF6F0]'
-                              : 'border-[#0E6B5C]/30 bg-[#EEF6F4] text-[#0E6B5C] hover:bg-[#DDF0EB]'
-                          }`}
                         >
-                          <Power className="w-3.5 h-3.5" />
                           {item.isActive ? tr('বন্ধ করুন', 'Pause') : tr('চালু করুন', 'Activate')}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget(item)}
+                        </AdminActionButton>
+                        <AdminActionButton
+                          variant="danger"
+                          iconOnly
+                          icon={<Trash2 />}
                           aria-label={tr('ঘোষণা মুছুন', 'Delete announcement')}
-                          className="min-h-[36px] min-w-[36px] rounded-lg border border-[#F0C8C8] text-[#9B1C1C] hover:bg-[#FDF2F2] flex items-center justify-center cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                          title={tr('ঘোষণা মুছুন', 'Delete announcement')}
+                          onClick={() => setDeleteTarget(item)}
+                        />
                       </div>
                     </div>
 
@@ -619,41 +613,26 @@ export function AdminAnnouncements({
         </section>
       </div>
 
-      {/* Delete Confirmation Modal */}
-      <Modal
+      {/* Delete Confirmation Dialog */}
+      <AdminConfirmDialog
         open={Boolean(deleteTarget)}
         title={tr('ঘোষণা ব্যানার মুছে ফেলুন', 'Delete Announcement')}
-        onClose={() => !deleting && setDeleteTarget(null)}
-      >
-        {deleteTarget && (
-          <div className="space-y-4">
-            <p className="text-sm text-[#2A3A35]">
-              {tr(
+        tone="danger"
+        loading={deleting}
+        loadingLabel={tr('মুছে ফেলা হচ্ছে...', 'Deleting...')}
+        confirmLabel={tr('মুছে ফেলুন', 'Delete')}
+        cancelLabel={tr('বাতিল', 'Cancel')}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+        description={
+          deleteTarget
+            ? tr(
                 `আপনি কি নিশ্চিত "${deleteTarget.title}" ঘোষণাটি স্থায়ীভাবে মুছে ফেলতে চান?`,
                 `Are you sure you want to permanently delete "${deleteTarget.title}"?`
-              )}
-            </p>
-            <div className="flex justify-end gap-2.5">
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => setDeleteTarget(null)}
-                className="min-h-[42px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
-              >
-                {tr('বাতিল', 'Cancel')}
-              </button>
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => void handleConfirmDelete()}
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#9B1C1C] hover:bg-[#7F1D1D] text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
-              >
-                {deleting ? tr('মুছে ফেলা হচ্ছে...', 'Deleting...') : tr('মুছে ফেলুন', 'Delete')}
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+              )
+            : ''
+        }
+      />
     </div>
   );
 }

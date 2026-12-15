@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Banknote,
   Check,
   Lock,
   Pencil,
@@ -15,13 +16,19 @@ import {
   adminTogglePlanActiveApi,
   seedInitialAdminDataIfEmpty,
 } from '../../services/firestoreService';
-import type { PlanRecord } from '../../types/models';
+import type { AdminActorSession, PlanRecord } from '../../types/models';
+import type { AdminTabId } from '../../utils/portalRules';
+import { canActorAccessTab } from '../../utils/prompt09Rules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
+import { AdminActionButton, AdminConfirmDialog } from './AdminActionUI';
+import { AdminBillingNavStrip } from './AdminBillingNavStrip';
 
 interface AdminPlansEditorProps {
   plans: PlanRecord[];
   loading: boolean;
+  actorSession?: AdminActorSession;
+  onNavigateTab?: (tab: AdminTabId) => void;
   onShowToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -32,7 +39,13 @@ interface PlanDraft {
   isPopular: boolean;
 }
 
-export function AdminPlansEditor({ plans, loading, onShowToast }: AdminPlansEditorProps) {
+export function AdminPlansEditor({
+  plans,
+  loading,
+  actorSession,
+  onNavigateTab,
+  onShowToast,
+}: AdminPlansEditorProps) {
   const [editingPlanId, setEditingPlanId] = useState<string | null>(null);
   const [draft, setDraft] = useState<PlanDraft | null>(null);
   const [saving, setSaving] = useState(false);
@@ -230,30 +243,46 @@ export function AdminPlansEditor({ plans, loading, onShowToast }: AdminPlansEdit
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl sm:text-3xl font-bold text-[#122622]">প্ল্যান সম্পাদনা</h1>
         <div className="flex flex-wrap items-center gap-2">
-          {plans.length === 0 && !loading && (
-            <button
-              type="button"
-              disabled={seeding}
-              onClick={() => void handleSeedDefaults()}
-              className="min-h-[42px] px-4 py-2 rounded-xl border border-[#0E6B5C]/30 text-[#0E6B5C] text-sm font-semibold hover:bg-[#EEF6F4] disabled:opacity-60 cursor-pointer"
+          {onNavigateTab && (!actorSession || canActorAccessTab(actorSession, 'plan_payments')) && (
+            <AdminActionButton
+              variant="secondary"
+              icon={<Banknote />}
+              data-testid="plans-editor-go-payments-btn"
+              onClick={() => onNavigateTab('plan_payments')}
             >
-              {seeding ? 'তৈরি হচ্ছে...' : 'প্রাথমিক প্ল্যান তৈরি করুন'}
-            </button>
+              প্ল্যান পেমেন্ট
+            </AdminActionButton>
           )}
-          <button
-            type="button"
+          {plans.length === 0 && !loading && (
+            <AdminActionButton
+              variant="secondary"
+              loading={seeding}
+              loadingLabel="তৈরি হচ্ছে..."
+              onClick={() => void handleSeedDefaults()}
+            >
+              প্রাথমিক প্ল্যান তৈরি করুন
+            </AdminActionButton>
+          )}
+          <AdminActionButton
+            variant="primary"
+            icon={<Plus />}
             data-testid="create-new-plan-btn"
             onClick={() => {
               setCreateErr(null);
               setCreateOpen(true);
             }}
-            className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] inline-flex items-center gap-2 cursor-pointer"
           >
-            <Plus className="w-4 h-4" />
             নতুন প্ল্যান যোগ করুন
-          </button>
+          </AdminActionButton>
         </div>
       </div>
+
+      {/* Cross-Navigation Strip */}
+      <AdminBillingNavStrip
+        activeTab="plans"
+        actorSession={actorSession}
+        onNavigateTab={onNavigateTab}
+      />
 
       {savedNotice && (
         <div
@@ -324,18 +353,15 @@ export function AdminPlansEditor({ plans, loading, onShowToast }: AdminPlansEdit
                   </div>
 
                   {!isEditing && (
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => startEdit(plan)}
-                        data-testid={`edit-plan-${plan.id}`}
-                        className="min-h-[36px] px-2.5 py-1.5 rounded-xl border border-[#0E6B5C]/25 text-[#0E6B5C] text-xs font-semibold inline-flex items-center gap-1 hover:bg-[#EEF6F4] cursor-pointer disabled:opacity-50"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                        সম্পাদনা
-                      </button>
-                    </div>
+                    <AdminActionButton
+                      variant="secondary"
+                      icon={<Pencil />}
+                      disabled={isBusy}
+                      onClick={() => startEdit(plan)}
+                      data-testid={`edit-plan-${plan.id}`}
+                    >
+                      সম্পাদনা
+                    </AdminActionButton>
                   )}
                 </div>
 
@@ -424,53 +450,51 @@ export function AdminPlansEditor({ plans, loading, onShowToast }: AdminPlansEdit
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={isBusy}
+                      <AdminActionButton
+                        variant={isActive ? 'warning' : 'secondary'}
+                        icon={<Power />}
+                        loading={isBusy}
+                        loadingLabel="আপডেট হচ্ছে..."
                         onClick={() => void handleToggleActive(plan)}
                         data-testid={`toggle-plan-active-${plan.id}`}
-                        className={`flex-1 min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 ${
-                          isActive
-                            ? 'border-[#E9A426]/60 text-[#8A5A00] hover:bg-[#FFF8EB]'
-                            : 'border-[#0E6B5C]/40 text-[#0E6B5C] hover:bg-[#EEF6F4]'
-                        }`}
+                        className="flex-1"
                       >
-                        <Power className="w-3.5 h-3.5" />
-                        {isBusy ? 'আপডেট হচ্ছে...' : isActive ? 'নিষ্ক্রিয় করুন' : 'সক্রিয় করুন'}
-                      </button>
-                      <button
-                        type="button"
+                        {isActive ? 'নিষ্ক্রিয় করুন' : 'সক্রিয় করুন'}
+                      </AdminActionButton>
+                      <AdminActionButton
+                        variant="danger"
+                        icon={<Trash2 />}
+                        iconOnly
                         disabled={isBusy}
                         onClick={() => setDeleteTarget(plan)}
                         data-testid={`delete-plan-${plan.id}`}
                         aria-label={`${plan.name} মুছে ফেলুন`}
-                        className="min-h-[38px] min-w-[38px] px-2.5 rounded-xl border border-[#F0C8C8] text-[#9B1C1C] hover:bg-[#FDF2F2] inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                        title={`${plan.name} মুছে ফেলুন`}
+                      />
                     </div>
                   </div>
                 ) : (
-                  <div className="flex items-center gap-2 pt-2 border-t border-[#F0EAE1]">
-                    <button
-                      type="button"
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#F0EAE1]">
+                    <AdminActionButton
+                      variant="quiet"
+                      icon={<X />}
                       disabled={saving}
                       onClick={cancelEdit}
-                      className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] inline-flex items-center justify-center gap-1 cursor-pointer"
+                      className="flex-1"
                     >
-                      <X className="w-4 h-4" />
                       বাতিল
-                    </button>
-                    <button
-                      type="button"
-                      disabled={saving}
+                    </AdminActionButton>
+                    <AdminActionButton
+                      variant="primary"
+                      icon={<Check />}
+                      loading={saving}
+                      loadingLabel="সংরক্ষণ হচ্ছে..."
                       data-testid={`save-plan-${plan.id}`}
                       onClick={() => void handleSave(plan)}
-                      className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold inline-flex items-center justify-center gap-1 hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+                      className="flex-1"
                     >
-                      <Check className="w-4 h-4" />
-                      {saving ? 'সংরক্ষণ হচ্ছে...' : 'সংরক্ষণ'}
-                    </button>
+                      সংরক্ষণ
+                    </AdminActionButton>
                   </div>
                 )}
               </div>
@@ -558,59 +582,48 @@ export function AdminPlansEditor({ plans, loading, onShowToast }: AdminPlansEdit
           )}
 
           <div className="flex justify-end gap-2.5 pt-2">
-            <button
-              type="button"
+            <AdminActionButton
+              variant="quiet"
               disabled={creating}
               onClick={() => setCreateOpen(false)}
-              className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
             >
               বাতিল
-            </button>
-            <button
+            </AdminActionButton>
+            <AdminActionButton
               type="submit"
-              disabled={creating}
-              className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0B564A] disabled:opacity-60 cursor-pointer"
+              variant="primary"
+              icon={<Plus />}
+              loading={creating}
+              loadingLabel="তৈরি হচ্ছে..."
             >
-              {creating ? 'তৈরি হচ্ছে...' : 'প্ল্যান তৈরি করুন'}
-            </button>
+              প্ল্যান তৈরি করুন
+            </AdminActionButton>
           </div>
         </form>
       </Modal>
 
-      {/* Delete Plan Confirmation Modal */}
-      <Modal
+      {/* Delete Plan Confirmation Dialog */}
+      <AdminConfirmDialog
         open={deleteTarget !== null}
         title="প্ল্যান মুছে ফেলবেন?"
-        onClose={() => !deleting && setDeleteTarget(null)}
-      >
-        {deleteTarget && (
-          <div className="space-y-4">
-            <p className="text-sm text-[#3B4B46] leading-relaxed">
+        tone="danger"
+        confirmLabel="হ্যাঁ, মুছে ফেলুন"
+        loadingLabel="মুছে ফেলা হচ্ছে..."
+        cancelLabel="বাতিল"
+        confirmTestId="confirm-delete-plan-btn"
+        loading={deleting}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+        description={
+          deleteTarget ? (
+            <>
               <strong>{deleteTarget.name}</strong> ({formatNumber(deleteTarget.smsCount)} SMS · ৳
-              {formatNumber(deleteTarget.priceBdt)}) প্ল্যানটি স্থায়ীভাবে মুছে ফেলা হবে। পুরোনো গ্রাহকদের ব্যালেন্সে কোনো প্রভাব পড়বে না।
-            </p>
-            <div className="flex justify-end gap-2.5 pt-1">
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => setDeleteTarget(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
-              >
-                বাতিল
-              </button>
-              <button
-                type="button"
-                disabled={deleting}
-                data-testid="confirm-delete-plan-btn"
-                onClick={() => void handleConfirmDelete()}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#9B1C1C] text-white text-sm font-semibold hover:bg-[#7F1616] disabled:opacity-60 cursor-pointer"
-              >
-                {deleting ? 'মুছে ফেলা হচ্ছে...' : 'হ্যাঁ, মুছে ফেলুন'}
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+              {formatNumber(deleteTarget.priceBdt)}) প্ল্যানটি স্থায়ীভাবে মুছে ফেলা হবে। পুরোনো
+              গ্রাহকদের ব্যালেন্সে কোনো প্রভাব পড়বে না।
+            </>
+          ) : null
+        }
+      />
     </div>
   );
 }

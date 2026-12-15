@@ -12,11 +12,12 @@ export const DEFAULT_SENDX_PAYVERIFY_WEBHOOK_URL =
 export const DEFAULT_PAYMENT_METHODS = ['bkash', 'nagad', 'rocket', 'upay'] as const;
 
 export type SmsApiType = 'otp' | 'alert' | 'campaign';
-export type PurchaseType = 'plan' | 'topup';
+export type PurchaseType = 'plan' | 'topup' | 'package';
 export type PurchaseStatusV3 =
   | 'payment_pending'
   | 'paid'
   | 'paid_unclaimed'
+  | 'failed'
   | 'expired'
   | 'amount_mismatch'
   | 'refunded';
@@ -143,6 +144,8 @@ export function getPurchaseStatusLabelBn(status: PurchaseStatusV3): string {
       return 'পরিশোধিত';
     case 'paid_unclaimed':
       return 'অদাবিকৃত (পেইড)';
+    case 'failed':
+      return 'সেশন ব্যর্থ';
     case 'expired':
       return 'মেয়াদ শেষ';
     case 'amount_mismatch':
@@ -160,6 +163,8 @@ export function getPurchaseStatusLabelEn(status: PurchaseStatusV3): string {
       return 'Paid';
     case 'paid_unclaimed':
       return 'Paid (Unclaimed)';
+    case 'failed':
+      return 'Session Failed';
     case 'expired':
       return 'Expired';
     case 'amount_mismatch':

@@ -1293,3 +1293,215 @@ export function dedupeGatewayDevices<T extends DedupeGatewayDeviceCandidate>(
   });
 }
 
+// =============================================================================
+// Prompt 27: Last Connected Gateway Phone Selector & Safe Stale-Record Cleanup Planner
+// =============================================================================
+
+export const STALE_GATEWAY_OFFLINE_THRESHOLD_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+/**
+ * Selects the single most relevant "last connected" gateway phone to highlight on the dashboard.
+ * Priority:
+ * 1. Currently online active phone (most recently seen)
+ * 2. Active/paused phone (most recently seen, even if currently offline — info stays visible)
+ * 3. Most recently seen disconnected non-blocked phone
+ * 4. Fallback to most recently seen device if only blocked devices exist
+ */
+export function selectLastConnectedGatewayDevice<T extends DedupeGatewayDeviceCandidate>(
+  devices: readonly T[],
+  nowMs: number = Date.now(),
+  todayDateKey: string = getTodayDateKey(new Date(nowMs))
+): (ReturnType<typeof dedupeGatewayDevices<T>>[number]) | null {
+  const deduped = dedupeGatewayDevices(devices, todayDateKey);
+  if (deduped.length === 0) return null;
+
+  const score = (d: (typeof deduped)[number]): number => {
+    const lastSeenMs = d.lastSeenAtMs ?? extractFlexibleTimestampMs(d.lastSeenAt);
+    const display = resolveGatewayDisplayStatus(d, lastSeenMs, nowMs);
+    if (display === 'online') return 5;
+    if (display === 'paused') return 4;
+    if (display === 'offline') return 3;
+    if (display === 'disconnected') return 2;
+    return 1; // blocked
+  };
+
+  return [...deduped].sort((a, b) => {
+    const sDiff = score(b) - score(a);
+    if (sDiff !== 0) return sDiff;
+    const aMs = a.lastSeenAtMs ?? a.pairedAtMs ?? a.firstPairedAtMs ?? 0;
+    const bMs = b.lastSeenAtMs ?? b.pairedAtMs ?? b.firstPairedAtMs ?? 0;
+    return bMs - aMs;
+  })[0] ?? null;
+}
+
+export interface GatewayCleanupPlan<T extends DedupeGatewayDeviceCandidate> {
+  totalRawCount: number;
+  keepDevices: T[];
+  removeDevices: T[];
+  keepUids: string[];
+  removeUids: string[];
+  duplicateCount: number;
+  staleCount: number;
+  removableCount: number;
+}
+
+/**
+ * Computes a safe, deterministic cleanup plan over RAW `gatewayDevices` records.
+ * Guarantees:
+ * - NEVER marks any currently online device for removal.
+ * - Keeps the canonical newest record for every currently online or recently active physical phone.
+ * - If no phone is currently online, ALWAYS preserves the single most recently connected real phone
+ *   so the dashboard & gateway page never lose the last real phone's info.
+ * - Marks duplicate records (same physical phone), archived/merged docs, disconnected legacy docs,
+ *   and stale >24h-offline ghost docs (when a fresher real phone exists) for removal.
+ * - Only touches `gatewayDevices` — never SMS, payments, or user records.
+ */
+export function planGatewayDeviceCleanup<T extends DedupeGatewayDeviceCandidate>(
+  rawDevices: readonly T[],
+  nowMs: number = Date.now()
+): GatewayCleanupPlan<T> {
+  if (!Array.isArray(rawDevices) || rawDevices.length === 0) {
+    return {
+      totalRawCount: 0,
+      keepDevices: [],
+      removeDevices: [],
+      keepUids: [],
+      removeUids: [],
+      duplicateCount: 0,
+      staleCount: 0,
+      removableCount: 0,
+    };
+  }
+
+  const profiles = rawDevices.map((d) => buildDeviceIdentityProfile(d));
+  const groups: DeviceIdentityProfile<T>[][] = [];
+
+  for (const prof of profiles) {
+    const existingGroup = groups.find((grp) =>
+      grp.some((member) => isSamePhysicalGatewayPhone(member, prof))
+    );
+    if (existingGroup) {
+      existingGroup.push(prof);
+    } else {
+      groups.push([prof]);
+    }
+  }
+
+  const removeSet = new Set<string>();
+  let duplicateCount = 0;
+  let staleCount = 0;
+
+  interface GroupCanonical<U extends DedupeGatewayDeviceCandidate> {
+    canonical: DeviceIdentityProfile<U>;
+    isOnlineNow: boolean;
+    isBlocked: boolean;
+    isDisconnected: boolean;
+    isArchived: boolean;
+    isRecentlyActive: boolean;
+  }
+
+  const groupCanonicals: GroupCanonical<T>[] = [];
+
+  for (const grp of groups) {
+    const sorted = [...grp].sort((a, b) => {
+      const aOnline = isDeviceOnline(a.doc.status, a.lastSeenMs, nowMs) ? 1 : 0;
+      const bOnline = isDeviceOnline(b.doc.status, b.lastSeenMs, nowMs) ? 1 : 0;
+      if (bOnline !== aOnline) return bOnline - aOnline;
+
+      const aLive = a.doc.archived !== true && !a.doc.mergedIntoUid ? 1 : 0;
+      const bLive = b.doc.archived !== true && !b.doc.mergedIntoUid ? 1 : 0;
+      if (bLive !== aLive) return bLive - aLive;
+
+      if (b.recencyMs !== a.recencyMs) return b.recencyMs - a.recencyMs;
+
+      const aActive = a.doc.status === 'active' ? 1 : 0;
+      const bActive = b.doc.status === 'active' ? 1 : 0;
+      return bActive - aActive;
+    });
+
+    const canonical = sorted[0];
+
+    // All non-canonical records in this physical phone group are duplicates (unless themselves online, which we never delete)
+    for (let i = 1; i < sorted.length; i += 1) {
+      const dup = sorted[i];
+      const dupOnline = isDeviceOnline(dup.doc.status, dup.lastSeenMs, nowMs);
+      if (!dupOnline) {
+        removeSet.add(dup.doc.uid);
+        duplicateCount += 1;
+      }
+    }
+
+    const isOnlineNow = isDeviceOnline(canonical.doc.status, canonical.lastSeenMs, nowMs);
+    const isBlocked = isGatewayDeviceBlocked(canonical.doc);
+    const isDisconnected = canonical.doc.status === 'disconnected';
+    const isArchived = canonical.doc.archived === true || Boolean(canonical.doc.mergedIntoUid);
+    const isRecentlyActive =
+      canonical.doc.status === 'active' &&
+      !isBlocked &&
+      !isArchived &&
+      canonical.lastSeenMs !== null &&
+      nowMs - canonical.lastSeenMs <= STALE_GATEWAY_OFFLINE_THRESHOLD_MS;
+
+    groupCanonicals.push({
+      canonical,
+      isOnlineNow,
+      isBlocked,
+      isDisconnected,
+      isArchived,
+      isRecentlyActive,
+    });
+  }
+
+  // Decide which canonical group reps are real current phones vs stale historical/ghost entries
+  const freshOrOnlineCanonicals = groupCanonicals.filter(
+    (g) => g.isOnlineNow || g.isRecentlyActive
+  );
+
+  // If no phone is online or active within 24h, preserve the single most recently seen non-blocked phone
+  let fallbackPreservedUid: string | null = null;
+  if (freshOrOnlineCanonicals.length === 0) {
+    const candidates = groupCanonicals
+      .filter((g) => !g.isBlocked)
+      .sort((a, b) => {
+        const aActive = a.canonical.doc.status === 'active' ? 1 : 0;
+        const bActive = b.canonical.doc.status === 'active' ? 1 : 0;
+        if (bActive !== aActive) return bActive - aActive;
+        return b.canonical.recencyMs - a.canonical.recencyMs;
+      });
+    fallbackPreservedUid = candidates[0]?.canonical.doc.uid ?? groupCanonicals[0]?.canonical.doc.uid ?? null;
+  }
+
+  for (const g of groupCanonicals) {
+    const uid = g.canonical.doc.uid;
+    // Never remove currently online phones, blocked phones (security state), or the fallback preserved real phone
+    if (g.isOnlineNow || g.isBlocked || uid === fallbackPreservedUid) {
+      continue;
+    }
+
+    const isStaleCanonical =
+      g.isArchived ||
+      g.isDisconnected ||
+      (!g.isRecentlyActive && (freshOrOnlineCanonicals.length > 0 || fallbackPreservedUid !== null));
+
+    if (isStaleCanonical) {
+      removeSet.add(uid);
+      staleCount += 1;
+    }
+  }
+
+  const keepDevices = rawDevices.filter((d) => !removeSet.has(d.uid));
+  const removeDevices = rawDevices.filter((d) => removeSet.has(d.uid));
+
+  return {
+    totalRawCount: rawDevices.length,
+    keepDevices,
+    removeDevices,
+    keepUids: keepDevices.map((d) => d.uid),
+    removeUids: removeDevices.map((d) => d.uid),
+    duplicateCount,
+    staleCount,
+    removableCount: removeDevices.length,
+  };
+}
+
+

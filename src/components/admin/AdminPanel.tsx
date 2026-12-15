@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
-  ArrowUpRight,
   Banknote,
   BarChart3,
   Bell,
@@ -46,6 +45,7 @@ import {
 } from 'lucide-react';
 import { DEFAULT_SIM_ALERT_SETTINGS } from '../../config/appConfig';
 import {
+  adminCleanupGatewayDevicesApi,
   evaluateOwnerAlertsApi,
   fetchAdminMessagesOnce,
   fetchGatewayDevicesOnce,
@@ -117,13 +117,12 @@ import type {
 import {
   computePhoneSyncedBundleSummary,
   getTodayDateKey,
-  isDeviceOnline,
 } from '../../utils/gatewayRules';
-import { formatRelativeLastSeenBn } from '../../utils/adminTabHelpers';
 import type { AdminTabId } from '../../utils/portalRules';
 import { getLicenceStatusLabelBn } from '../../utils/prompt04Rules';
 import {
   canActorAccessTab,
+  canActorPerformPermission,
   createOwnerActorSession,
   getFirstAllowedAdminTab,
   sanitizeStaffPermissions,
@@ -145,7 +144,7 @@ import { AccountSecurityPanel } from '../AccountSecurityPanel';
 import { useBrand } from '../BrandContext';
 import { BrandWordmark } from '../BrandWordmark';
 import { Modal } from '../Modal';
-import { LastKnownBadge, OfflineBanner, useOffline } from '../OfflineContext';
+import { OfflineBanner, useOffline } from '../OfflineContext';
 import { AppearanceAccessibilityPanel, QuickThemeLangControls } from '../PreferenceControls';
 import { usePreferences } from '../PreferencesContext';
 import { PWAInstallBanner } from '../PWAInstallBanner';
@@ -158,6 +157,7 @@ import { AdminBranding } from './AdminBranding';
 import { AdminCostMarginWidget } from './AdminCostMarginWidget';
 import { AdminCoupons } from './AdminCoupons';
 import { AdminCustomers } from './AdminCustomers';
+import { AdminDashboardOverview } from './AdminDashboardOverview';
 import { AdminGatewayHealth } from './AdminGatewayHealth';
 import { AdminGatewayPhone } from './AdminGatewayPhone';
 import { AdminHealthStatus } from './AdminHealthStatus';
@@ -282,6 +282,9 @@ export function AdminPanel({
   const [pendingMessages, setPendingMessages] = useState<SmsMessageRecord[]>([]);
   const [simStockEntries, setSimStockEntries] = useState<SimStockEntry[]>([]);
   const [gatewayDevices, setGatewayDevices] = useState<GatewayDeviceRecord[]>([]);
+  const [rawGatewayDevices, setRawGatewayDevices] = useState<GatewayDeviceRecord[]>([]);
+  const [devicesLoaded, setDevicesLoaded] = useState(false);
+  const [messagesLoaded, setMessagesLoaded] = useState(false);
   const [gatewayAlerts, setGatewayAlerts] = useState<GatewayAlertRecord[]>([]);
   const [gatewayCommands, setGatewayCommands] = useState<GatewayRemoteCommandRecord[]>([]);
   const [allPurchases, setAllPurchases] = useState<PurchaseRecord[]>([]);
@@ -404,13 +407,34 @@ export function AdminPanel({
     try {
       const fresh = await fetchGatewayDevicesOnce(effectiveTenantId, {
         includeUnscopedOwnerDevices: isPlatformOwner,
+        onRawChange: (raw) => setRawGatewayDevices(raw),
       });
       setGatewayDevices(fresh);
+      setDevicesLoaded(true);
       markSynced();
     } catch {
       // Keep previous devices intact on transient refresh errors (no-flap UI)
     }
   }, [effectiveTenantId, isPlatformOwner, isOnline, markSynced]);
+
+  const handleCleanupGatewayDevices = useCallback(async () => {
+    if (!isOnline) {
+      showToast(getBlockedMessage(), 'error');
+      return;
+    }
+    try {
+      const res = await adminCleanupGatewayDevicesApi(effectiveTenantId, {
+        includeUnscopedOwnerDevices: isPlatformOwner,
+      });
+      await handleRefreshGatewayDevices();
+      showToast(res.message, 'success');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'পুরনো ফোনের ডেটা পরিষ্কার করা যায়নি।',
+        'error'
+      );
+    }
+  }, [effectiveTenantId, isPlatformOwner, isOnline, getBlockedMessage, handleRefreshGatewayDevices]);
 
   const handleReloadUnclaimedPayments = useCallback(async () => {
     setUnclaimedLoading(true);
@@ -489,10 +513,12 @@ export function AdminPanel({
       }, effectiveTenantId),
       subscribeAllMessagesForAdmin((items) => {
         setAllMessages(items);
+        setMessagesLoaded(true);
         markSynced();
       }, effectiveTenantId),
       subscribeAllPendingMessages((items) => {
         setPendingMessages(items);
+        setMessagesLoaded(true);
         markSynced();
       }, effectiveTenantId),
       subscribeSimStock((items) => {
@@ -502,10 +528,14 @@ export function AdminPanel({
       subscribeGatewayDevices(
         (items) => {
           setGatewayDevices(items);
+          setDevicesLoaded(true);
           markSynced();
         },
         effectiveTenantId,
-        { includeUnscopedOwnerDevices: isPlatformOwner }
+        {
+          includeUnscopedOwnerDevices: isPlatformOwner,
+          onRawChange: (raw) => setRawGatewayDevices(raw),
+        }
       ),
       subscribeGatewayAlerts(setGatewayAlerts, effectiveTenantId),
       subscribeGatewayCommands(setGatewayCommands, effectiveTenantId),
@@ -548,9 +578,17 @@ export function AdminPanel({
       );
     }
 
+    const canReadPaymentAudits =
+      actorSession.isOwner ||
+      canActorPerformPermission(actorSession, 'viewPayments') ||
+      canActorPerformPermission(actorSession, 'manualMarkPaid');
+
+    if (canReadPaymentAudits && !isSingleUser) {
+      unsubs.push(subscribePaymentAudits(setPaymentAudits, effectiveTenantId));
+    }
+
     if (actorSession.isOwner) {
       unsubs.push(
-        subscribePaymentAudits(setPaymentAudits, effectiveTenantId),
         subscribeWebhookRejections(setWebhookRejections, effectiveTenantId),
         subscribeEditionAudits(setEditionAudits, effectiveTenantId),
         subscribeOwnerAlertRules(setOwnerAlertRules, effectiveTenantId),
@@ -573,7 +611,7 @@ export function AdminPanel({
         }
       }
     };
-  }, [adminUser.uid, actorSession.isOwner, effectiveTenantId, isPlatformOwner, isSingleUser, markSynced]);
+  }, [adminUser.uid, actorSession, effectiveTenantId, isPlatformOwner, isSingleUser, markSynced]);
 
   useEffect(() => {
     if (reconnectTick === 0 || !actorSession.isOwner) return;
@@ -595,14 +633,8 @@ export function AdminPanel({
 
   const customers = allUsers.filter((u) => u.role === 'customer');
   const totalSmsSold = customers.reduce((sum, c) => sum + (c.totalCreditsGiven || 0), 0);
-  const totalPendingParts = pendingMessages.reduce((sum, m) => sum + (m.parts || 0), 0);
 
   const activeDevices = gatewayDevices.filter((d) => d.status === 'active');
-  const onlineDevices = activeDevices.filter((d) => {
-    const ms =
-      d.lastSeenAt && typeof d.lastSeenAt.toMillis === 'function' ? d.lastSeenAt.toMillis() : null;
-    return isDeviceOnline(d.status, ms, nowMs);
-  });
   const phoneBundleSummary = useMemo(
     () => computePhoneSyncedBundleSummary(gatewayDevices, simAlerts, nowMs),
     [gatewayDevices, simAlerts, nowMs]
@@ -945,6 +977,7 @@ export function AdminPanel({
     <div
       className="min-h-screen page-canvas-warm bg-[#FAF6F0] text-[#1A2E2A] flex flex-col lg:flex-row"
       data-testid="admin-panel-shell"
+      data-admin-panel="true"
     >
       <a href="#main-content" className="skip-to-content">
         {tr('মূল অংশে যান', 'Skip to content')}
@@ -1384,166 +1417,30 @@ export function AdminPanel({
                 </div>
               )}
 
-              {/* Live Operational KPI Layout — Distinct Tinted Header Rhythm */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <button
-                  type="button"
-                  onClick={() => handleSelectTab('gateway')}
-                  data-testid="dashboard-kpi-gateway"
-                  className="card-surface overflow-hidden text-left cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
-                >
-                  <div className="card-header-teal px-4 py-2.5 flex items-center justify-between gap-1">
-                    <div className="flex items-center gap-2 text-xs font-bold text-[#0E6B5C]">
-                      <Smartphone className="w-3.5 h-3.5 shrink-0" />
-                      <span>গেটওয়ে ফোন</span>
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <LastKnownBadge />
-                      <ArrowUpRight className="w-3.5 h-3.5 text-[#5C6B66] group-hover:text-[#0E6B5C] transition-colors" />
-                    </div>
-                  </div>
-                  <div className="p-4 space-y-1.5">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                          onlineDevices.length > 0 ? 'bg-[#16A34A]' : 'bg-[#9AA8A3]'
-                        }`}
-                      />
-                      <div
-                        data-testid="admin-gateway-status"
-                        className="text-2xl font-bold text-[#1A2E2A] tabular-nums"
-                      >
-                        {onlineDevices.length > 0
-                          ? `${formatNumber(onlineDevices.length)} অনলাইন`
-                          : 'অফলাইন'}
-                      </div>
-                    </div>
-                    <div className="text-xs text-[#5C6B66] tabular-nums">
-                      সক্রিয় যুক্ত ফোন: {formatNumber(activeDevices.length)}টি
-                    </div>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleSelectTab('simstock')}
-                  data-testid="dashboard-kpi-simstock"
-                  className="card-surface overflow-hidden text-left cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
-                >
-                  <div className="card-header-teal px-4 py-2.5 flex items-center justify-between gap-1">
-                    <div className="flex items-center gap-2 text-xs font-bold text-[#0E6B5C]">
-                      <Wallet className="w-3.5 h-3.5 shrink-0" />
-                      <span>অবশিষ্ট SIM বান্ডেল</span>
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <LastKnownBadge />
-                      <ArrowUpRight className="w-3.5 h-3.5 text-[#5C6B66] group-hover:text-[#0E6B5C] transition-colors" />
-                    </div>
-                  </div>
-                  <div className="p-4 space-y-1.5">
-                    <div
-                      data-testid="admin-sim-remaining"
-                      className={`text-3xl font-bold tabular-nums ${
-                        phoneBundleSummary.hasSyncedData &&
-                        (effectiveSimRemaining <= simAlerts.thresholdLow ||
-                          (!isSingleUser && soldExceedsPhoneBundle))
-                          ? 'text-[#9B1C1C]'
-                          : 'brand-text'
-                      }`}
-                    >
-                      {phoneBundleSummary.hasSyncedData ? formatNumber(effectiveSimRemaining) : '—'}
-                    </div>
-                    <div className="text-xs text-[#5C6B66] tabular-nums">
-                      {phoneBundleSummary.hasSyncedData
-                        ? phoneBundleSummary.anyPhoneOnline
-                          ? 'ফোন থেকে sync করা'
-                          : `শেষ sync: ${formatRelativeLastSeenBn(phoneBundleSummary.lastSyncedMs, nowMs)}, ফোন অফলাইন`
-                        : 'ফোন থেকে sync হয়নি'}
-                    </div>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleSelectTab('queue')}
-                  data-testid="dashboard-kpi-queue"
-                  className="card-surface overflow-hidden text-left cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
-                >
-                  <div className="card-header-marigold px-4 py-2.5 flex items-center justify-between gap-1">
-                    <div className="flex items-center gap-2 text-xs font-bold text-[#8A5600]">
-                      <Clock className="w-3.5 h-3.5 shrink-0" />
-                      <span>কিউতে অপেক্ষমাণ</span>
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <LastKnownBadge />
-                      <ArrowUpRight className="w-3.5 h-3.5 text-[#8A5600] transition-colors" />
-                    </div>
-                  </div>
-                  <div className="p-4 space-y-1.5">
-                    <div
-                      data-testid="admin-total-queue"
-                      className="text-3xl font-bold text-[#9A5E06] tabular-nums"
-                    >
-                      {formatNumber(pendingMessages.length)}
-                    </div>
-                    <div className="text-xs text-[#5C6B66] tabular-nums">
-                      মোট পার্ট: {formatNumber(totalPendingParts)} SMS
-                    </div>
-                  </div>
-                </button>
-
-                {isSingleUser ? (
-                  <button
-                    type="button"
-                    onClick={() => handleSelectTab('reports')}
-                    data-testid="dashboard-kpi-reports"
-                    className="card-surface overflow-hidden text-left cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
-                  >
-                    <div className="card-header-ivory px-4 py-2.5 flex items-center justify-between gap-1">
-                      <div className="flex items-center gap-2 text-xs font-bold text-[#1A2E2A]">
-                        <BarChart3 className="w-3.5 h-3.5 brand-text shrink-0" />
-                        <span>আজ পাঠানো / ব্যর্থ</span>
-                      </div>
-                      <ArrowUpRight className="w-3.5 h-3.5 text-[#5C6B66] group-hover:text-[#0E6B5C] transition-colors" />
-                    </div>
-                    <div className="p-4 space-y-1.5">
-                      <div className="text-2xl font-bold text-[#1A2E2A] tabular-nums">
-                        {formatNumber(todayStats.sent)} /{' '}
-                        <span className="text-[#9B1C1C]">{formatNumber(todayStats.failed)}</span>
-                      </div>
-                      <div className="text-xs brand-text font-semibold tabular-nums">
-                        ডেলিভারি: {formatNumber(todayStats.delivered)}
-                      </div>
-                    </div>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleSelectTab('customers')}
-                    data-testid="dashboard-kpi-customers"
-                    className="card-surface overflow-hidden text-left cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0E6B5C]"
-                  >
-                    <div className="card-header-ivory px-4 py-2.5 flex items-center justify-between gap-1">
-                      <div className="flex items-center gap-2 text-xs font-bold text-[#1A2E2A]">
-                        <Users className="w-3.5 h-3.5 brand-text shrink-0" />
-                        <span>মোট গ্রাহক ও বিক্রি</span>
-                      </div>
-                      <ArrowUpRight className="w-3.5 h-3.5 text-[#5C6B66] group-hover:text-[#0E6B5C] transition-colors" />
-                    </div>
-                    <div className="p-4 space-y-1.5">
-                      <div
-                        data-testid="admin-total-customers"
-                        className="text-3xl font-bold text-[#1A2E2A] tabular-nums"
-                      >
-                        {formatNumber(customers.length)}
-                      </div>
-                      <div data-testid="admin-total-sold" className="text-xs brand-text font-semibold tabular-nums">
-                        বিক্রি: {formatNumber(totalSmsSold)} SMS
-                      </div>
-                    </div>
-                  </button>
-                )}
-              </div>
+              {/* Business Overview, Plan vs Recharge Sales, Top Buyers, Recent Feed, Abandoned Checkouts & Last Gateway Phone */}
+              <AdminDashboardOverview
+                actorSession={actorSession}
+                isSingleUser={isSingleUser}
+                purchases={allPurchases}
+                plans={plans}
+                users={allUsers}
+                gatewayDevices={gatewayDevices}
+                rawGatewayDevices={rawGatewayDevices}
+                pendingMessages={pendingMessages}
+                todaySentSms={messagesLoaded ? todayStats.sent : null}
+                dataReady={{
+                  devices: devicesLoaded,
+                  messages: messagesLoaded,
+                }}
+                nowMs={nowMs}
+                onNavigateTab={handleSelectTab}
+                onOpenCustomer={(uid) => {
+                  setInspectCustomerId(uid);
+                  handleSelectTab('customers');
+                }}
+                onCleanupGatewayDevices={handleCleanupGatewayDevices}
+                onShowToast={showToast}
+              />
 
               {isSingleUser && boundLicenceDevice && (
                 <div className="card-surface p-4 flex flex-wrap items-center justify-between gap-2 text-sm">
@@ -1768,11 +1665,13 @@ export function AdminPanel({
               adminUid={adminUser.uid}
               actorSession={actorSession}
               devices={gatewayDevices}
+              rawDevices={rawGatewayDevices}
               messages={allMessages}
               alerts={gatewayAlerts}
               alertSettings={simAlerts}
               commands={gatewayCommands}
               onRefreshDevices={handleRefreshGatewayDevices}
+              onCleanupGatewayDevices={handleCleanupGatewayDevices}
               onShowToast={showToast}
             />
           )}
@@ -1807,7 +1706,14 @@ export function AdminPanel({
                 purchases={allPurchases}
                 plans={plans}
                 users={allUsers}
+                actorSession={actorSession}
+                rechargePackages={rechargePackages}
+                topUpRateBdt={paymentPublic.topUpRateBdt}
+                tenantId={effectiveTenantId}
+                paymentAudits={paymentAudits}
+                adminAudits={adminAudits}
                 nowMs={nowMs}
+                onNavigateTab={handleSelectTab}
                 onShowToast={showToast}
               />
             )}
@@ -1818,7 +1724,15 @@ export function AdminPanel({
               <AdminRechargePayments
                 purchases={allPurchases}
                 users={allUsers}
+                actorSession={actorSession}
+                plans={plans}
+                rechargePackages={rechargePackages}
+                topUpRateBdt={paymentPublic.topUpRateBdt}
+                tenantId={effectiveTenantId}
+                paymentAudits={paymentAudits}
+                adminAudits={adminAudits}
                 nowMs={nowMs}
+                onNavigateTab={handleSelectTab}
                 onShowToast={showToast}
               />
             )}
@@ -1894,7 +1808,13 @@ export function AdminPanel({
           )}
 
           {activeTab === 'plans' && !isSingleUser && canActorAccessTab(actorSession, 'plans') && (
-            <AdminPlansEditor plans={plans} loading={plansLoading} onShowToast={showToast} />
+            <AdminPlansEditor
+              plans={plans}
+              loading={plansLoading}
+              actorSession={actorSession}
+              onNavigateTab={handleSelectTab}
+              onShowToast={showToast}
+            />
           )}
 
           {activeTab === 'recharge_packages' &&
@@ -1905,6 +1825,8 @@ export function AdminPanel({
                 loading={rechargePackagesLoading}
                 errorMsg={rechargePackagesError}
                 tenantId={effectiveTenantId}
+                actorSession={actorSession}
+                onNavigateTab={handleSelectTab}
                 onShowToast={showToast}
               />
             )}
@@ -1961,6 +1883,8 @@ export function AdminPanel({
                 errorMsg={unclaimedError}
                 onRetry={handleReloadUnclaimedPayments}
                 onShowToast={showToast}
+                actorSession={actorSession}
+                onNavigateTab={handleSelectTab}
                 nowMs={nowMs}
               />
             )}
@@ -2448,14 +2372,14 @@ export function AdminPanel({
               type="button"
               disabled={contactSaving}
               onClick={() => setContactModalOpen(false)}
-              className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D8D1C5] text-sm font-semibold text-[#4E5E59] cursor-pointer"
+              className="admin-btn admin-btn-quiet"
             >
               {tr('বাতিল', 'Cancel')}
             </button>
             <button
               type="submit"
               disabled={contactSaving}
-              className="min-h-[44px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
+              className="admin-btn admin-btn-primary"
             >
               {contactSaving ? tr('সংরক্ষণ হচ্ছে...', 'Saving...') : tr('সংরক্ষণ করুন', 'Save')}
             </button>
@@ -2492,7 +2416,7 @@ export function AdminPanel({
             <button
               type="button"
               onClick={() => setAppearanceModalOpen(false)}
-              className="min-h-[42px] px-5 py-2 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer"
+              className="admin-btn admin-btn-primary"
             >
               {tr('সম্পন্ন', 'Done')}
             </button>

@@ -27,6 +27,7 @@ import { buildCustomer7DayUsageSeries } from '../../utils/adminTabHelpers';
 import { formatLinkedProvidersSummaryBn } from '../../utils/checkoutRecoveryRules';
 import { formatDateOnly, formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { usePreferences } from '../PreferencesContext';
+import { AdminActionButton } from './AdminActionUI';
 
 export interface Customer360Details {
   ledger: LedgerEntry[];
@@ -190,66 +191,59 @@ export function Customer360Drawer({
             </div>
           </div>
 
-          <button
-            type="button"
+          <AdminActionButton
+            variant="secondary"
+            iconOnly
+            icon={<X />}
             onClick={onClose}
             aria-label={tr('বন্ধ করুন', 'Close')}
-            className="min-h-[40px] min-w-[40px] rounded-xl border border-[#E5DED3] bg-white text-[#4E5E59] hover:text-[#122622] hover:bg-[#FAF6F0] flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+            title={tr('বন্ধ করুন', 'Close')}
+          />
         </div>
 
         {/* Quick Actions Bar */}
         {(canAdjustBalance || canManageAbuse || canToggleStatus) && (
-          <div className="px-5 py-2.5 border-b border-[#F0EAE1] bg-white flex flex-wrap items-center gap-2 shrink-0">
+          <div className="px-5 py-3 border-b border-[#F0EAE1] bg-white flex flex-wrap items-center gap-2 shrink-0">
             {canAdjustBalance && (
-              <button
-                type="button"
+              <AdminActionButton
+                variant="primary"
+                icon={<PlusCircle />}
                 onClick={() => onOpenAdjust(customer)}
-                className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#0E6B5C] hover:bg-[#0B564A] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <PlusCircle className="w-3.5 h-3.5" />
                 {tr('ব্যালেন্স সমন্বয়', 'Adjust Balance')}
-              </button>
+              </AdminActionButton>
             )}
             {canManageAbuse && (
-              <button
-                type="button"
+              <AdminActionButton
+                variant="secondary"
+                icon={<Sliders />}
                 onClick={() => onOpenLimits(customer)}
-                className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] hover:bg-[#FAF6F0] text-xs font-semibold text-[#122622] inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Sliders className="w-3.5 h-3.5" />
                 {tr('লিমিট সেটিংস', 'Limits')}
-              </button>
+              </AdminActionButton>
             )}
             {onOpenAssistEmail && (canToggleStatus || canAdjustBalance) && (
-              <button
-                type="button"
+              <AdminActionButton
+                variant="secondary"
+                icon={<Mail />}
                 onClick={() => onOpenAssistEmail(customer)}
                 data-testid="drawer-assist-email-btn"
-                className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#D8D1C5] hover:bg-[#FAF6F0] text-xs font-semibold text-[#122622] inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Mail className="w-3.5 h-3.5 text-[#0E6B5C]" />
                 {tr('ইমেইল পরিবর্তন সহায়তা', 'Assist Email Change')}
-              </button>
+              </AdminActionButton>
             )}
             {canToggleStatus && (
-              <button
-                type="button"
-                disabled={toggling}
+              <AdminActionButton
+                variant={customer.isActive ? 'warning' : 'secondary'}
+                icon={<Power />}
+                loading={toggling}
+                loadingLabel="আপডেট হচ্ছে..."
                 onClick={() => onToggleStatus(customer)}
-                className={`min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
-                  customer.isActive
-                    ? 'border-[#F0C8C8] text-[#9B1C1C] hover:bg-[#FDF2F2]'
-                    : 'border-[#0E6B5C]/30 text-[#0E6B5C] hover:bg-[#EEF6F4]'
-                }`}
               >
-                <Power className="w-3.5 h-3.5" />
                 {customer.isActive
                   ? tr('অ্যাকাউন্ট বন্ধ করুন', 'Deactivate')
                   : tr('অ্যাকাউন্ট চালু করুন', 'Activate')}
-              </button>
+              </AdminActionButton>
             )}
           </div>
         )}

@@ -1,0 +1,71 @@
+name: Deploy SendX BD TEST
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-sendx-bd-test
+  cancel-in-progress: true
+
+jobs:
+  build_and_deploy_test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js (for Firebase CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Type check
+        run: ./node_modules/.bin/tsc --noEmit
+
+      - name: Build
+        env:
+          VITE_TEST_API_BASE_URL: ${{ vars.VITE_TEST_API_BASE_URL }}
+          VITE_TEST_API_BASE_URLS: ${{ vars.VITE_TEST_API_BASE_URLS }}
+        run: bun run build
+
+      - name: Deploy Hosting and Firestore Rules (TEST)
+        shell: bash
+        env:
+          FIREBASE_SERVICE_ACCOUNT_TEST: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_TEST }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "firestore.rules" ]; then
+            echo "::error::Missing firestore.rules in repository root."
+            exit 1
+          fi
+
+          if [ -z "${FIREBASE_SERVICE_ACCOUNT_TEST}" ]; then
+            echo "::error::Missing FIREBASE_SERVICE_ACCOUNT_TEST secret."
+            exit 1
+          fi
+
+          SA_FILE="${RUNNER_TEMP}/firebase-sa-test.json"
+          printf '%s' "${FIREBASE_SERVICE_ACCOUNT_TEST}" > "${SA_FILE}"
+          chmod 600 "${SA_FILE}"
+
+          export GOOGLE_APPLICATION_CREDENTIALS="${SA_FILE}"
+
+          npx --yes firebase-tools deploy \
+            --only hosting,firestore:rules \
+            --project sendx-bd-test \
+            --non-interactive
+
+      - name: Clean up temporary service account credentials
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/firebase-sa-test.json"

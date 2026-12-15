@@ -580,3 +580,33 @@ test('verifyMerchantSessionWithResilience handles bootstrap errors, stale sessio
   assert.equal(resDenied.messageBn, 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে।');
   assert.equal(resDenied.messageEn, 'Your account has been disabled.');
 });
+
+test('apiFetchWithOptions never injects X-SendX-Env onto cross-origin Worker requests', async () => {
+  let seenHeaders: Headers | null = null;
+  const captureFetch: typeof fetch = async (_input, init) => {
+    seenHeaders = new Headers(init?.headers);
+    return new Response(JSON.stringify({ ok: true, allowed: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const res = await apiFetchWithOptions(
+    '/api/auth/login-precheck',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@sendxbd.com' }),
+    },
+    {
+      bases: ['https://sendxbd.sadikulislam45974.workers.dev'],
+      fetchImpl: captureFetch,
+    }
+  );
+  const body = (await res.json()) as { ok: boolean; allowed: boolean };
+  assert.equal(body.ok, true);
+  assert.equal(body.allowed, true);
+  assert.ok(seenHeaders !== null);
+  assert.equal((seenHeaders as Headers).has('X-SendX-Env'), false);
+  assert.equal((seenHeaders as Headers).get('Content-Type'), 'application/json');
+});

@@ -11,7 +11,7 @@ import {
   setDoc,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
-import { apiFetch, getActiveUiLanguage } from '../config/apiConfig';
+import { apiFetch, apiFetchWithOptions, getActiveUiLanguage } from '../config/apiConfig';
 import {
   adminAuth,
   adminStorage,
@@ -31,6 +31,7 @@ import {
   inferAppUpdateSourceFields,
   validateApkFileSelection,
 } from '../utils/checkoutRecoveryRules';
+import { PAYMENT_CLIENT_TIMEOUT_MS } from '../utils/checkoutSessionRules';
 import { getPortalSessionStorageKey } from '../utils/sessionIsolationRules';
 import { getTenantRequestHeaders } from './prompt13Service';
 
@@ -682,11 +683,15 @@ export async function createPublicPlanCheckoutApi(payload: {
   idempotencyKey?: string;
   retryReference?: string;
 }): Promise<PublicPlanCheckoutCreateResponse> {
-  const res = await apiFetch('/api/public/plan-checkout', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
-    body: JSON.stringify(payload),
-  });
+  const res = await apiFetchWithOptions(
+    '/api/public/plan-checkout',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
+      body: JSON.stringify(payload),
+    },
+    { timeoutMs: PAYMENT_CLIENT_TIMEOUT_MS }
+  );
   const data = (await res.json().catch(() => ({}))) as Partial<PublicPlanCheckoutCreateResponse> & {
     ok?: boolean;
     errorCode?: string;

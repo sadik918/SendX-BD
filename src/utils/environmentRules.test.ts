@@ -16,6 +16,7 @@ import {
   resolveEnvironmentFromHostname,
   resolveServerEnvironment,
   selectDualFirebaseConfig,
+  shouldAttachEnvHeader,
   TEST_SEED_PLANS,
   TEST_SEED_RECHARGE_PACKAGES,
   validateFirebaseWebConfig,
@@ -258,4 +259,75 @@ test('cross-environment headers, purchases, portal app names, and test seed fixt
     assert.equal(pkg.isTestSeed, true);
     assert.equal(pkg.environment, 'test');
   }
+});
+
+test('shouldAttachEnvHeader skips cross-origin Workers to prevent CORS preflight failures and attaches only same-origin', () => {
+  // Production site calling production Cloudflare Worker: MUST NOT attach X-SendX-Env
+  assert.equal(
+    shouldAttachEnvHeader(
+      'https://sendxbd.sadikulislam45974.workers.dev/api/auth/login-precheck',
+      true,
+      'https://sendxbd.web.app'
+    ),
+    false
+  );
+  // Test site calling dedicated Test Worker: MUST NOT attach X-SendX-Env cross-origin
+  assert.equal(
+    shouldAttachEnvHeader(
+      'https://sendx-bd-test.example.workers.dev/api/auth/login-precheck',
+      true,
+      'https://sendx-bd-test.web.app'
+    ),
+    false
+  );
+  // Same-origin relative '/api/*' and matching origin: attaches X-SendX-Env
+  assert.equal(shouldAttachEnvHeader('/api/auth/login-precheck', true, 'https://sendxbd.web.app'), true);
+  assert.equal(
+    shouldAttachEnvHeader('http://localhost:3000/api/auth/login-precheck', true, 'http://localhost:3000'),
+    true
+  );
+});
+
+test('GitHub workflows and Firebase CLI config enforce TEST auto-deploy and manual-only PRODUCTION deploy', () => {
+  const root = process.cwd();
+  const testWorkflow = fs.readFileSync(
+    path.resolve(root, '.github/workflows/deploy-test.yml'),
+    'utf8'
+  );
+  const prodWorkflow = fs.readFileSync(
+    path.resolve(root, '.github/workflows/firebase-hosting-deploy.yml'),
+    'utf8'
+  );
+  const firebaserc = JSON.parse(
+    fs.readFileSync(path.resolve(root, '.firebaserc'), 'utf8')
+  ) as {
+    projects: Record<string, string>;
+    targets: Record<string, { hosting?: Record<string, string[]> }>;
+  };
+  const firebaseJson = JSON.parse(
+    fs.readFileSync(path.resolve(root, 'firebase.json'), 'utf8')
+  ) as { hosting?: { target?: string; public?: string } };
+
+  // TEST workflow: push to main + workflow_dispatch -> sendx-bd-test + FIREBASE_SERVICE_ACCOUNT_TEST
+  assert.match(testWorkflow, /^name:\s*Deploy SendX BD TEST/m);
+  assert.match(testWorkflow, /\bpush:\s*\n\s*branches:\s*\n\s*-\s*main\b/);
+  assert.match(testWorkflow, /\bworkflow_dispatch:/);
+  assert.ok(testWorkflow.includes('secrets.FIREBASE_SERVICE_ACCOUNT_TEST'));
+  assert.ok(testWorkflow.includes('--project sendx-bd-test'));
+  assert.equal(testWorkflow.includes('FIREBASE_SERVICE_ACCOUNT_SENDXBD'), false);
+  assert.equal(testWorkflow.includes('--project sendxbd'), false);
+
+  // PRODUCTION workflow: manual workflow_dispatch ONLY (NO push trigger) -> sendxbd
+  assert.match(prodWorkflow, /\bworkflow_dispatch:/);
+  assert.equal(/\bpush:\s/m.test(prodWorkflow), false);
+  assert.ok(prodWorkflow.includes('secrets.FIREBASE_SERVICE_ACCOUNT_SENDXBD'));
+  assert.ok(prodWorkflow.includes('--project sendxbd'));
+
+  // .firebaserc + firebase.json support both projects cleanly
+  assert.equal(firebaserc.projects.default, 'sendxbd');
+  assert.equal(firebaserc.projects.production, 'sendxbd');
+  assert.equal(firebaserc.projects.test, 'sendx-bd-test');
+  assert.equal(firebaseJson.hosting?.target, 'app');
+  assert.deepEqual(firebaserc.targets.sendxbd.hosting?.app, ['sendxbd']);
+  assert.deepEqual(firebaserc.targets['sendx-bd-test'].hosting?.app, ['sendx-bd-test']);
 });

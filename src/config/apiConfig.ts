@@ -7,6 +7,7 @@ import {
   DEFAULT_PRODUCTION_WORKER_URL,
   resolveEnvironmentApiBaseUrls,
   SENDX_ENV_HEADER,
+  shouldAttachEnvHeader,
 } from '../utils/environmentRules';
 
 export const FRIENDLY_API_UNAVAILABLE_BN = 'সার্ভার এখন পাওয়া যাচ্ছে না, একটু পরে চেষ্টা করুন।';
@@ -329,19 +330,30 @@ export async function apiFetchWithOptions(
 
   let lastStatus: number | null = null;
   let lastValidGateway5xx: Response | null = null;
-
-  const mergedHeaders = new Headers(init?.headers);
-  if (!mergedHeaders.has(SENDX_ENV_HEADER)) {
-    mergedHeaders.set(SENDX_ENV_HEADER, APP_ENVIRONMENT);
-  }
-  const envTaggedInit: RequestInit = {
-    ...init,
-    headers: mergedHeaders,
-  };
+  const isBrowserRuntime = typeof window !== 'undefined' && Boolean(window.location);
+  const currentOrigin = isBrowserRuntime ? window.location.origin : null;
 
   for (let i = 0; i < candidateTargets.length; i++) {
     const target = candidateTargets[i];
     const hasMoreBases = i < candidateTargets.length - 1;
+    const targetUrlString =
+      typeof target === 'string'
+        ? target
+        : target instanceof URL
+          ? target.href
+          : target.url;
+
+    const targetHeaders = new Headers(init?.headers);
+    if (
+      !targetHeaders.has(SENDX_ENV_HEADER) &&
+      shouldAttachEnvHeader(targetUrlString, isBrowserRuntime, currentOrigin)
+    ) {
+      targetHeaders.set(SENDX_ENV_HEADER, APP_ENVIRONMENT);
+    }
+    const envTaggedInit: RequestInit = {
+      ...init,
+      headers: targetHeaders,
+    };
 
     let res: Response;
     try {

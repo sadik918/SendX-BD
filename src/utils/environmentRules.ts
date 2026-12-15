@@ -367,6 +367,33 @@ export function resolveEnvironmentApiBaseUrls(params: {
 }
 
 /**
+ * Determines whether X-SendX-Env should be attached to an outgoing fetch request.
+ * - Same-origin requests ('/api/...' or matching window.location.origin): attach header
+ *   so same-origin Express /api middleware enforces TEST/PROD parity.
+ * - Cross-origin requests (e.g. sendxbd.web.app -> Cloudflare Worker): do NOT attach
+ *   extra custom headers that trigger CORS preflight rejections when a Worker's
+ *   Access-Control-Allow-Headers allowlist excludes X-SendX-Env.
+ */
+export function shouldAttachEnvHeader(
+  targetUrl: string,
+  isBrowser: boolean,
+  currentOrigin?: string | null
+): boolean {
+  const trimmed = (targetUrl || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/')) return true;
+  if (!isBrowser || !currentOrigin) return false;
+
+  try {
+    const parsedTarget = new URL(trimmed);
+    const parsedCurrent = new URL(currentOrigin);
+    return parsedTarget.origin.toLowerCase() === parsedCurrent.origin.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Returns true if an incoming client environment header conflicts with the server environment.
  */
 export function isEnvironmentHeaderMismatch(

@@ -151,7 +151,7 @@ import {
   validateBdPhone,
 } from '../utils/smsUtils';
 
-import { apiFetch, ApiUnavailableError } from '../config/apiConfig';
+import { apiFetch, apiFetchWithOptions, ApiUnavailableError } from '../config/apiConfig';
 import {
   buildManualOrderReference,
   isPurchaseManual,
@@ -177,6 +177,7 @@ import {
   type UnclaimedPaymentRow,
 } from '../utils/checkoutRecoveryRules';
 import { filterActiveRechargePackages } from '../utils/planRechargeRules';
+import { PAYMENT_CLIENT_TIMEOUT_MS } from '../utils/checkoutSessionRules';
 
 function createRandomDocId(prefix: string): string {
   const bytes = new Uint8Array(10);
@@ -187,7 +188,11 @@ function createRandomDocId(prefix: string): string {
   return `${prefix}_${hex}`;
 }
 
-async function tenantFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+async function tenantFetch(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs?: number
+): Promise<Response> {
   const mergedHeaders: Record<string, string> = { ...getTenantRequestHeaders() };
   if (init.headers) {
     if (init.headers instanceof Headers) {
@@ -209,6 +214,9 @@ async function tenantFetch(input: RequestInfo | URL, init: RequestInit = {}): Pr
     if (sid) {
       mergedHeaders['x-sendx-session'] = sid;
     }
+  }
+  if (timeoutMs !== undefined) {
+    return apiFetchWithOptions(input, { ...init, headers: mergedHeaders }, { timeoutMs });
   }
   return apiFetch(input, { ...init, headers: mergedHeaders });
 }
@@ -3464,14 +3472,18 @@ export async function createCustomerCheckout(
     | { type: 'package'; packageId: string; idempotencyKey?: string; retryReference?: string }
 ): Promise<CheckoutCreateResult> {
   const token = await getAuthBearerToken();
-  const res = await tenantFetch('/api/payments/create-checkout', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
+  const res = await tenantFetch(
+    '/api/payments/create-checkout',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
     },
-    body: JSON.stringify(payload),
-  });
+    PAYMENT_CLIENT_TIMEOUT_MS
+  );
   const data = (await res.json().catch(() => ({}))) as Partial<CheckoutCreateResult> & {
     ok?: boolean;
     errorCode?: string;
@@ -3635,21 +3647,62 @@ export async function fetchPublicRechargeInfo(token: string): Promise<PublicRech
 
 export async function createPublicRechargeCheckout(
   token: string,
-  payload: { type: 'plan'; planId: string } | { type: 'topup'; smsCount: number }
+  payload:
+    | { type: 'plan'; planId: string; idempotencyKey?: string; retryReference?: string }
+    | { type: 'topup'; smsCount: number; idempotencyKey?: string; retryReference?: string }
 ): Promise<CheckoutCreateResult> {
-  const res = await tenantFetch(`/api/public/recharge/${encodeURIComponent(token)}/checkout`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as Partial<CheckoutCreateResult> & {
+  const res = await tenantFetch(
+    `/api/public/recharge/${encodeURIComponent(token)}/checkout`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    PAYMENT_CLIENT_TIMEOUT_MS
+  );
+  const data = (await res.json().catch(() => ({}))) as Partial<CheckoutCreateResult> & {
     ok?: boolean;
+    errorCode?: string;
     message?: string;
+    messageBn?: string;
+    error?: string;
+    canRetry?: boolean;
   };
+  const errMsg =
+    (typeof data.message === 'string' && data.message.trim()) ||
+    (typeof data.messageBn === 'string' && data.messageBn.trim()) ||
+    (typeof data.warningBn === 'string' && data.warningBn.trim()) ||
+    (typeof data.error === 'string' && data.error.trim()) ||
+    'পেমেন্ট শুরু করা যায়নি।';
+
   if (!res.ok || !data.ok || !data.reference) {
-    throw new Error(data.message || 'পেমেন্ট শুরু করা যায়নি।');
+    throw new CheckoutRequestError(errMsg, {
+      errorCode: typeof data.errorCode === 'string' ? data.errorCode : undefined,
+      reference: typeof data.reference === 'string' ? data.reference : undefined,
+      purchaseId: typeof data.purchaseId === 'string' ? data.purchaseId : undefined,
+      canRetry: data.canRetry !== false,
+    });
   }
-  return data as CheckoutCreateResult;
+
+  const checkoutUrl = typeof data.checkoutUrl === 'string' ? data.checkoutUrl.trim() : '';
+  if (!/^https?:\/\//i.test(checkoutUrl)) {
+    throw new CheckoutRequestError(
+      (typeof data.warningBn === 'string' && data.warningBn.trim()) ||
+        (typeof data.message === 'string' && data.message.trim()) ||
+        'PayVerify পেমেন্ট লিংক তৈরি হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
+      {
+        errorCode: typeof data.errorCode === 'string' ? data.errorCode : 'PAYVERIFY_MISSING_CHECKOUT_URL',
+        reference: typeof data.reference === 'string' ? data.reference : undefined,
+        purchaseId: typeof data.purchaseId === 'string' ? data.purchaseId : undefined,
+        canRetry: true,
+      }
+    );
+  }
+
+  return {
+    ...(data as CheckoutCreateResult),
+    checkoutUrl,
+  };
 }
 
 export interface PublicPurchaseStatus {

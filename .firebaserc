@@ -1,0 +1,23 @@
+{
+  "projects": {
+    "default": "sendxbd",
+    "production": "sendxbd",
+    "test": "sendx-bd-test"
+  },
+  "targets": {
+    "sendxbd": {
+      "hosting": {
+        "app": [
+          "sendxbd"
+        ]
+      }
+    },
+    "sendx-bd-test": {
+      "hosting": {
+        "app": [
+          "sendx-bd-test"
+        ]
+      }
+    }
+  }
+}

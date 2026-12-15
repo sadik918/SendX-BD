@@ -1086,7 +1086,13 @@ function SendXApp({
 
     // 1a. Public Recharge Page (/recharge/:token)
     if (resolved.portal === 'recharge' && resolved.rechargeToken) {
-      return <PublicRechargePage token={resolved.rechargeToken} maintenance={maintenance} />;
+      return (
+        <PublicRechargePage
+          token={resolved.rechargeToken}
+          maintenance={maintenance}
+          onNotifyToast={showAuthToast}
+        />
+      );
     }
 
     // 1a-ii. Public Guest Plan Checkout (/checkout/:planId or /checkout/return)
@@ -1104,6 +1110,7 @@ function SendXApp({
           onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
           onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}
           onOpenLogin={() => navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug))}
+          onNotifyToast={showAuthToast}
           onCompleteToDashboard={(toastMsg) => {
             if (toastMsg) showAuthToast('success', toastMsg);
             navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
@@ -1357,6 +1364,7 @@ function SendXApp({
               navigateTo(next + search);
             }}
             onBackHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
+            onNotifyToast={showAuthToast}
             onAfterSignOut={() => {
               sessionStorage.removeItem(MERCHANT_NEXT_KEY);
               navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
@@ -1440,7 +1448,7 @@ function SendXApp({
             aria-live="polite"
             data-testid="auth-toast"
             data-toast-kind={authToast.kind}
-            className="fixed top-4 right-4 left-4 sm:left-auto sm:max-w-sm z-50"
+            className="fixed top-4 right-4 left-4 sm:left-auto sm:max-w-sm z-[70]"
           >
             <div
               className={`rounded-xl px-4 py-3 shadow-lg border flex items-start gap-2.5 text-sm font-medium leading-snug ${

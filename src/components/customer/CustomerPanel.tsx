@@ -170,6 +170,7 @@ interface CustomerPanelProps {
   onClearInitialPlan?: () => void;
   onNavigateTab?: (tab: MerchantTabId) => void;
   onBackHome: () => void;
+  onNotifyToast?: (kind: 'success' | 'error', message: string) => void;
   onAfterSignOut: () => void;
 }
 
@@ -186,6 +187,7 @@ export function CustomerPanel({
   onClearInitialPlan,
   onNavigateTab,
   onBackHome,
+  onNotifyToast,
   onAfterSignOut,
 }: CustomerPanelProps) {
   const { branding, edition, tenantId } = useBrand();
@@ -1822,6 +1824,7 @@ export function CustomerPanel({
               purchases={purchases}
               legacyRequests={purchaseRequests}
               returnReference={returnRef}
+              onNotifyToast={onNotifyToast}
               onClearReturnRef={() => {
                 setReturnRef(null);
                 window.history.replaceState({}, '', window.location.pathname);
@@ -1854,6 +1857,7 @@ export function CustomerPanel({
               packages={rechargePackages}
               purchases={purchases}
               returnReference={returnRef}
+              onNotifyToast={onNotifyToast}
               onClearReturnRef={() => {
                 setReturnRef(null);
                 window.history.replaceState({}, '', window.location.pathname);

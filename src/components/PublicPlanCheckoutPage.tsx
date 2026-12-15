@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Clock,
   ExternalLink,
+  Loader2,
   Lock,
   RefreshCw,
   ShieldCheck,
@@ -25,6 +26,7 @@ import { formatBdtAmount } from '../utils/paymentClientUtils';
 import { formatNumber } from '../utils/smsUtils';
 import { BrandWordmark } from './BrandWordmark';
 import { mapPortalAuthError } from './MerchantAuthPage';
+import { PaymentLoadingCard } from './PaymentLoadingCard';
 import { PaymentMethodBadges } from './PaymentMethodBadges';
 import { QuickThemeLangControls } from './PreferenceControls';
 import { usePreferences } from './PreferencesContext';
@@ -41,6 +43,7 @@ export interface PublicPlanCheckoutPageProps {
   onNavigateHome: () => void;
   onNavigateClaim: () => void;
   onOpenLogin: () => void;
+  onNotifyToast?: (kind: 'success' | 'error', message: string) => void;
   onCompleteToDashboard: (toastMessage?: string) => void;
 }
 
@@ -118,6 +121,7 @@ export function PublicPlanCheckoutPage({
   onNavigateHome,
   onNavigateClaim,
   onOpenLogin,
+  onNotifyToast,
   onCompleteToDashboard,
 }: PublicPlanCheckoutPageProps) {
   const { language, tr } = usePreferences();
@@ -337,6 +341,7 @@ export function PublicPlanCheckoutPage({
   }, [viewMode, activeReference, statusOrder, pollStartMs, checkCheckoutStatus]);
 
   const inFlightCheckoutRef = useRef(false);
+  const [failedSessionRetry, setFailedSessionRetry] = useState(false);
   const retryGuestSessionRef = useRef<{
     intentKey: string;
     idempotencyKey: string;
@@ -355,7 +360,9 @@ export function PublicPlanCheckoutPage({
       planId: selectedPlan.id,
     });
     if (!validation.valid || !validation.data) {
-      setErrorMsg(validation.errorBn || 'নাম, সঠিক মোবাইল নম্বর ও ইমেইল দিন।');
+      const msg = validation.errorBn || 'নাম, সঠিক মোবাইল নম্বর ও ইমেইল দিন।';
+      setErrorMsg(msg);
+      onNotifyToast?.('error', msg);
       return;
     }
 
@@ -381,11 +388,15 @@ export function PublicPlanCheckoutPage({
       });
 
       if (!created.checkoutUrl || !/^https?:\/\//i.test(created.checkoutUrl.trim())) {
-        setErrorMsg('PayVerify পেমেন্ট লিংক পাওয়া যায়নি। একটু পর আবার চেষ্টা করুন।');
+        const msg = 'PayVerify পেমেন্ট লিংক পাওয়া যায়নি। একটু পর আবার চেষ্টা করুন।';
+        setFailedSessionRetry(true);
+        setErrorMsg(msg);
+        onNotifyToast?.('error', msg);
         return;
       }
 
       retryGuestSessionRef.current = null;
+      setFailedSessionRetry(false);
 
       const sessionObj: StoredGuestCheckoutSession = {
         reference: created.reference,
@@ -419,11 +430,13 @@ export function PublicPlanCheckoutPage({
       if (maybeRef && retryGuestSessionRef.current) {
         retryGuestSessionRef.current.retryReference = maybeRef;
       }
-      setErrorMsg(
+      const msg =
         err instanceof Error && err.message.trim()
           ? err.message
-          : 'পেমেন্ট শুরু করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'
-      );
+          : 'পেমেন্ট শুরু করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।';
+      setFailedSessionRetry(true);
+      setErrorMsg(msg);
+      onNotifyToast?.('error', msg);
     } finally {
       inFlightCheckoutRef.current = false;
       setFormBusy(false);
@@ -733,65 +746,72 @@ export function PublicPlanCheckoutPage({
                     </div>
 
                     <div className="p-6 space-y-4">
-                      <div>
-                        <label
-                          htmlFor="checkout-name"
-                          className="block text-xs sm:text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1.5"
-                        >
-                          নাম <span className="text-[#B42318]">*</span>
-                        </label>
-                        <input
-                          id="checkout-name"
-                          type="text"
-                          required
-                          autoComplete="name"
-                          value={buyerName}
-                          onChange={(e) => setBuyerName(e.target.value)}
-                          placeholder="আপনার নাম"
-                          className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border text-sm dark:!bg-[#0E2723] dark:!border-[#24544B] dark:!text-[#F4F7F5]"
-                        />
-                      </div>
+                      {formBusy ? (
+                        <PaymentLoadingCard testId="guest-checkout-loading-card" />
+                      ) : (
+                        <>
+                          <div>
+                            <label
+                              htmlFor="checkout-name"
+                              className="block text-xs sm:text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1.5"
+                            >
+                              নাম <span className="text-[#B42318]">*</span>
+                            </label>
+                            <input
+                              id="checkout-name"
+                              type="text"
+                              required
+                              autoComplete="name"
+                              value={buyerName}
+                              onChange={(e) => setBuyerName(e.target.value)}
+                              placeholder="আপনার নাম"
+                              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border text-sm dark:!bg-[#0E2723] dark:!border-[#24544B] dark:!text-[#F4F7F5]"
+                            />
+                          </div>
 
-                      <div>
-                        <label
-                          htmlFor="checkout-phone"
-                          className="block text-xs sm:text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1.5"
-                        >
-                          মোবাইল <span className="text-[#B42318]">*</span>
-                        </label>
-                        <input
-                          id="checkout-phone"
-                          type="tel"
-                          required
-                          autoComplete="tel"
-                          value={buyerPhone}
-                          onChange={(e) => setBuyerPhone(e.target.value)}
-                          placeholder="01XXXXXXXXX"
-                          className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border text-sm font-mono tabular-nums dark:!bg-[#0E2723] dark:!border-[#24544B] dark:!text-[#F4F7F5]"
-                        />
-                      </div>
+                          <div>
+                            <label
+                              htmlFor="checkout-phone"
+                              className="block text-xs sm:text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1.5"
+                            >
+                              মোবাইল <span className="text-[#B42318]">*</span>
+                            </label>
+                            <input
+                              id="checkout-phone"
+                              type="tel"
+                              required
+                              autoComplete="tel"
+                              value={buyerPhone}
+                              onChange={(e) => setBuyerPhone(e.target.value)}
+                              placeholder="01XXXXXXXXX"
+                              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border text-sm font-mono tabular-nums dark:!bg-[#0E2723] dark:!border-[#24544B] dark:!text-[#F4F7F5]"
+                            />
+                          </div>
 
-                      <div>
-                        <label
-                          htmlFor="checkout-email"
-                          className="block text-xs sm:text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1.5"
-                        >
-                          ইমেইল <span className="text-[#B42318]">*</span>
-                        </label>
-                        <input
-                          id="checkout-email"
-                          type="email"
-                          required
-                          autoComplete="email"
-                          value={buyerEmail}
-                          onChange={(e) => {
-                            setBuyerEmail(e.target.value);
-                            setKnownExistingAccount(false);
-                          }}
-                          placeholder="you@example.com"
-                          className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border text-sm dark:!bg-[#0E2723] dark:!border-[#24544B] dark:!text-[#F4F7F5]"
-                        />
-                      </div>
+                          <div>
+                            <label
+                              htmlFor="checkout-email"
+                              className="block text-xs sm:text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1.5"
+                            >
+                              ইমেইল <span className="text-[#B42318]">*</span>
+                            </label>
+                            <input
+                              id="checkout-email"
+                              type="email"
+                              required
+                              autoComplete="email"
+                              value={buyerEmail}
+                              onChange={(e) => {
+                                setBuyerEmail(e.target.value);
+                                setKnownExistingAccount(false);
+                                setFailedSessionRetry(false);
+                              }}
+                              placeholder="you@example.com"
+                              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border text-sm dark:!bg-[#0E2723] dark:!border-[#24544B] dark:!text-[#F4F7F5]"
+                            />
+                          </div>
+                        </>
+                      )}
 
                       <button
                         type="submit"
@@ -799,23 +819,41 @@ export function PublicPlanCheckoutPage({
                         data-testid="guest-checkout-continue-btn"
                         className="w-full min-h-[48px] px-5 py-3 rounded-xl brand-bg text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
                       >
-                        {formBusy ? 'পেমেন্ট পেজ প্রস্তুত হচ্ছে...' : 'পেমেন্ট করুন'}
-                        <ArrowRight className="w-4 h-4" />
+                        {formBusy ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>পেমেন্ট পেজ তৈরি হচ্ছে…</span>
+                          </>
+                        ) : failedSessionRetry ? (
+                          <>
+                            <RefreshCw className="w-4 h-4" />
+                            <span>আবার চেষ্টা করুন</span>
+                          </>
+                        ) : (
+                          <>
+                            <span>পেমেন্ট করুন</span>
+                            <ArrowRight className="w-4 h-4" />
+                          </>
+                        )}
                       </button>
 
-                      <div className="flex justify-center pt-1">
-                        <PaymentMethodBadges compact />
-                      </div>
+                      {!formBusy && (
+                        <>
+                          <div className="flex justify-center pt-1">
+                            <PaymentMethodBadges compact />
+                          </div>
 
-                      <div className="pt-2 border-t border-[#EFE7DB] dark:!border-[#24544B] text-center">
-                        <button
-                          type="button"
-                          onClick={onNavigateClaim}
-                          className="text-xs font-semibold brand-text dark:!text-[#2FBF9B] hover:underline cursor-pointer"
-                        >
-                          পেমেন্ট করেছেন কিন্তু অ্যাকাউন্ট খোলা হয়নি?
-                        </button>
-                      </div>
+                          <div className="pt-2 border-t border-[#EFE7DB] dark:!border-[#24544B] text-center">
+                            <button
+                              type="button"
+                              onClick={onNavigateClaim}
+                              className="text-xs font-semibold brand-text dark:!text-[#2FBF9B] hover:underline cursor-pointer"
+                            >
+                              পেমেন্ট করেছেন কিন্তু অ্যাকাউন্ট খোলা হয়নি?
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </div>
                   </form>
                 </div>

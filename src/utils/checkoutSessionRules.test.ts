@@ -236,3 +236,34 @@ test('canReuseFailedCheckoutRecord and buildCheckoutDedupeSignature reuse the sa
     false
   );
 });
+
+import {
+  getPaymentLoadingCopy,
+  isPaymentSessionWaitSlow,
+  PAYMENT_CLIENT_TIMEOUT_MS,
+  PAYMENT_SLOW_NOTICE_THRESHOLD_MS,
+  PAYMENT_UPSTREAM_TIMEOUT_MS,
+} from './checkoutSessionRules';
+
+test('getPaymentLoadingCopy and timeout constants enforce 10s slow notice without premature auto-cancel', () => {
+  assert.equal(PAYMENT_SLOW_NOTICE_THRESHOLD_MS, 10_000);
+  assert.ok(PAYMENT_UPSTREAM_TIMEOUT_MS > PAYMENT_SLOW_NOTICE_THRESHOLD_MS);
+  assert.ok(PAYMENT_CLIENT_TIMEOUT_MS > PAYMENT_UPSTREAM_TIMEOUT_MS);
+
+  assert.equal(isPaymentSessionWaitSlow(0), false);
+  assert.equal(isPaymentSessionWaitSlow(9_999), false);
+  assert.equal(isPaymentSessionWaitSlow(10_000), true);
+
+  const initialBn = getPaymentLoadingCopy('bn', 2_000);
+  assert.equal(initialBn.creatingLabel, 'পেমেন্ট পেজ তৈরি হচ্ছে…');
+  assert.equal(initialBn.retryLabel, 'আবার চেষ্টা করুন');
+  assert.equal(initialBn.slowNotice, null);
+
+  const slowBn = getPaymentLoadingCopy('bn', 10_500);
+  assert.equal(slowBn.slowNotice, 'আরেকটু অপেক্ষা করুন…');
+
+  const slowEn = getPaymentLoadingCopy('en', 12_000);
+  assert.equal(slowEn.creatingLabel, 'Creating payment page…');
+  assert.equal(slowEn.retryLabel, 'Try Again');
+  assert.equal(slowEn.slowNotice, 'Please wait a little longer…');
+});

@@ -6,10 +6,12 @@ import {
   ExternalLink,
   Globe,
   Info,
+  Loader2,
   RefreshCw,
   Wallet,
 } from 'lucide-react';
 import {
+  CheckoutRequestError,
   createPublicRechargeCheckout,
   fetchPublicPurchaseStatus,
   fetchPublicRechargeInfo,
@@ -29,6 +31,7 @@ import { applyBrandCssVariables, useBrand } from './BrandContext';
 import { BrandWordmark } from './BrandWordmark';
 import { Modal } from './Modal';
 import { OfflineBanner, useOffline } from './OfflineContext';
+import { PaymentLoadingCard } from './PaymentLoadingCard';
 import { PaymentMethodBadges } from './PaymentMethodBadges';
 import { QuickThemeLangControls } from './PreferenceControls';
 import { usePreferences } from './PreferencesContext';
@@ -36,9 +39,14 @@ import { usePreferences } from './PreferencesContext';
 interface PublicRechargePageProps {
   token: string;
   maintenance?: MaintenanceSettings | null;
+  onNotifyToast?: (kind: 'success' | 'error', message: string) => void;
 }
 
-export function PublicRechargePage({ token, maintenance = null }: PublicRechargePageProps) {
+export function PublicRechargePage({
+  token,
+  maintenance = null,
+  onNotifyToast,
+}: PublicRechargePageProps) {
   const { branding: contextBranding } = useBrand();
   const { effectiveTheme, language } = usePreferences();
   const { isOnline, getBlockedMessage } = useOffline();
@@ -115,63 +123,144 @@ export function PublicRechargePage({ token, maintenance = null }: PublicRecharge
     }
   }, [returnRef]);
 
+  const inFlightRef = useRef(false);
+  const retrySessionRef = useRef<{
+    intentKey: string;
+    idempotencyKey: string;
+    retryReference?: string;
+  } | null>(null);
+  const [failedRetryTarget, setFailedRetryTarget] = useState<string | null>(null);
+
   const handleBuyPlan = async (planId: string) => {
+    if (inFlightRef.current) return;
     setActionError(null);
     if (!isOnline) {
-      setActionError(getBlockedMessage());
+      const msg = getBlockedMessage();
+      setFailedRetryTarget(`plan:${planId}`);
+      setActionError(msg);
+      onNotifyToast?.('error', msg);
       return;
     }
     if (maintenance?.enabled) {
-      setActionError(
-        language === 'en' ? maintenance.messageEn : maintenance.messageBn
-      );
+      const msg = language === 'en' ? maintenance.messageEn : maintenance.messageBn;
+      setActionError(msg);
+      onNotifyToast?.('error', msg);
       return;
     }
+
+    const intentKey = `plan:${planId}`;
+    if (!retrySessionRef.current || retrySessionRef.current.intentKey !== intentKey) {
+      retrySessionRef.current = {
+        intentKey,
+        idempotencyKey: `pub_plan_${planId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      };
+    }
+    const attemptSession = retrySessionRef.current;
+
+    inFlightRef.current = true;
     setSubmittingPlanId(planId);
     try {
       await botCheckApi({
         website: honeypot,
         formLoadedAtMs: formLoadedAtRef.current,
       });
-      const res = await createPublicRechargeCheckout(token, { type: 'plan', planId });
+      const res = await createPublicRechargeCheckout(token, {
+        type: 'plan',
+        planId,
+        idempotencyKey: attemptSession.idempotencyKey,
+        retryReference: attemptSession.retryReference,
+      });
+      retrySessionRef.current = null;
+      setFailedRetryTarget(null);
       setCheckoutModal(res);
+      if (res.checkoutUrl && /^https?:\/\//i.test(res.checkoutUrl.trim())) {
+        try {
+          window.location.assign(res.checkoutUrl.trim());
+        } catch {
+          // Modal retains direct clickable link
+        }
+      }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'অর্ডার তৈরি করা যায়নি।');
+      if (err instanceof CheckoutRequestError && err.reference && retrySessionRef.current) {
+        retrySessionRef.current.retryReference = err.reference;
+      }
+      const msg = err instanceof Error && err.message.trim() ? err.message : 'অর্ডার তৈরি করা যায়নি।';
+      setFailedRetryTarget(intentKey);
+      setActionError(msg);
+      onNotifyToast?.('error', msg);
     } finally {
+      inFlightRef.current = false;
       setSubmittingPlanId(null);
     }
   };
 
   const handleBuyTopUp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!info) return;
+    if (!info || inFlightRef.current) return;
     setActionError(null);
     if (!isOnline) {
-      setActionError(getBlockedMessage());
+      const msg = getBlockedMessage();
+      setFailedRetryTarget(`topup:${Math.floor(Number(topUpSmsInput) || 0)}`);
+      setActionError(msg);
+      onNotifyToast?.('error', msg);
       return;
     }
     if (maintenance?.enabled) {
-      setActionError(
-        language === 'en' ? maintenance.messageEn : maintenance.messageBn
-      );
+      const msg = language === 'en' ? maintenance.messageEn : maintenance.messageBn;
+      setActionError(msg);
+      onNotifyToast?.('error', msg);
       return;
     }
     const count = Math.floor(Number(topUpSmsInput) || 0);
     if (count < info.minTopUpSms) {
-      setActionError(`সর্বনিম্ন ${formatNumber(info.minTopUpSms)} SMS টপ-আপ করতে হবে।`);
+      const msg = `সর্বনিম্ন ${formatNumber(info.minTopUpSms)} SMS টপ-আপ করতে হবে।`;
+      setActionError(msg);
+      onNotifyToast?.('error', msg);
       return;
     }
+
+    const intentKey = `topup:${count}`;
+    if (!retrySessionRef.current || retrySessionRef.current.intentKey !== intentKey) {
+      retrySessionRef.current = {
+        intentKey,
+        idempotencyKey: `pub_topup_${count}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      };
+    }
+    const attemptSession = retrySessionRef.current;
+
+    inFlightRef.current = true;
     setSubmittingTopUp(true);
     try {
       await botCheckApi({
         website: honeypot,
         formLoadedAtMs: formLoadedAtRef.current,
       });
-      const res = await createPublicRechargeCheckout(token, { type: 'topup', smsCount: count });
+      const res = await createPublicRechargeCheckout(token, {
+        type: 'topup',
+        smsCount: count,
+        idempotencyKey: attemptSession.idempotencyKey,
+        retryReference: attemptSession.retryReference,
+      });
+      retrySessionRef.current = null;
+      setFailedRetryTarget(null);
       setCheckoutModal(res);
+      if (res.checkoutUrl && /^https?:\/\//i.test(res.checkoutUrl.trim())) {
+        try {
+          window.location.assign(res.checkoutUrl.trim());
+        } catch {
+          // Modal retains direct clickable link
+        }
+      }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'টপ-আপ শুরু করা যায়নি।');
+      if (err instanceof CheckoutRequestError && err.reference && retrySessionRef.current) {
+        retrySessionRef.current.retryReference = err.reference;
+      }
+      const msg = err instanceof Error && err.message.trim() ? err.message : 'টপ-আপ শুরু করা যায়নি।';
+      setFailedRetryTarget(intentKey);
+      setActionError(msg);
+      onNotifyToast?.('error', msg);
     } finally {
+      inFlightRef.current = false;
       setSubmittingTopUp(false);
     }
   };
@@ -322,6 +411,8 @@ export function PublicRechargePage({ token, maintenance = null }: PublicRecharge
                 {info.plans.map((plan) => {
                   const perSms = (plan.priceBdt / Math.max(1, plan.smsCount)).toFixed(2);
                   const busy = submittingPlanId === plan.id;
+                  const anyBusy = Boolean(submittingPlanId) || submittingTopUp;
+                  const retryActive = failedRetryTarget === `plan:${plan.id}`;
                   return (
                     <div
                       key={plan.id}
@@ -329,44 +420,56 @@ export function PublicRechargePage({ token, maintenance = null }: PublicRecharge
                         plan.isPopular ? 'ring-2 ring-[#E9A426]' : 'border border-[#ECE5DA]'
                       }`}
                     >
-                      <div className="space-y-4">
-                        <div className="flex items-center justify-between gap-2">
-                          <h3 data-no-translate="true" className="text-xl font-bold text-[#122622]">{plan.name}</h3>
-                          {plan.isPopular && (
-                            <span className="text-xs font-bold text-[#A66E0A]">জনপ্রিয়</span>
-                          )}
-                        </div>
-                        <div className="space-y-1">
-                          <div className="text-3xl font-bold brand-text tabular-nums">
-                            ৳{formatNumber(plan.priceBdt)}
+                      {busy ? (
+                        <PaymentLoadingCard compact testId={`public-plan-loading-${plan.id}`} />
+                      ) : (
+                        <div className="space-y-4">
+                          <div className="flex items-center justify-between gap-2">
+                            <h3 data-no-translate="true" className="text-xl font-bold text-[#122622]">{plan.name}</h3>
+                            {plan.isPopular && (
+                              <span className="text-xs font-bold text-[#A66E0A]">জনপ্রিয়</span>
+                            )}
                           </div>
-                          <div className="text-sm text-[#4E5E59] tabular-nums">
-                            {formatNumber(plan.smsCount)} SMS · প্রতি SMS ৳{perSms}
+                          <div className="space-y-1">
+                            <div className="text-3xl font-bold brand-text tabular-nums">
+                              ৳{formatNumber(plan.priceBdt)}
+                            </div>
+                            <div className="text-sm text-[#4E5E59] tabular-nums">
+                              {formatNumber(plan.smsCount)} SMS · প্রতি SMS ৳{perSms}
+                            </div>
                           </div>
+                          <ul className="space-y-2 pt-3 border-t border-[#F0EAE1] text-sm text-[#3B4B46]">
+                            <li className="flex items-center gap-2">
+                              <Check className="w-4 h-4 brand-text shrink-0" />
+                              <span>{formatNumber(plan.smsCount)} SMS ক্রেডিট</span>
+                            </li>
+                            <li className="flex items-center gap-2">
+                              <Check className="w-4 h-4 brand-text shrink-0" />
+                              <span>বাংলা ও ইংরেজি SMS</span>
+                            </li>
+                          </ul>
                         </div>
-                        <ul className="space-y-2 pt-3 border-t border-[#F0EAE1] text-sm text-[#3B4B46]">
-                          <li className="flex items-center gap-2">
-                            <Check className="w-4 h-4 brand-text shrink-0" />
-                            <span>{formatNumber(plan.smsCount)} SMS ক্রেডিট</span>
-                          </li>
-                          <li className="flex items-center gap-2">
-                            <Check className="w-4 h-4 brand-text shrink-0" />
-                            <span>বাংলা ও ইংরেজি SMS</span>
-                          </li>
-                        </ul>
-                      </div>
+                      )}
 
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={anyBusy}
                         onClick={() => void handleBuyPlan(plan.id)}
-                        className={`mt-6 w-full min-h-[46px] px-4 py-2.5 rounded-xl font-semibold text-sm transition-colors disabled:opacity-60 cursor-pointer ${
+                        className={`mt-6 w-full min-h-[46px] px-4 py-2.5 rounded-xl font-semibold text-sm transition-colors disabled:opacity-60 inline-flex items-center justify-center gap-2 cursor-pointer ${
                           plan.isPopular
                             ? 'brand-bg text-white'
                             : 'bg-[#FAF6F0] brand-text border border-[var(--brand-primary)]/25 hover:bg-[var(--brand-soft)]'
                         }`}
                       >
-                        {busy ? 'অপেক্ষা করুন...' : 'পেমেন্ট করুন'}
+                        {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                        {!busy && retryActive && <RefreshCw className="w-4 h-4" />}
+                        <span>
+                          {busy
+                            ? 'পেমেন্ট পেজ তৈরি হচ্ছে…'
+                            : retryActive
+                              ? 'আবার চেষ্টা করুন'
+                              : 'পেমেন্ট করুন'}
+                        </span>
                       </button>
                     </div>
                   );
@@ -387,38 +490,64 @@ export function PublicRechargePage({ token, maintenance = null }: PublicRecharge
                 </span>
               </div>
 
-              <form onSubmit={handleBuyTopUp} className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
-                <div className="space-y-1.5">
-                  <label htmlFor="public-topup-sms" className="block text-sm font-medium text-[#2A3A35]">
-                    SMS সংখ্যা
-                  </label>
-                  <input
-                    id="public-topup-sms"
-                    type="number"
-                    min={info.minTopUpSms}
-                    max={1000000}
-                    step={1}
-                    required
-                    value={topUpSmsInput}
-                    onChange={(e) => setTopUpSmsInput(e.target.value)}
-                    className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl bg-[#FAF6F0]/60 border border-[#D8D1C5] text-[15px] font-semibold tabular-nums focus:outline-none focus:bg-white focus:border-[var(--brand-primary)]"
-                  />
-                </div>
+              <form onSubmit={handleBuyTopUp} className="space-y-4">
+                {submittingTopUp ? (
+                  <PaymentLoadingCard testId="public-topup-loading-card" />
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+                    <div className="space-y-1.5">
+                      <label htmlFor="public-topup-sms" className="block text-sm font-medium text-[#2A3A35]">
+                        SMS সংখ্যা
+                      </label>
+                      <input
+                        id="public-topup-sms"
+                        type="number"
+                        min={info.minTopUpSms}
+                        max={1000000}
+                        step={1}
+                        required
+                        disabled={Boolean(submittingPlanId)}
+                        value={topUpSmsInput}
+                        onChange={(e) => {
+                          setTopUpSmsInput(e.target.value);
+                          setFailedRetryTarget(null);
+                        }}
+                        className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl bg-[#FAF6F0]/60 border border-[#D8D1C5] text-[15px] font-semibold tabular-nums focus:outline-none focus:bg-white focus:border-[var(--brand-primary)] disabled:opacity-60"
+                      />
+                    </div>
 
-                <div className="rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] px-4 py-2.5 min-h-[46px] flex flex-col justify-center">
-                  <div className="text-[11px] text-[#5A6A65]">মোট মূল্য</div>
-                  <div className="text-xl font-bold brand-text tabular-nums">
-                    ৳{formatBdtAmount(topUpAmountBdt)}
+                    <div className="rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] px-4 py-2.5 min-h-[46px] flex flex-col justify-center">
+                      <div className="text-[11px] text-[#5A6A65]">মোট মূল্য</div>
+                      <div className="text-xl font-bold brand-text tabular-nums">
+                        ৳{formatBdtAmount(topUpAmountBdt)}
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={Boolean(submittingPlanId) || submittingTopUp || parsedSms < info.minTopUpSms}
+                      className="min-h-[46px] px-5 py-2.5 rounded-xl brand-bg text-white font-semibold text-sm disabled:opacity-60 inline-flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {failedRetryTarget === `topup:${parsedSms}` && <RefreshCw className="w-4 h-4" />}
+                      <span>
+                        {failedRetryTarget === `topup:${parsedSms}` ? 'আবার চেষ্টা করুন' : 'টপ-আপ করুন'}
+                      </span>
+                    </button>
                   </div>
-                </div>
+                )}
 
-                <button
-                  type="submit"
-                  disabled={submittingTopUp || parsedSms < info.minTopUpSms}
-                  className="min-h-[46px] px-5 py-2.5 rounded-xl brand-bg text-white font-semibold text-sm disabled:opacity-60 cursor-pointer"
-                >
-                  {submittingTopUp ? 'তৈরি হচ্ছে...' : 'টপ-আপ করুন'}
-                </button>
+                {submittingTopUp && (
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled
+                      className="w-full sm:w-auto min-h-[46px] px-5 py-2.5 rounded-xl brand-bg text-white font-semibold text-sm disabled:opacity-60 inline-flex items-center justify-center gap-2"
+                    >
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>পেমেন্ট পেজ তৈরি হচ্ছে…</span>
+                    </button>
+                  </div>
+                )}
               </form>
             </section>
           </>

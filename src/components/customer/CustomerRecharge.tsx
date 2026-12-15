@@ -8,6 +8,7 @@ import {
   Loader2,
   Package,
   RefreshCw,
+  ShoppingBag,
   Wallet,
   X,
   XCircle,
@@ -44,6 +45,7 @@ import {
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
+import { PaymentLoadingCard } from '../PaymentLoadingCard';
 import { PaymentMethodBadges } from '../PaymentMethodBadges';
 import { usePreferences } from '../PreferencesContext';
 
@@ -54,6 +56,7 @@ interface CustomerRechargeProps {
   purchases: PurchaseRecord[];
   returnReference?: string | null;
   onClearReturnRef?: () => void;
+  onNotifyToast?: (kind: 'success' | 'error', message: string) => void;
 }
 
 type RechargeRetryTarget =
@@ -76,6 +79,7 @@ export function CustomerRecharge({
   purchases,
   returnReference,
   onClearReturnRef,
+  onNotifyToast,
 }: CustomerRechargeProps) {
   const { isOnline, getBlockedMessage } = useOffline();
   const { language, tr } = usePreferences();
@@ -200,20 +204,24 @@ export function CustomerRecharge({
       if (inFlightRef.current) return;
       setBannerError(null);
       if (!isOnline) {
+        const msg = getBlockedMessage();
         setBannerError({
-          message: getBlockedMessage(),
+          message: msg,
           retryTarget: { type: 'topup', smsCount },
         });
+        onNotifyToast?.('error', msg);
         return;
       }
       if (smsCount < paymentSettings.minTopUpSms) {
+        const msg = tr(
+          `সর্বনিম্ন ${formatNumber(paymentSettings.minTopUpSms)} SMS রিচার্জ করতে হবে।`,
+          `Minimum recharge is ${formatNumber(paymentSettings.minTopUpSms)} SMS.`
+        );
         setBannerError({
-          message: tr(
-            `সর্বনিম্ন ${formatNumber(paymentSettings.minTopUpSms)} SMS রিচার্জ করতে হবে।`,
-            `Minimum recharge is ${formatNumber(paymentSettings.minTopUpSms)} SMS.`
-          ),
+          message: msg,
           retryTarget: null,
         });
+        onNotifyToast?.('error', msg);
         return;
       }
 
@@ -240,33 +248,37 @@ export function CustomerRecharge({
           setCheckoutModal(res);
           openCheckoutUrlCleanly(res.checkoutUrl);
         } else {
+          const msg =
+            res.warningBn ||
+            tr(
+              'PayVerify পেমেন্ট লিংক তৈরি হয়নি। পেমেন্ট সেটিংস যাচাই করে আবার চেষ্টা করুন।',
+              'Could not create PayVerify payment link. Please verify payment settings and try again.'
+            );
           setBannerError({
-            message:
-              res.warningBn ||
-              tr(
-                'PayVerify পেমেন্ট লিংক তৈরি হয়নি। পেমেন্ট সেটিংস যাচাই করে আবার চেষ্টা করুন।',
-                'Could not create PayVerify payment link. Please verify payment settings and try again.'
-              ),
+            message: msg,
             retryTarget: { type: 'topup', smsCount },
           });
+          onNotifyToast?.('error', msg);
         }
       } catch (err) {
         if (err instanceof CheckoutRequestError && err.reference && retrySessionRef.current) {
           retrySessionRef.current.retryReference = err.reference;
         }
+        const msg =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : tr('রিচার্জ সেশন তৈরি করা যায়নি।', 'Could not create recharge session.');
         setBannerError({
-          message:
-            err instanceof Error && err.message.trim()
-              ? err.message
-              : tr('রিচার্জ সেশন তৈরি করা যায়নি।', 'Could not create recharge session.'),
+          message: msg,
           retryTarget: { type: 'topup', smsCount },
         });
+        onNotifyToast?.('error', msg);
       } finally {
         inFlightRef.current = false;
         setSubmittingTopUp(false);
       }
     },
-    [isOnline, getBlockedMessage, paymentSettings.minTopUpSms, tr]
+    [isOnline, getBlockedMessage, onNotifyToast, paymentSettings.minTopUpSms, tr]
   );
 
   const executePackageCheckout = useCallback(
@@ -274,10 +286,12 @@ export function CustomerRecharge({
       if (inFlightRef.current) return;
       setBannerError(null);
       if (!isOnline) {
+        const msg = getBlockedMessage();
         setBannerError({
-          message: getBlockedMessage(),
+          message: msg,
           retryTarget: { type: 'package', pkg },
         });
+        onNotifyToast?.('error', msg);
         return;
       }
 
@@ -304,33 +318,37 @@ export function CustomerRecharge({
           setCheckoutModal(res);
           openCheckoutUrlCleanly(res.checkoutUrl);
         } else {
+          const msg =
+            res.warningBn ||
+            tr(
+              'PayVerify পেমেন্ট লিংক তৈরি হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
+              'Could not create PayVerify payment link. Please try again.'
+            );
           setBannerError({
-            message:
-              res.warningBn ||
-              tr(
-                'PayVerify পেমেন্ট লিংক তৈরি হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
-                'Could not create PayVerify payment link. Please try again.'
-              ),
+            message: msg,
             retryTarget: { type: 'package', pkg },
           });
+          onNotifyToast?.('error', msg);
         }
       } catch (err) {
         if (err instanceof CheckoutRequestError && err.reference && retrySessionRef.current) {
           retrySessionRef.current.retryReference = err.reference;
         }
+        const msg =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : tr('প্যাকেজ পেমেন্ট সেশন তৈরি করা যায়নি।', 'Could not create package payment session.');
         setBannerError({
-          message:
-            err instanceof Error && err.message.trim()
-              ? err.message
-              : tr('প্যাকেজ পেমেন্ট সেশন তৈরি করা যায়নি।', 'Could not create package payment session.'),
+          message: msg,
           retryTarget: { type: 'package', pkg },
         });
+        onNotifyToast?.('error', msg);
       } finally {
         inFlightRef.current = false;
         setSubmittingPackageId(null);
       }
     },
-    [isOnline, getBlockedMessage, tr]
+    [isOnline, getBlockedMessage, onNotifyToast, tr]
   );
 
   const handleBuyTopUp = async (e: React.FormEvent) => {
@@ -518,7 +536,10 @@ export function CustomerRecharge({
                   <div className="flex items-start justify-between gap-3">
                     <div className="space-y-1 min-w-0">
                       <div className="text-sm font-bold text-[#1A2E2A] dark:text-[#F4F7F5] truncate">
-                        {getRechargeKindLabelBn(p, language)} · {formatNumber(p.smsCount)} SMS
+                        {p.type === 'package'
+                          ? `${tr('প্যাকেজ', 'Package')} · ${getRechargeKindLabelBn(p, language)}`
+                          : getRechargeKindLabelBn(p, language)}{' '}
+                        · {formatNumber(p.smsCount)} SMS
                       </div>
                       <div className="text-xs font-mono text-[#5C6B66] dark:text-[#B9CFC8]">
                         {p.reference}
@@ -568,111 +589,170 @@ export function CustomerRecharge({
           <PaymentMethodBadges methods={paymentSettings.paymentMethods} compact />
         </div>
 
-        <form onSubmit={handleBuyTopUp} className="p-5 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-          <div className="lg:col-span-7 space-y-4">
-            <div className="space-y-2">
-              <label
-                htmlFor="custom-topup-sms"
-                className="block text-sm font-bold text-[#1A2E2A] dark:text-[#F4F7F5]"
-              >
-                {tr('কতগুলো SMS কিনতে চান?', 'SMS Quantity')}
-              </label>
-              <input
-                id="custom-topup-sms"
-                type="number"
-                min={paymentSettings.minTopUpSms}
-                max={1000000}
-                step={1}
-                required
-                value={topUpSmsInput}
-                onChange={(e) => setTopUpSmsInput(e.target.value)}
-                className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-[#FAF6F0] dark:bg-[#0F2723] border border-[#DFD7C8] dark:border-[#24544B] text-lg font-bold text-[#1A2E2A] dark:text-[#F4F7F5] tabular-nums focus:outline-none focus:border-[#0E6B5C]"
-              />
-              {topUpBelowMin && (
-                <p className="text-xs font-semibold text-[#9B1C1C] dark:text-[#FCA5A5]">
-                  {tr(
-                    `সর্বনিম্ন ${formatNumber(paymentSettings.minTopUpSms)} SMS লিখুন।`,
-                    `Enter at least ${formatNumber(paymentSettings.minTopUpSms)} SMS.`
-                  )}
-                </p>
-              )}
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="text-xs font-semibold text-[#5C6B66] dark:text-[#9BB5AE]">
-                {tr('দ্রুত নির্বাচন', 'Quick Select')}
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {quickPresets.map((preset) => {
-                  const selected = parsedTopUpSms === preset;
-                  return (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setTopUpSmsInput(String(preset))}
-                      className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-bold tabular-nums transition-colors cursor-pointer ${
-                        selected
-                          ? 'bg-[#0E6B5C] dark:bg-[#2FBF9B] text-white dark:text-[#0B1F1C]'
-                          : 'bg-[#FAF6F0] dark:bg-[#1A3B35] border border-[#E6DDD0] dark:border-[#24544B] text-[#1A2E2A] dark:text-[#D9ECE6] hover:bg-[#EFE8DC] dark:hover:bg-[#214B43]'
-                      }`}
-                    >
-                      {formatNumber(preset)} SMS
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          <div className="lg:col-span-5 rounded-2xl bg-[#FAF6F0] dark:bg-[#0F2723] border border-[#E6DDD0] dark:border-[#24544B] p-5 flex flex-col justify-between gap-4">
-            <dl className="space-y-2.5 text-sm tabular-nums">
-              <div className="flex items-center justify-between">
-                <dt className="text-[#5C6B66] dark:text-[#9BB5AE]">
-                  {tr('SMS সংখ্যা', 'SMS Count')}
-                </dt>
-                <dd className="font-bold text-[#1A2E2A] dark:text-[#F4F7F5]">
-                  {formatNumber(Math.max(0, parsedTopUpSms))} SMS
-                </dd>
-              </div>
-              <div className="flex items-center justify-between">
-                <dt className="text-[#5C6B66] dark:text-[#9BB5AE]">
-                  {tr('প্রতি SMS রেট', 'Rate per SMS')}
-                </dt>
-                <dd className="font-semibold text-[#1A2E2A] dark:text-[#D9ECE6]">
-                  ৳{formatBdtAmount(paymentSettings.topUpRateBdt)}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between pt-2.5 border-t border-[#E6DDD0] dark:border-[#24544B]">
-                <dt className="font-bold text-[#1A2E2A] dark:text-[#F4F7F5]">
-                  {tr('মোট মূল্য', 'Total Payable')}
-                </dt>
-                <dd
-                  data-testid="custom-topup-total"
-                  className="text-2xl font-bold text-[#0E6B5C] dark:text-[#2FBF9B]"
+        <form onSubmit={handleBuyTopUp} className="p-5 sm:p-6">
+          {submittingTopUp ? (
+            <div className="space-y-4">
+              <PaymentLoadingCard testId="topup-checkout-loading-card" />
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  data-testid="custom-topup-pay-btn"
+                  disabled
+                  className="w-full sm:w-auto min-w-[220px] min-h-[48px] px-5 py-2.5 rounded-xl bg-[#0E6B5C] dark:bg-[#2FBF9B] text-white dark:text-[#0B1F1C] font-bold text-sm disabled:opacity-60 inline-flex items-center justify-center gap-2"
                 >
-                  ৳{formatBdtAmount(topUpAmountBdt)}
-                </dd>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>{tr('পেমেন্ট পেজ তৈরি হচ্ছে…', 'Creating payment page…')}</span>
+                </button>
               </div>
-            </dl>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+              <div className="lg:col-span-7 space-y-4">
+                <div className="space-y-2">
+                  <label
+                    htmlFor="custom-topup-sms"
+                    className="block text-sm font-bold text-[#1A2E2A] dark:text-[#F4F7F5]"
+                  >
+                    {tr('কতগুলো SMS কিনতে চান?', 'SMS Quantity')}
+                  </label>
+                  <input
+                    id="custom-topup-sms"
+                    type="number"
+                    min={paymentSettings.minTopUpSms}
+                    max={1000000}
+                    step={1}
+                    required
+                    disabled={Boolean(submittingPackageId)}
+                    value={topUpSmsInput}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setTopUpSmsInput(nextVal);
+                      const nextParsed = Math.floor(Number(nextVal) || 0);
+                      if (
+                        bannerError?.retryTarget?.type === 'topup' &&
+                        bannerError.retryTarget.smsCount !== nextParsed
+                      ) {
+                        setBannerError(null);
+                      }
+                    }}
+                    className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-[#FAF6F0] dark:bg-[#0F2723] border border-[#DFD7C8] dark:border-[#24544B] text-lg font-bold text-[#1A2E2A] dark:text-[#F4F7F5] tabular-nums focus:outline-none focus:border-[#0E6B5C] disabled:opacity-60"
+                  />
+                  {topUpBelowMin && (
+                    <p className="text-xs font-semibold text-[#9B1C1C] dark:text-[#FCA5A5]">
+                      {tr(
+                        `সর্বনিম্ন ${formatNumber(paymentSettings.minTopUpSms)} SMS লিখুন।`,
+                        `Enter at least ${formatNumber(paymentSettings.minTopUpSms)} SMS.`
+                      )}
+                    </p>
+                  )}
+                </div>
 
-            <button
-              type="submit"
-              data-testid="custom-topup-pay-btn"
-              disabled={submittingTopUp || !user.isActive || topUpBelowMin || !isOnline}
-              className="w-full min-h-[48px] px-5 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] dark:bg-[#2FBF9B] dark:hover:bg-[#4AD4B2] text-white dark:text-[#0B1F1C] font-bold text-sm disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
-            >
-              {submittingTopUp ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Wallet className="w-4 h-4" />
-              )}
-              <span>
-                {submittingTopUp
-                  ? tr('পেমেন্ট তৈরি হচ্ছে...', 'Creating payment...')
-                  : tr('পেমেন্ট করুন', 'Pay Now')}
-              </span>
-            </button>
-          </div>
+                <div className="space-y-1.5">
+                  <div className="text-xs font-semibold text-[#5C6B66] dark:text-[#9BB5AE]">
+                    {tr('দ্রুত নির্বাচন', 'Quick Select')}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {quickPresets.map((preset) => {
+                      const selected = parsedTopUpSms === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          disabled={Boolean(submittingPackageId)}
+                          onClick={() => {
+                            setTopUpSmsInput(String(preset));
+                            if (
+                              bannerError?.retryTarget?.type === 'topup' &&
+                              bannerError.retryTarget.smsCount !== preset
+                            ) {
+                              setBannerError(null);
+                            }
+                          }}
+                          className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-bold tabular-nums transition-colors cursor-pointer disabled:opacity-60 ${
+                            selected
+                              ? 'bg-[#0E6B5C] dark:bg-[#2FBF9B] text-white dark:text-[#0B1F1C]'
+                              : 'bg-[#FAF6F0] dark:bg-[#1A3B35] border border-[#E6DDD0] dark:border-[#24544B] text-[#1A2E2A] dark:text-[#D9ECE6] hover:bg-[#EFE8DC] dark:hover:bg-[#214B43]'
+                          }`}
+                        >
+                          {formatNumber(preset)} SMS
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 rounded-2xl bg-[#FAF6F0] dark:bg-[#0F2723] border border-[#E6DDD0] dark:border-[#24544B] p-5 flex flex-col justify-between gap-4">
+                <dl className="space-y-2.5 text-sm tabular-nums">
+                  <div className="flex items-center justify-between">
+                    <dt className="text-[#5C6B66] dark:text-[#9BB5AE]">
+                      {tr('SMS সংখ্যা', 'SMS Count')}
+                    </dt>
+                    <dd className="font-bold text-[#1A2E2A] dark:text-[#F4F7F5]">
+                      {formatNumber(Math.max(0, parsedTopUpSms))} SMS
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <dt className="text-[#5C6B66] dark:text-[#9BB5AE]">
+                      {tr('প্রতি SMS রেট', 'Rate per SMS')}
+                    </dt>
+                    <dd className="font-semibold text-[#1A2E2A] dark:text-[#D9ECE6]">
+                      ৳{formatBdtAmount(paymentSettings.topUpRateBdt)}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between pt-2.5 border-t border-[#E6DDD0] dark:border-[#24544B]">
+                    <dt className="font-bold text-[#1A2E2A] dark:text-[#F4F7F5]">
+                      {tr('মোট মূল্য', 'Total Payable')}
+                    </dt>
+                    <dd
+                      data-testid="custom-topup-total"
+                      className="text-2xl font-bold text-[#0E6B5C] dark:text-[#2FBF9B]"
+                    >
+                      ৳{formatBdtAmount(topUpAmountBdt)}
+                    </dd>
+                  </div>
+                </dl>
+
+                {bannerError?.retryTarget?.type === 'topup' &&
+                  bannerError.retryTarget.smsCount === parsedTopUpSms && (
+                    <div
+                      role="alert"
+                      data-testid="topup-inline-error"
+                      className="rounded-xl bg-[#FDF2F2] dark:bg-[#331B1B] border border-[#F5C6C6] dark:border-[#863838] px-3 py-2 text-xs font-semibold text-[#9B1C1C] dark:text-[#FECACA] flex items-start gap-2"
+                    >
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span className="leading-snug">{bannerError.message}</span>
+                    </div>
+                  )}
+
+                <button
+                  type="submit"
+                  data-testid="custom-topup-pay-btn"
+                  disabled={
+                    submittingTopUp ||
+                    Boolean(submittingPackageId) ||
+                    !user.isActive ||
+                    topUpBelowMin ||
+                    !isOnline
+                  }
+                  className="w-full min-h-[48px] px-5 py-2.5 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] dark:bg-[#2FBF9B] dark:hover:bg-[#4AD4B2] text-white dark:text-[#0B1F1C] font-bold text-sm disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {bannerError?.retryTarget?.type === 'topup' &&
+                  bannerError.retryTarget.smsCount === parsedTopUpSms ? (
+                    <>
+                      <RefreshCw className="w-4 h-4" />
+                      <span>{tr('আবার চেষ্টা করুন', 'Try Again')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Wallet className="w-4 h-4" />
+                      <span>{tr('পেমেন্ট করুন', 'Pay Now')}</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
         </form>
       </div>
 
@@ -698,6 +778,11 @@ export function CustomerRecharge({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {packages.map((pkg) => {
               const busy = submittingPackageId === pkg.id;
+              const anyBusy = submittingTopUp || Boolean(submittingPackageId);
+              const pkgFailedRetry =
+                bannerError?.retryTarget?.type === 'package' &&
+                bannerError.retryTarget.pkg.id === pkg.id;
+
               return (
                 <div
                   key={pkg.id}
@@ -719,47 +804,79 @@ export function CustomerRecharge({
                   </div>
 
                   <div className="p-5 space-y-4 flex-1 flex flex-col justify-between">
-                    <dl className="space-y-2 text-sm tabular-nums">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <dt className="text-xs font-semibold text-[#5C6B66] dark:text-[#9BB5AE]">
-                          {tr('SMS পরিমাণ', 'SMS Credits')}
-                        </dt>
-                        <dd className="text-lg font-bold text-[#1A2E2A] dark:text-[#F4F7F5]">
-                          {formatNumber(pkg.smsCount)} SMS
-                        </dd>
+                    {busy ? (
+                      <PaymentLoadingCard
+                        compact
+                        testId={`package-loading-card-${pkg.id}`}
+                      />
+                    ) : (
+                      <div className="space-y-3">
+                        <dl className="space-y-2 text-sm tabular-nums">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <dt className="text-xs font-semibold text-[#5C6B66] dark:text-[#9BB5AE]">
+                              {tr('SMS পরিমাণ', 'SMS Credits')}
+                            </dt>
+                            <dd className="text-lg font-bold text-[#1A2E2A] dark:text-[#F4F7F5]">
+                              {formatNumber(pkg.smsCount)} SMS
+                            </dd>
+                          </div>
+                          <div className="flex items-baseline justify-between gap-2">
+                            <dt className="text-xs font-semibold text-[#5C6B66] dark:text-[#9BB5AE]">
+                              {tr('মূল্য', 'Price')}
+                            </dt>
+                            <dd className="text-2xl font-bold text-[#0E6B5C] dark:text-[#2FBF9B]">
+                              ৳{formatBdtAmount(pkg.priceBdt)}
+                            </dd>
+                          </div>
+                          {pkg.validityLabel && (
+                            <div className="flex items-baseline justify-between gap-2">
+                              <dt className="text-xs font-semibold text-[#5C6B66] dark:text-[#9BB5AE]">
+                                {tr('মেয়াদ', 'Validity')}
+                              </dt>
+                              <dd className="text-xs font-bold text-[#1A2E2A] dark:text-[#D9ECE6]">
+                                {pkg.validityLabel}
+                              </dd>
+                            </div>
+                          )}
+                        </dl>
+
+                        {pkgFailedRetry && bannerError && (
+                          <div
+                            role="alert"
+                            data-testid={`package-inline-error-${pkg.id}`}
+                            className="rounded-xl bg-[#FDF2F2] dark:bg-[#331B1B] border border-[#F5C6C6] dark:border-[#863838] px-3 py-2 text-xs font-semibold text-[#9B1C1C] dark:text-[#FECACA] flex items-start gap-2"
+                          >
+                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                            <span className="leading-snug">{bannerError.message}</span>
+                          </div>
+                        )}
                       </div>
-                      <div className="flex items-baseline justify-between gap-2">
-                        <dt className="text-xs font-semibold text-[#5C6B66] dark:text-[#9BB5AE]">
-                          {tr('মূল্য', 'Price')}
-                        </dt>
-                        <dd className="text-2xl font-bold text-[#0E6B5C] dark:text-[#2FBF9B]">
-                          ৳{formatBdtAmount(pkg.priceBdt)}
-                        </dd>
-                      </div>
-                      {pkg.validityLabel && (
-                        <div className="flex items-baseline justify-between gap-2">
-                          <dt className="text-xs font-semibold text-[#5C6B66] dark:text-[#9BB5AE]">
-                            {tr('মেয়াদ', 'Validity')}
-                          </dt>
-                          <dd className="text-xs font-bold text-[#1A2E2A] dark:text-[#D9ECE6]">
-                            {pkg.validityLabel}
-                          </dd>
-                        </div>
-                      )}
-                    </dl>
+                    )}
 
                     <button
                       type="button"
                       data-testid={`buy-package-btn-${pkg.id}`}
-                      disabled={busy || !user.isActive || !isOnline}
+                      aria-label={tr(
+                        `${pkg.name || 'প্যাকেজ'} — ${formatNumber(pkg.smsCount)} SMS ৳${formatBdtAmount(pkg.priceBdt)} কিনুন`,
+                        `Buy ${pkg.name || 'package'} — ${formatNumber(pkg.smsCount)} SMS for ৳${formatBdtAmount(pkg.priceBdt)}`
+                      )}
+                      disabled={anyBusy || !user.isActive || !isOnline}
                       onClick={() => void executePackageCheckout(pkg)}
-                      className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#E9A426] hover:bg-[#D9951B] text-[#1A2E2A] font-bold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer"
+                      className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#E9A426] hover:bg-[#D9951B] text-[#1A2E2A] font-bold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                     >
-                      {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                      {busy ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : pkgFailedRetry ? (
+                        <RefreshCw className="w-4 h-4" />
+                      ) : (
+                        <ShoppingBag className="w-4 h-4" />
+                      )}
                       <span>
                         {busy
-                          ? tr('পেমেন্ট তৈরি হচ্ছে...', 'Creating payment...')
-                          : tr('প্যাকেজ কিনুন', 'Buy Package')}
+                          ? tr('পেমেন্ট পেজ তৈরি হচ্ছে…', 'Creating payment page…')
+                          : pkgFailedRetry
+                            ? tr('আবার চেষ্টা করুন', 'Try Again')
+                            : tr('কিনুন', 'Buy')}
                       </span>
                     </button>
                   </div>
@@ -808,7 +925,16 @@ export function CustomerRecharge({
                   <div key={p.id} className="card-surface p-4 space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <div className="font-bold text-[#1A2E2A] dark:text-[#F4F7F5]">
-                        {getRechargeKindLabelBn(p, language)}
+                        {p.type === 'package' ? (
+                          <span className="inline-flex flex-wrap items-center gap-1.5">
+                            <span className="px-2 py-0.5 rounded-md bg-[#FFF3D6] dark:bg-[#362B14] border border-[#E9A426]/40 text-[11px] font-bold text-[#7A4F00] dark:text-[#FCD34D]">
+                              {tr('প্যাকেজ', 'Package')}
+                            </span>
+                            <span>{getRechargeKindLabelBn(p, language)}</span>
+                          </span>
+                        ) : (
+                          getRechargeKindLabelBn(p, language)
+                        )}
                       </div>
                       <span className={statusPillClass}>{statusLabel(effectiveStatus)}</span>
                     </div>
@@ -889,7 +1015,16 @@ export function CustomerRecharge({
                             {formatDateTime(p.paidAt || p.createdAt)}
                           </td>
                           <td className="px-4 py-3.5 font-bold text-[#1A2E2A] dark:text-[#F4F7F5]">
-                            {getRechargeKindLabelBn(p, language)}
+                            {p.type === 'package' ? (
+                              <span className="inline-flex flex-wrap items-center gap-1.5">
+                                <span className="px-2 py-0.5 rounded-md bg-[#FFF3D6] dark:bg-[#362B14] border border-[#E9A426]/40 text-[11px] font-bold text-[#7A4F00] dark:text-[#FCD34D]">
+                                  {tr('প্যাকেজ', 'Package')}
+                                </span>
+                                <span>{getRechargeKindLabelBn(p, language)}</span>
+                              </span>
+                            ) : (
+                              getRechargeKindLabelBn(p, language)
+                            )}
                           </td>
                           <td className="px-4 py-3.5 text-right font-bold text-[#1A2E2A] dark:text-[#F4F7F5] tabular-nums whitespace-nowrap">
                             +{formatNumber(p.smsCount)}

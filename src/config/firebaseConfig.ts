@@ -85,10 +85,9 @@ function detectRuntimeEnvironment(): AppEnvironment {
   const nodeEnv = readNodeEnv();
 
   if (typeof window !== 'undefined' && window.location) {
-    return resolveEnvironmentFromHostname(
-      window.location.hostname,
-      viteEnv.VITE_PROD_HOSTNAMES
-    );
+    const hostCandidate =
+      window.location.hostname || window.location.host || window.location.href;
+    return resolveEnvironmentFromHostname(hostCandidate, viteEnv.VITE_PROD_HOSTNAMES);
   }
 
   return resolveServerEnvironment({

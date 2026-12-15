@@ -394,3 +394,35 @@ export function canReuseFailedCheckoutRecord(
   }
   return false;
 }
+
+export const PAYMENT_SLOW_NOTICE_THRESHOLD_MS = 10_000;
+export const PAYMENT_UPSTREAM_TIMEOUT_MS = 35_000;
+export const PAYMENT_CLIENT_TIMEOUT_MS = 45_000;
+
+export function isPaymentSessionWaitSlow(elapsedMs: number): boolean {
+  return Number.isFinite(elapsedMs) && elapsedMs >= PAYMENT_SLOW_NOTICE_THRESHOLD_MS;
+}
+
+export function getPaymentLoadingCopy(
+  language: 'bn' | 'en' = 'bn',
+  elapsedMs: number = 0
+): {
+  creatingLabel: string;
+  retryLabel: string;
+  slowNotice: string | null;
+} {
+  const slow = isPaymentSessionWaitSlow(elapsedMs);
+  if (language === 'en') {
+    return {
+      creatingLabel: 'Creating payment page…',
+      retryLabel: 'Try Again',
+      slowNotice: slow ? 'Please wait a little longer…' : null,
+    };
+  }
+  return {
+    creatingLabel: 'পেমেন্ট পেজ তৈরি হচ্ছে…',
+    retryLabel: 'আবার চেষ্টা করুন',
+    slowNotice: slow ? 'আরেকটু অপেক্ষা করুন…' : null,
+  };
+}
+

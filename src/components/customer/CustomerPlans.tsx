@@ -47,6 +47,7 @@ import {
 import { formatDateOnly, formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { Modal } from '../Modal';
 import { useOffline } from '../OfflineContext';
+import { PaymentLoadingCard } from '../PaymentLoadingCard';
 import { PaymentMethodBadges } from '../PaymentMethodBadges';
 import { usePreferences } from '../PreferencesContext';
 
@@ -61,6 +62,7 @@ interface CustomerPlansProps {
   onClearReturnRef?: () => void;
   preselectedPlanId?: string | null;
   onClearPreselectedPlan?: () => void;
+  onNotifyToast?: (kind: 'success' | 'error', message: string) => void;
 }
 
 function openCheckoutUrlCleanly(url: string): void {
@@ -83,6 +85,7 @@ export function CustomerPlans({
   onClearReturnRef,
   preselectedPlanId = null,
   onClearPreselectedPlan,
+  onNotifyToast,
 }: CustomerPlansProps) {
   const { isOnline, getBlockedMessage } = useOffline();
   const { language, tr } = usePreferences();
@@ -92,6 +95,7 @@ export function CustomerPlans({
     meta: PlanActionMeta;
   } | null>(null);
   const [submittingPlanId, setSubmittingPlanId] = useState<string | null>(null);
+  const [failedPlanId, setFailedPlanId] = useState<string | null>(null);
   const [checkoutModal, setCheckoutModal] = useState<CheckoutCreateResult | null>(null);
   const [bannerError, setBannerError] = useState<{
     message: string;
@@ -214,10 +218,13 @@ export function CustomerPlans({
       if (inFlightRef.current) return;
       setBannerError(null);
       if (!isOnline) {
+        const offlineMsg = getBlockedMessage();
+        setFailedPlanId(plan.id);
         setBannerError({
-          message: getBlockedMessage(),
+          message: offlineMsg,
           retryPlan: plan,
         });
+        onNotifyToast?.('error', offlineMsg);
         return;
       }
 
@@ -240,39 +247,45 @@ export function CustomerPlans({
           retryReference: attemptSession.retryReference,
         });
         retrySessionRef.current = null;
+        setFailedPlanId(null);
         setConfirmTarget(null);
         if (res.checkoutUrl) {
           setCheckoutModal(res);
           openCheckoutUrlCleanly(res.checkoutUrl);
         } else {
+          const msg =
+            res.warningBn ||
+            tr(
+              'PayVerify পেমেন্ট লিংক তৈরি হয়নি। পেমেন্ট সেটিংস যাচাই করে আবার চেষ্টা করুন।',
+              'Could not create PayVerify payment link. Please verify payment settings and try again.'
+            );
+          setFailedPlanId(plan.id);
           setBannerError({
-            message:
-              res.warningBn ||
-              tr(
-                'PayVerify পেমেন্ট লিংক তৈরি হয়নি। পেমেন্ট সেটিংস যাচাই করে আবার চেষ্টা করুন।',
-                'Could not create PayVerify payment link. Please verify payment settings and try again.'
-              ),
+            message: msg,
             retryPlan: plan,
           });
+          onNotifyToast?.('error', msg);
         }
       } catch (err) {
         if (err instanceof CheckoutRequestError && err.reference && retrySessionRef.current) {
           retrySessionRef.current.retryReference = err.reference;
         }
-        setConfirmTarget(null);
+        const msg =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : tr('পেমেন্ট সেশন তৈরি করা যায়নি।', 'Could not create payment session.');
+        setFailedPlanId(plan.id);
         setBannerError({
-          message:
-            err instanceof Error && err.message.trim()
-              ? err.message
-              : tr('পেমেন্ট সেশন তৈরি করা যায়নি।', 'Could not create payment session.'),
+          message: msg,
           retryPlan: plan,
         });
+        onNotifyToast?.('error', msg);
       } finally {
         inFlightRef.current = false;
         setSubmittingPlanId(null);
       }
     },
-    [isOnline, getBlockedMessage, tr]
+    [isOnline, getBlockedMessage, onNotifyToast, tr]
   );
 
   // Open confirm summary if navigated with preselectedPlanId
@@ -459,7 +472,10 @@ export function CustomerPlans({
             <button
               type="button"
               aria-label={tr('বন্ধ করুন', 'Dismiss')}
-              onClick={() => setBannerError(null)}
+              onClick={() => {
+                setBannerError(null);
+                setFailedPlanId(null);
+              }}
               className="min-h-[36px] min-w-[36px] rounded-lg hover:bg-black/5 dark:hover:bg-white/10 flex items-center justify-center cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -646,8 +662,14 @@ export function CustomerPlans({
                     <button
                       type="button"
                       data-testid={`plan-action-btn-${plan.id}`}
-                      disabled={busy || !user.isActive || !isOnline}
-                      onClick={() => setConfirmTarget({ plan, meta })}
+                      disabled={Boolean(submittingPlanId) || !user.isActive || !isOnline}
+                      onClick={() => {
+                        if (failedPlanId === plan.id && bannerError?.retryPlan?.id === plan.id) {
+                          void executePlanCheckout(plan);
+                        } else {
+                          setConfirmTarget({ plan, meta });
+                        }
+                      }}
                       className={`w-full min-h-[46px] px-4 py-2.5 rounded-xl font-bold text-sm transition-colors disabled:opacity-60 inline-flex items-center justify-center gap-2 cursor-pointer ${
                         meta.action === 'renew' || meta.action === 'upgrade' || plan.isPopular
                           ? 'bg-[#0E6B5C] hover:bg-[#0B564A] dark:bg-[#2FBF9B] dark:hover:bg-[#4AD4B2] text-white dark:text-[#0B1F1C]'
@@ -656,6 +678,8 @@ export function CustomerPlans({
                     >
                       {busy ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : failedPlanId === plan.id && bannerError?.retryPlan?.id === plan.id ? (
+                        <RefreshCw className="w-4 h-4" />
                       ) : meta.action === 'renew' ? (
                         <RotateCw className="w-4 h-4" />
                       ) : meta.action === 'upgrade' ? (
@@ -664,7 +688,13 @@ export function CustomerPlans({
                         <ArrowDownRight className="w-4 h-4" />
                       ) : null}
                       <span>
-                        {language === 'en' ? meta.buttonLabelEn : meta.buttonLabelBn}
+                        {busy
+                          ? tr('পেমেন্ট পেজ তৈরি হচ্ছে…', 'Creating payment page…')
+                          : failedPlanId === plan.id && bannerError?.retryPlan?.id === plan.id
+                            ? tr('আবার চেষ্টা করুন', 'Try Again')
+                            : language === 'en'
+                              ? meta.buttonLabelEn
+                              : meta.buttonLabelBn}
                       </span>
                     </button>
                   </div>
@@ -877,60 +907,84 @@ export function CustomerPlans({
       >
         {confirmTarget && (
           <div className="space-y-4">
-            <div className="rounded-xl bg-[#FAF6F0] dark:bg-[#0F2723] border border-[#E6DDD0] dark:border-[#24544B] p-4 space-y-2.5 text-sm tabular-nums">
-              <div className="flex justify-between gap-2">
-                <span className="text-[#5C6B66] dark:text-[#9BB5AE]">{tr('প্ল্যান', 'Plan')}</span>
-                <span className="font-bold text-[#1A2E2A] dark:text-[#F4F7F5]" data-no-translate="true">
-                  {confirmTarget.plan.name}
-                </span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-[#5C6B66] dark:text-[#9BB5AE]">{tr('ধরন', 'Action')}</span>
-                <span className="font-bold text-[#1A2E2A] dark:text-[#F4F7F5]">
-                  {language === 'en'
-                    ? confirmTarget.meta.changeTypeLabelEn
-                    : confirmTarget.meta.changeTypeLabelBn}
-                </span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-[#5C6B66] dark:text-[#9BB5AE]">
-                  {tr('SMS যোগ হবে', 'SMS to Add')}
-                </span>
-                <span className="font-bold text-[#0E6B5C] dark:text-[#5EE6B4]">
-                  +{formatNumber(confirmTarget.meta.smsToAdd)} SMS
-                </span>
-              </div>
-              <div className="flex justify-between gap-2 pt-2 border-t border-[#E6DDD0] dark:border-[#24544B]">
-                <span className="font-semibold text-[#1A2E2A] dark:text-[#F4F7F5]">
-                  {tr('মোট মূল্য', 'Total')}
-                </span>
-                <span className="text-lg font-bold text-[#0E6B5C] dark:text-[#2FBF9B]">
-                  ৳{formatBdtAmount(confirmTarget.plan.priceBdt)}
-                </span>
-              </div>
-            </div>
+            {Boolean(submittingPlanId) ? (
+              <PaymentLoadingCard testId="plan-checkout-loading-card" />
+            ) : (
+              <>
+                {failedPlanId === confirmTarget.plan.id && bannerError && (
+                  <div
+                    role="alert"
+                    data-testid="plan-modal-error"
+                    className="rounded-xl bg-[#FDF2F2] dark:bg-[#331B1B] border border-[#F5C6C6] dark:border-[#863838] px-4 py-3 text-sm text-[#9B1C1C] dark:text-[#FECACA] flex items-start gap-2"
+                  >
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span className="font-semibold leading-snug">{bannerError.message}</span>
+                  </div>
+                )}
+
+                <div className="rounded-xl bg-[#FAF6F0] dark:bg-[#0F2723] border border-[#E6DDD0] dark:border-[#24544B] p-4 space-y-2.5 text-sm tabular-nums">
+                  <div className="flex justify-between gap-2">
+                    <span className="text-[#5C6B66] dark:text-[#9BB5AE]">{tr('প্ল্যান', 'Plan')}</span>
+                    <span className="font-bold text-[#1A2E2A] dark:text-[#F4F7F5]" data-no-translate="true">
+                      {confirmTarget.plan.name}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-[#5C6B66] dark:text-[#9BB5AE]">{tr('ধরন', 'Action')}</span>
+                    <span className="font-bold text-[#1A2E2A] dark:text-[#F4F7F5]">
+                      {language === 'en'
+                        ? confirmTarget.meta.changeTypeLabelEn
+                        : confirmTarget.meta.changeTypeLabelBn}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-[#5C6B66] dark:text-[#9BB5AE]">
+                      {tr('SMS যোগ হবে', 'SMS to Add')}
+                    </span>
+                    <span className="font-bold text-[#0E6B5C] dark:text-[#5EE6B4]">
+                      +{formatNumber(confirmTarget.meta.smsToAdd)} SMS
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2 pt-2 border-t border-[#E6DDD0] dark:border-[#24544B]">
+                    <span className="font-semibold text-[#1A2E2A] dark:text-[#F4F7F5]">
+                      {tr('মোট মূল্য', 'Total')}
+                    </span>
+                    <span className="text-lg font-bold text-[#0E6B5C] dark:text-[#2FBF9B]">
+                      ৳{formatBdtAmount(confirmTarget.plan.priceBdt)}
+                    </span>
+                  </div>
+                </div>
+              </>
+            )}
 
             <div className="flex justify-end gap-2.5">
-              <button
-                type="button"
-                disabled={Boolean(submittingPlanId)}
-                onClick={() => setConfirmTarget(null)}
-                className="btn-secondary-teal min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer"
-              >
-                {tr('বাতিল', 'Cancel')}
-              </button>
+              {!submittingPlanId && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmTarget(null)}
+                  className="btn-secondary-teal min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer"
+                >
+                  {tr('বাতিল', 'Cancel')}
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="confirm-plan-checkout-btn"
                 disabled={Boolean(submittingPlanId)}
                 onClick={() => void executePlanCheckout(confirmTarget.plan)}
-                className="min-h-[42px] px-5 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] dark:bg-[#2FBF9B] dark:hover:bg-[#4AD4B2] text-white dark:text-[#0B1F1C] text-sm font-bold inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer"
+                className="min-h-[42px] px-5 py-2 rounded-xl bg-[#0E6B5C] hover:bg-[#0B564A] dark:bg-[#2FBF9B] dark:hover:bg-[#4AD4B2] text-white dark:text-[#0B1F1C] text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
               >
-                {submittingPlanId && <Loader2 className="w-4 h-4 animate-spin" />}
+                {submittingPlanId ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : failedPlanId === confirmTarget.plan.id && bannerError ? (
+                  <RefreshCw className="w-4 h-4" />
+                ) : null}
                 <span>
                   {submittingPlanId
-                    ? tr('পেমেন্ট তৈরি হচ্ছে...', 'Creating payment...')
-                    : tr('PayVerify পেমেন্ট করুন', 'Pay with PayVerify')}
+                    ? tr('পেমেন্ট পেজ তৈরি হচ্ছে…', 'Creating payment page…')
+                    : failedPlanId === confirmTarget.plan.id && bannerError
+                      ? tr('আবার চেষ্টা করুন', 'Try Again')
+                      : tr('PayVerify পেমেন্ট করুন', 'Pay with PayVerify')}
                 </span>
               </button>
             </div>

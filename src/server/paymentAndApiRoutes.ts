@@ -74,6 +74,7 @@ import {
   hasRealPendingCheckoutSession,
   mapPayVerifyHttpFailureToBangla,
   mergeSavedPayVerifyConfig,
+  PAYMENT_UPSTREAM_TIMEOUT_MS,
   type ResolvedPayVerifyConfig,
 } from '../utils/checkoutSessionRules';
 import { APP_ENVIRONMENT } from '../config/firebaseConfig';
@@ -741,7 +742,7 @@ export async function createPayVerifyCheckout(params: {
     const endpoint = endpoints[i];
     const hasNextFallback = i < endpoints.length - 1;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
+    const timer = setTimeout(() => controller.abort(), PAYMENT_UPSTREAM_TIMEOUT_MS);
 
     try {
       const res = await fetch(endpoint, {

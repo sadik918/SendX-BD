@@ -86,10 +86,11 @@ export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): stri
 
   const errObj = error as {
     code?: string;
+    errorCode?: string;
     messageBn?: string;
     messageEn?: string;
   } | null;
-  const code = String(errObj?.code ?? '');
+  const code = String(errObj?.code ?? errObj?.errorCode ?? '');
   const msg = error instanceof Error ? error.message : '';
   const lowerMsg = msg.toLowerCase();
 
@@ -120,9 +121,16 @@ export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): stri
   if (
     code === 'auth/invalid-credential' ||
     code === 'auth/wrong-password' ||
-    code === 'auth/user-not-found'
+    code === 'auth/user-not-found' ||
+    code === 'auth/invalid-login-credentials'
   ) {
     return isEn ? 'Incorrect email or password.' : 'ইমেইল বা পাসওয়ার্ড সঠিক নয়।';
+  }
+  if (code === 'auth/missing-password') {
+    return isEn ? 'Please enter your password.' : 'পাসওয়ার্ড লিখুন।';
+  }
+  if (code === 'auth/missing-email') {
+    return isEn ? 'Please enter your email address.' : 'ইমেইল ঠিকানা লিখুন।';
   }
   if (code === 'auth/user-disabled') {
     return isEn
@@ -137,7 +145,7 @@ export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): stri
       ? 'Password must be at least 6 characters.'
       : 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।';
   }
-  if (code === 'auth/too-many-requests') {
+  if (code === 'auth/too-many-requests' || code === 'auth/quota-exceeded') {
     return isEn
       ? 'Too many attempts. Please wait a moment and try again.'
       : 'অনেকবার চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।';
@@ -146,6 +154,36 @@ export function mapPortalAuthError(error: unknown, language?: 'bn' | 'en'): stri
     return isEn
       ? 'Google sign-in was cancelled. Please try again.'
       : 'Google লগইন সম্পূর্ণ হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।';
+  }
+  if (code === 'auth/popup-blocked') {
+    return isEn
+      ? 'Browser blocked the Google sign-in popup. Please allow popups and try again.'
+      : 'ব্রাউজার Google লগইন পপ-আপ ব্লক করেছে। পপ-আপ অনুমতি দিয়ে আবার চেষ্টা করুন।';
+  }
+  if (code === 'auth/cancelled-popup-request') {
+    return isEn
+      ? 'Previous Google sign-in request was cancelled. Please try again.'
+      : 'আগের Google লগইন অনুরোধটি বাতিল হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।';
+  }
+  if (
+    code === 'auth/invalid-api-key' ||
+    code === 'auth/app-not-authorized' ||
+    code === 'auth/app-deleted' ||
+    code === 'auth/configuration-not-found'
+  ) {
+    return isEn
+      ? 'Firebase authentication configuration is invalid or not authorized for this project.'
+      : 'Firebase কনফিগারেশন সঠিক নয় অথবা এই প্রোজেক্টের জন্য অনুমোদিত নয়। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return isEn
+      ? 'This domain is not authorized for Firebase sign-in.'
+      : 'এই ডোমেইনটি Firebase লগইনের জন্য অনুমোদিত নয়।';
+  }
+  if (code === 'auth/internal-error') {
+    return isEn
+      ? 'Authentication service encountered an internal error. Please try again.'
+      : 'লগইন যাচাইকরণে অভ্যন্তরীণ ত্রুটি হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।';
   }
   if (code === 'auth/network-request-failed' || code === 'unavailable') {
     return getFriendlyApiErrorMessage(lang);

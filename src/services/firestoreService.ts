@@ -79,6 +79,7 @@ import type {
   ApiKeyRecord,
   BrandingSettings,
   CampaignRecord,
+  CheckoutReturnSessionDiagnostic,
   ContactGroupRecord,
   ContactRecord,
   CouponDiscountType,
@@ -2589,6 +2590,7 @@ function normalizeAdminPaymentSettingsDto(
 export async function fetchAdminPaymentSettings(): Promise<{
   config: AdminPaymentSettingsDto;
   webhookEndpointUrl: string;
+  lastReturnDiagnostic: CheckoutReturnSessionDiagnostic | null;
 }> {
   const token = await getAuthBearerToken();
   const [res, fsDoc] = await Promise.all([
@@ -2601,6 +2603,7 @@ export async function fetchAdminPaymentSettings(): Promise<{
     ok?: boolean;
     config?: Record<string, unknown>;
     webhookEndpointUrl?: string;
+    lastReturnDiagnostic?: CheckoutReturnSessionDiagnostic | null;
     message?: string;
   };
   if (!res.ok || (!data.config && data.ok === false)) {
@@ -2611,6 +2614,7 @@ export async function fetchAdminPaymentSettings(): Promise<{
   return {
     config: normalizeAdminPaymentSettingsDto(configSource, fsDoc),
     webhookEndpointUrl: data.webhookEndpointUrl || '',
+    lastReturnDiagnostic: data.lastReturnDiagnostic ?? null,
   };
 }
 

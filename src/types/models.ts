@@ -1026,6 +1026,25 @@ export interface MaintenanceSettings {
   updatedAt: Timestamp | null;
 }
 
+export interface CheckoutReturnSessionDiagnostic {
+  reference: string;
+  purchaseType: 'plan' | 'topup' | 'package' | 'guest_plan';
+  source: string;
+  environment: 'production' | 'test';
+  frontendOrigin: string;
+  returnUrl: string;
+  successUrl: string;
+  failUrl: string;
+  cancelUrl: string;
+  canonicalUrlUsed: string | null;
+  payverifyBaseUrlHost: string | null;
+  payverifySessionOk: boolean;
+  payverifyHttpStatus: number | null;
+  errorCode: string | null;
+  recordedAtIso: string;
+  recordedAtMs: number;
+}
+
 export interface UserSessionRecord {
   id: string;
   uid: string;

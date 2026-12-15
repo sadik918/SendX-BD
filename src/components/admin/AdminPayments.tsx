@@ -23,6 +23,7 @@ import {
 } from '../../services/firestoreService';
 import type {
   AdminActorSession,
+  CheckoutReturnSessionDiagnostic,
   PaymentAuditRecord,
   PurchaseRecord,
   WebhookRejectionRecord,
@@ -37,6 +38,7 @@ import {
   resolvePayVerifyStatus,
   type PurchaseStatusV3,
 } from '../../utils/paymentClientUtils';
+import { isForbiddenCheckoutReturnHost } from '../../utils/environmentRules';
 import { getDefaultPayVerifyWebhookUrl } from '../../config/apiConfig';
 import { IS_TEST_ENVIRONMENT } from '../../config/firebaseConfig';
 import {
@@ -106,6 +108,8 @@ export function AdminPayments({
   });
   const defaultEnvWebhookUrl = getDefaultPayVerifyWebhookUrl();
   const [webhookUrl, setWebhookUrl] = useState(defaultEnvWebhookUrl);
+  const [lastReturnDiagnostic, setLastReturnDiagnostic] =
+    useState<CheckoutReturnSessionDiagnostic | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [copiedBaseUrl, setCopiedBaseUrl] = useState(false);
 
@@ -174,6 +178,7 @@ export function AdminPayments({
       const res = await fetchAdminPaymentSettings();
       setConfig(res.config);
       setWebhookUrl(res.webhookEndpointUrl || defaultEnvWebhookUrl);
+      setLastReturnDiagnostic(res.lastReturnDiagnostic);
       setPvBaseUrl(res.config.baseUrl);
       setPvStoreId(res.config.storeId || res.config.storeIdMasked || '');
       setRateInput(String(res.config.topUpRateBdt));
@@ -941,6 +946,68 @@ export function AdminPayments({
                   {copiedWebhook ? 'কপি হয়েছে' : 'কপি করুন'}
                 </AdminActionButton>
               </div>
+            </div>
+
+            {/* Admin-Only Last Return URL Diagnostic Log */}
+            <div
+              data-testid="admin-return-url-diagnostic"
+              className="pt-4 border-t border-[#F0EAE1] space-y-2 min-w-0"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-[#122622]">
+                  সর্বশেষ PayVerify সেশন রিটার্ন URL (Admin Diagnosis)
+                </div>
+                {lastReturnDiagnostic && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                      isForbiddenCheckoutReturnHost(
+                        lastReturnDiagnostic.returnUrl,
+                        config.baseUrl
+                      )
+                        ? 'bg-[#FDF2F2] text-[#9B1C1C]'
+                        : 'bg-[#EEF6F4] text-[#0E6B5C]'
+                    }`}
+                  >
+                    {isForbiddenCheckoutReturnHost(
+                      lastReturnDiagnostic.returnUrl,
+                      config.baseUrl
+                    )
+                      ? 'সতর্কতা: অবৈধ রিটার্ন ডোমেইন'
+                      : 'শপ ফ্রন্টএন্ড URL OK'}
+                  </span>
+                )}
+              </div>
+              {lastReturnDiagnostic ? (
+                <div className="rounded-xl bg-[#FAF6F0] border border-[#E2DBD0] p-3.5 space-y-1.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[#4E5E59]">
+                    <span>
+                      Ref: <strong className="font-mono text-[#122622]">{lastReturnDiagnostic.reference}</strong> ·{' '}
+                      উৎস: <strong className="font-mono">{lastReturnDiagnostic.purchaseType}</strong> ({lastReturnDiagnostic.source})
+                    </span>
+                    <span>{formatIsoDate(lastReturnDiagnostic.recordedAtIso)}</span>
+                  </div>
+                  <div className="font-mono text-[11px] text-[#2A3A35] break-all">
+                    <span className="font-semibold text-[#0E6B5C]">successUrl:</span>{' '}
+                    {lastReturnDiagnostic.successUrl}
+                  </div>
+                  <div className="font-mono text-[11px] text-[#2A3A35] break-all">
+                    <span className="font-semibold text-[#9B1C1C]">failUrl:</span>{' '}
+                    {lastReturnDiagnostic.failUrl}
+                  </div>
+                  <div className="font-mono text-[11px] text-[#2A3A35] break-all">
+                    <span className="font-semibold text-[#8A5600]">cancelUrl:</span>{' '}
+                    {lastReturnDiagnostic.cancelUrl}
+                  </div>
+                  <div className="font-mono text-[11px] text-[#2A3A35] break-all">
+                    <span className="font-semibold text-[#4E5E59]">returnUrl:</span>{' '}
+                    {lastReturnDiagnostic.returnUrl}
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-[#5A6A65]">
+                  এখনো কোনো PayVerify সেশনের রিটার্ন URL লগ হয়নি — প্রথম পেমেন্ট সেশন তৈরি হলে এখানে exact URL দেখা যাবে।
+                </p>
+              )}
             </div>
             </div>
           </div>

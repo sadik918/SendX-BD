@@ -57,11 +57,18 @@ import {
   sanitizeSecuritySettings,
   stripSecretsFromBackupDoc,
   validateBackupPayload,
+  validateCanonicalShopUrl,
   verifyTotpWithHmac,
   type BackupCollectionName,
   type BackupDocumentItem,
   type LoginGuardState,
 } from '../utils/prompt11Rules';
+import { APP_ENVIRONMENT } from '../config/firebaseConfig';
+import {
+  DEFAULT_PRODUCTION_FRONTEND_URL,
+  DEFAULT_TEST_FRONTEND_URL,
+  isForbiddenCheckoutReturnHost,
+} from '../utils/environmentRules';
 import type { BackendSvcContext } from './licenceAndBrandingRoutes';
 import type { ServerFirebaseConfig } from './paymentAndApiRoutes';
 import { lookupFirebaseTokenUser } from './portalAuthRoutes';
@@ -185,9 +192,20 @@ export async function getLiveSecuritySettings(
   try {
     const { db } = await getBackendService();
     const data = await getTenantSettingDoc(db, scopedTid, 'security');
+    const rawCanonical =
+      data && typeof data.canonicalUrl === 'string' ? data.canonicalUrl.trim() : '';
     const val = data
       ? sanitizeSecuritySettings(data as Partial<SecuritySettings>)
       : { ...DEFAULT_SECURITY_SETTINGS };
+    if (rawCanonical && !val.canonicalUrl) {
+      // Auto-clear stale workers.dev or invalid canonical URL persisted in Firestore
+      void setTenantSettingDoc(db, scopedTid, 'security', {
+        ...val,
+        canonicalUrl: '',
+        canonicalUrlLocked: false,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
     cachedSecurityByTenant.set(key, { value: val, fetchedAtMs: now });
     return val;
   } catch {
@@ -289,7 +307,12 @@ export async function resolveCanonicalBaseUrlForRequest(
     // fallback to platform security settings
   }
   const sec = await getLiveSecuritySettings(getBackendService, tenantId);
-  return resolveEffectiveBaseUrl(sec.canonicalUrl || boundDomainUrl, fallback);
+  const safeFallback = isForbiddenCheckoutReturnHost(fallback)
+    ? APP_ENVIRONMENT === 'production'
+      ? DEFAULT_PRODUCTION_FRONTEND_URL
+      : DEFAULT_TEST_FRONTEND_URL
+    : fallback;
+  return resolveEffectiveBaseUrl(sec.canonicalUrl || boundDomainUrl, safeFallback);
 }
 
 // Sliding-window in-memory rate limiter (owner-editable limits, honest 429)
@@ -1682,7 +1705,9 @@ export function registerPrompt11Routes(params: {
     if (!actor) return;
     try {
       const { db } = await getBackendService();
-      const [settings, guardsSnap, secSnap, staffSnap] = await Promise.all([
+      const [rawSecDoc, payCfgDoc, settings, guardsSnap, secSnap, staffSnap] = await Promise.all([
+        getTenantSettingDoc(db, actor.tenantId, 'security'),
+        getTenantSettingDoc(db, actor.tenantId, 'paymentConfig'),
         getLiveSecuritySettings(getBackendService, actor.tenantId),
         getDocs(query(collection(db, 'loginGuards'), limit(100))),
         getDocs(query(collection(db, 'userSecurity'), limit(200))),
@@ -1690,6 +1715,35 @@ export function registerPrompt11Routes(params: {
           ? getDocs(query(collection(db, 'adminStaff'), where('tenantId', '==', actor.tenantId), limit(100)))
           : getDocs(query(collection(db, 'adminStaff'), limit(100))),
       ]);
+
+      const pvBaseUrl =
+        payCfgDoc && typeof payCfgDoc.baseUrl === 'string' ? payCfgDoc.baseUrl.trim() : '';
+      const rawStoredCanonical =
+        rawSecDoc && typeof rawSecDoc.canonicalUrl === 'string'
+          ? rawSecDoc.canonicalUrl.trim()
+          : '';
+      const canonicalCheck = validateCanonicalShopUrl(rawStoredCanonical, pvBaseUrl);
+
+      let effectiveSettings = settings;
+      let invalidCanonicalCleared: { previousUrl: string; reasonBn: string } | null = null;
+      if (rawStoredCanonical && !canonicalCheck.valid) {
+        effectiveSettings = {
+          ...settings,
+          canonicalUrl: '',
+          canonicalUrlLocked: false,
+        };
+        await setTenantSettingDoc(db, actor.tenantId, 'security', {
+          ...effectiveSettings,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        invalidateSecurityCache(actor.tenantId);
+        invalidCanonicalCleared = {
+          previousUrl: rawStoredCanonical,
+          reasonBn:
+            canonicalCheck.reasonBn ||
+            'পূর্বে সংরক্ষিত অবৈধ Canonical URL স্বয়ংক্রিয়ভাবে মুছে ফেলা হয়েছে।',
+        };
+      }
 
       const nowMs = Date.now();
       const lockedAccounts: LockedAccountEntry[] = [];
@@ -1729,10 +1783,16 @@ export function registerPrompt11Routes(params: {
 
       res.json({
         ok: true,
-        settings,
+        settings: effectiveSettings,
         lockedAccounts,
         twoFaUserIds,
         staffList,
+        recommendedShopUrl:
+          APP_ENVIRONMENT === 'production'
+            ? DEFAULT_PRODUCTION_FRONTEND_URL
+            : DEFAULT_TEST_FRONTEND_URL,
+        payVerifyBaseUrl: pvBaseUrl,
+        invalidCanonicalCleared,
       });
     } catch {
       res.status(500).json({ ok: false, message: 'নিরাপত্তা সেটিংস লোড করা যায়নি।' });
@@ -1747,7 +1807,12 @@ export function registerPrompt11Routes(params: {
 
     try {
       const { db } = await getBackendService();
-      const prev = await getLiveSecuritySettings(getBackendService, actor.tenantId);
+      const [prev, payCfgDoc] = await Promise.all([
+        getLiveSecuritySettings(getBackendService, actor.tenantId),
+        getTenantSettingDoc(db, actor.tenantId, 'paymentConfig'),
+      ]);
+      const pvBaseUrl =
+        payCfgDoc && typeof payCfgDoc.baseUrl === 'string' ? payCfgDoc.baseUrl.trim() : '';
       const body = (req.body ?? {}) as Record<string, unknown>;
 
       const secretRef = actor.tenantId
@@ -1779,16 +1844,22 @@ export function registerPrompt11Routes(params: {
 
       const nextCanonicalRaw =
         typeof body.canonicalUrl === 'string' ? body.canonicalUrl.trim() : prev.canonicalUrl;
-      if (nextCanonicalRaw && !normalizeCanonicalUrl(nextCanonicalRaw)) {
+      const canonicalValidation = validateCanonicalShopUrl(nextCanonicalRaw, pvBaseUrl);
+      if (!canonicalValidation.valid) {
         res.status(400).json({
           ok: false,
-          message: 'কাস্টম ডোমেইন অবশ্যই বৈধ https:// URL হতে হবে।',
-          messageEn: 'Custom domain must be a valid https:// URL.',
+          errorCode: canonicalValidation.isWorkerOrGatewayUrl
+            ? 'FORBIDDEN_CANONICAL_DOMAIN'
+            : 'INVALID_CANONICAL_URL',
+          message:
+            canonicalValidation.reasonBn ||
+            'কাস্টম ডোমেইন অবশ্যই বৈধ https:// শপ URL হতে হবে।',
+          messageEn: 'Custom domain must be a valid shop frontend https:// URL (not workers.dev or PayVerify).',
         });
         return;
       }
 
-      const nextCanonical = normalizeCanonicalUrl(nextCanonicalRaw);
+      const nextCanonical = canonicalValidation.normalized;
       const next = sanitizeSecuritySettings({
         ...prev,
         ...body,

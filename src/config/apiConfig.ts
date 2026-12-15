@@ -6,6 +6,7 @@ import { APP_ENVIRONMENT } from './firebaseConfig';
 import {
   DEFAULT_PRODUCTION_WORKER_URL,
   resolveEnvironmentApiBaseUrls,
+  resolveEnvironmentFromHostname,
   resolveFrontendOriginForCheckout,
   SENDX_ENV_HEADER,
   shouldAttachEnvHeader,
@@ -148,6 +149,7 @@ export function getDefaultPayVerifyWebhookUrl(): string {
 export function getFrontendCheckoutReturnPayload(tenantSlug?: string | null): {
   frontendOrigin: string;
   returnBaseUrl: string;
+  returnUrl: string;
   successUrl: string;
   failUrl: string;
   cancelUrl: string;
@@ -155,14 +157,16 @@ export function getFrontendCheckoutReturnPayload(tenantSlug?: string | null): {
   let browserOrigin: string | null = null;
   let browserHost: string | null = null;
   let browserProto: string | null = null;
+  let effectiveEnv = APP_ENVIRONMENT;
   if (typeof window !== 'undefined' && window.location) {
     browserOrigin = window.location.origin || null;
     browserHost = window.location.host || null;
     browserProto = window.location.protocol ? window.location.protocol.replace(':', '') : null;
+    effectiveEnv = resolveEnvironmentFromHostname(window.location.hostname);
   }
 
   const frontendOrigin = resolveFrontendOriginForCheckout({
-    env: APP_ENVIRONMENT,
+    env: effectiveEnv,
     explicitOrigin: browserOrigin,
     requestHost: browserHost,
     requestProto: browserProto,
@@ -175,6 +179,7 @@ export function getFrontendCheckoutReturnPayload(tenantSlug?: string | null): {
   return {
     frontendOrigin,
     returnBaseUrl,
+    returnUrl: `${returnBaseUrl}?payment=return`,
     successUrl: `${returnBaseUrl}?payment=success`,
     failUrl: `${returnBaseUrl}?payment=fail`,
     cancelUrl: `${returnBaseUrl}?payment=cancelled`,

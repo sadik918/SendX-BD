@@ -38,6 +38,7 @@ import {
   type PlaygroundEndpointId,
 } from '../utils/prompt12Rules';
 import { validateMandatoryReason } from '../utils/prompt09Rules';
+import { normalizeCanonicalUrl } from '../utils/prompt11Rules';
 import {
   assertSafeExternalUrlWithDns,
   createInternalPlaygroundToken,
@@ -1021,8 +1022,11 @@ export function registerPrompt12Routes(params: {
         }
         if (tenantCtx.tenant?.boundDomain) {
           const secData = await getTenantSettingDoc(db, tenantCtx.tenantId, 'security');
-          if (secData && typeof secData.canonicalUrl === 'string' && secData.canonicalUrl.trim()) {
-            resolvedBaseUrl = secData.canonicalUrl.trim().replace(/\/+$/, '');
+          if (secData && typeof secData.canonicalUrl === 'string') {
+            const safeCanonical = normalizeCanonicalUrl(secData.canonicalUrl);
+            if (safeCanonical) {
+              resolvedBaseUrl = safeCanonical;
+            }
           }
         }
       } catch {

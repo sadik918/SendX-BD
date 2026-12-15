@@ -38,6 +38,7 @@ import type {
 import {
   DEFAULT_MAINTENANCE_SETTINGS,
   DEFAULT_SECURITY_SETTINGS,
+  normalizeCanonicalUrl,
   normalizePublicStatusPayload,
   sanitizeSecuritySettings,
   type BackupCollectionName,
@@ -153,7 +154,7 @@ export async function fetchPublicSecurityClientConfig(): Promise<PublicSecurityC
   return {
     captchaEnabled: Boolean(data.captchaEnabled),
     captchaSiteKey: typeof data.captchaSiteKey === 'string' ? data.captchaSiteKey : '',
-    canonicalUrl: typeof data.canonicalUrl === 'string' ? data.canonicalUrl : '',
+    canonicalUrl: normalizeCanonicalUrl(typeof data.canonicalUrl === 'string' ? data.canonicalUrl : ''),
     maintenance: data.maintenance ?? {
       enabled: false,
       messageBn: DEFAULT_MAINTENANCE_SETTINGS.messageBn,
@@ -941,6 +942,9 @@ export async function fetchAdminSecuritySettingsApi(): Promise<{
   lockedAccounts: LockedAccountEntry[];
   twoFaUserIds: string[];
   staffList: Array<{ uid: string; name: string; maskedEmail: string; totpEnabled: boolean }>;
+  recommendedShopUrl?: string;
+  payVerifyBaseUrl?: string;
+  invalidCanonicalCleared?: { previousUrl: string; reasonBn: string } | null;
 }> {
   if (!isTestStaticHostingWithoutApi()) {
     try {
@@ -952,6 +956,9 @@ export async function fetchAdminSecuritySettingsApi(): Promise<{
         lockedAccounts?: LockedAccountEntry[];
         twoFaUserIds?: string[];
         staffList?: Array<{ uid: string; name: string; maskedEmail: string; totpEnabled: boolean }>;
+        recommendedShopUrl?: string;
+        payVerifyBaseUrl?: string;
+        invalidCanonicalCleared?: { previousUrl: string; reasonBn: string } | null;
         message?: string;
       };
       if (!res.ok || !data.ok || !data.settings) {
@@ -962,6 +969,9 @@ export async function fetchAdminSecuritySettingsApi(): Promise<{
         lockedAccounts: data.lockedAccounts ?? [],
         twoFaUserIds: data.twoFaUserIds ?? [],
         staffList: data.staffList ?? [],
+        recommendedShopUrl: data.recommendedShopUrl,
+        payVerifyBaseUrl: data.payVerifyBaseUrl,
+        invalidCanonicalCleared: data.invalidCanonicalCleared ?? null,
       };
     } catch (err) {
       if (!(err instanceof ApiUnavailableError) || !isTestStaticHostingWithoutApi()) {
@@ -979,6 +989,9 @@ export async function fetchAdminSecuritySettingsApi(): Promise<{
     lockedAccounts: [],
     twoFaUserIds: [],
     staffList: [],
+    recommendedShopUrl: undefined,
+    payVerifyBaseUrl: undefined,
+    invalidCanonicalCleared: null,
   };
 }
 

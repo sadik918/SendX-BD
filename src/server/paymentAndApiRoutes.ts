@@ -80,9 +80,14 @@ import {
 import { APP_ENVIRONMENT } from '../config/firebaseConfig';
 import {
   buildCheckoutReturnUrls,
+  DEFAULT_PRODUCTION_FRONTEND_URL,
+  DEFAULT_TEST_FRONTEND_URL,
   isEnvironmentHeaderMismatch,
+  isForbiddenCheckoutReturnHost,
   isPurchaseEnvironmentMismatch,
   isWorkersDevHostname,
+  normalizeHostname,
+  resolveCheckoutEnvironmentOverride,
   resolveFrontendOriginForCheckout,
   SENDX_ENV_HEADER,
 } from '../utils/environmentRules';
@@ -107,7 +112,12 @@ import {
   validateManualOrderInput,
   validateManualReverseInput,
 } from '../utils/adminManualOrderRules';
-import type { PlanRecord, PurchaseRecord, RechargePackageRecord } from '../types/models';
+import type {
+  CheckoutReturnSessionDiagnostic,
+  PlanRecord,
+  PurchaseRecord,
+  RechargePackageRecord,
+} from '../types/models';
 import { writeAdminAudit } from './prompt05Routes';
 import { enforceAbusePreSendCheck } from './prompt08Routes';
 import { requireAdminActorOrSend } from './prompt09Routes';
@@ -191,7 +201,8 @@ function resolvePublicOrigin(req: Request): string {
 
 export function resolveCheckoutFrontendOrigin(
   req: Request,
-  canonicalOrigin?: string | null
+  canonicalOrigin?: string | null,
+  payVerifyBaseUrl?: string | null
 ): string {
   const body =
     req.body && typeof req.body === 'object'
@@ -206,17 +217,89 @@ export function resolveCheckoutFrontendOrigin(
           ? body.successUrl.trim()
           : null;
 
-  return resolveFrontendOriginForCheckout({
-    env: APP_ENVIRONMENT,
+  const extraProdHostnames =
+    process.env.PROD_HOSTNAMES || process.env.VITE_PROD_HOSTNAMES || null;
+  const effectiveEnv = resolveCheckoutEnvironmentOverride({
+    serverEnv: APP_ENVIRONMENT,
+    explicitEnvRaw: process.env.APP_ENV || process.env.SENDX_ENV || null,
     explicitOrigin,
     requestOriginHeader: req.header('origin') ?? null,
     refererHeader: req.header('referer') ?? null,
-    canonicalUrl: canonicalOrigin && !isWorkersDevHostname(canonicalOrigin) ? canonicalOrigin : null,
+    extraProdHostnames,
+  });
+
+  return resolveFrontendOriginForCheckout({
+    env: effectiveEnv,
+    explicitOrigin,
+    requestOriginHeader: req.header('origin') ?? null,
+    refererHeader: req.header('referer') ?? null,
+    canonicalUrl:
+      canonicalOrigin && !isForbiddenCheckoutReturnHost(canonicalOrigin, payVerifyBaseUrl)
+        ? canonicalOrigin
+        : null,
     appUrl: process.env.APP_URL ?? null,
+    payVerifyBaseUrl,
     requestHost: req.get('host') ?? null,
     requestProto: req.header('x-forwarded-proto') || req.protocol || null,
-    extraProdHostnames: process.env.PROD_HOSTNAMES || process.env.VITE_PROD_HOSTNAMES || null,
+    extraProdHostnames,
   });
+}
+
+export async function logAdminPaymentSessionDiagnostic(
+  db: Firestore,
+  params: {
+    tenantId?: string | null;
+    reference: string;
+    purchaseType: 'plan' | 'topup' | 'package' | 'guest_plan';
+    source: string;
+    frontendOrigin: string;
+    returnUrl: string;
+    successUrl: string;
+    failUrl: string;
+    cancelUrl: string;
+    canonicalUrlUsed?: string | null;
+    payVerifyBaseUrl?: string | null;
+    payverifySessionOk: boolean;
+    payverifyHttpStatus: number | null;
+    errorCode: string | null;
+  }
+): Promise<void> {
+  const nowMs = Date.now();
+  const payload: CheckoutReturnSessionDiagnostic = {
+    reference: params.reference,
+    purchaseType: params.purchaseType,
+    source: params.source,
+    environment:
+      normalizeHostname(params.frontendOrigin) === normalizeHostname(DEFAULT_PRODUCTION_FRONTEND_URL) ||
+      APP_ENVIRONMENT === 'production'
+        ? 'production'
+        : 'test',
+    frontendOrigin: params.frontendOrigin,
+    returnUrl: params.returnUrl,
+    successUrl: params.successUrl,
+    failUrl: params.failUrl,
+    cancelUrl: params.cancelUrl,
+    canonicalUrlUsed: params.canonicalUrlUsed || null,
+    payverifyBaseUrlHost: normalizeHostname(params.payVerifyBaseUrl) || null,
+    payverifySessionOk: params.payverifySessionOk,
+    payverifyHttpStatus: params.payverifyHttpStatus,
+    errorCode: params.errorCode,
+    recordedAtIso: new Date(nowMs).toISOString(),
+    recordedAtMs: nowMs,
+  };
+
+  console.info(
+    `[PayVerifyReturn] env=${payload.environment} type=${payload.purchaseType} source=${payload.source} ref=${payload.reference} ok=${payload.payverifySessionOk} returnUrl=${payload.returnUrl} successUrl=${payload.successUrl} failUrl=${payload.failUrl} cancelUrl=${payload.cancelUrl}`
+  );
+
+  try {
+    await setTenantSettingDoc(db, params.tenantId ?? null, 'paymentDiagnostics', {
+      ...payload,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking diagnostic persistence
+  }
 }
 
 // =============================================================================
@@ -749,10 +832,33 @@ export async function createPayVerifyCheckout(params: {
   const cleanStoreKey = mergedCfg.storeKey;
   const endpoints = buildPayVerifySessionEndpoints(urlCheck.normalized);
 
-  const resolvedReturnUrl = params.returnUrl;
-  const resolvedSuccessUrl = params.successUrl || resolvedReturnUrl;
-  const resolvedFailUrl = params.failUrl || resolvedReturnUrl;
-  const resolvedCancelUrl = params.cancelUrl || resolvedFailUrl;
+  const fallbackSafeOrigin =
+    APP_ENVIRONMENT === 'production' ? DEFAULT_PRODUCTION_FRONTEND_URL : DEFAULT_TEST_FRONTEND_URL;
+  const fallbackSafeUrls = buildCheckoutReturnUrls({
+    frontendOrigin: fallbackSafeOrigin,
+    reference: params.reference,
+  });
+  const sanitizeGatewayReturnUrl = (candidate: string | undefined, safeDefault: string): string => {
+    const trimmed = (candidate ?? '').trim();
+    if (!trimmed || isForbiddenCheckoutReturnHost(trimmed, urlCheck.normalized)) {
+      return safeDefault;
+    }
+    return trimmed;
+  };
+
+  const resolvedReturnUrl = sanitizeGatewayReturnUrl(params.returnUrl, fallbackSafeUrls.returnUrl);
+  const resolvedSuccessUrl = sanitizeGatewayReturnUrl(
+    params.successUrl || resolvedReturnUrl,
+    fallbackSafeUrls.successUrl
+  );
+  const resolvedFailUrl = sanitizeGatewayReturnUrl(
+    params.failUrl || resolvedReturnUrl,
+    fallbackSafeUrls.failUrl
+  );
+  const resolvedCancelUrl = sanitizeGatewayReturnUrl(
+    params.cancelUrl || resolvedFailUrl,
+    fallbackSafeUrls.cancelUrl
+  );
 
   const requestBody: Record<string, unknown> = {
     store_id: cleanStoreId,
@@ -1116,10 +1222,11 @@ export function registerPaymentAndApiRoutes(params: {
 
     try {
       const { db } = await getBackendService();
-      const [cfgData, pubData, savedPv] = await Promise.all([
+      const [cfgData, pubData, savedPv, diagData] = await Promise.all([
         getTenantSettingDoc(db, actor.tenantId, 'paymentConfig'),
         getTenantSettingDoc(db, actor.tenantId, 'paymentPublic'),
         readSavedPayVerifyConfig(db, actor.tenantId),
+        getTenantSettingDoc(db, actor.tenantId, 'paymentDiagnostics'),
       ]);
 
       const cfg = cfgData ?? {};
@@ -1174,6 +1281,46 @@ export function registerPaymentAndApiRoutes(params: {
         lastTestOk,
       });
 
+      const lastReturnDiagnostic: CheckoutReturnSessionDiagnostic | null =
+        diagData && typeof diagData.returnUrl === 'string'
+          ? {
+              reference: String(diagData.reference || ''),
+              purchaseType:
+                diagData.purchaseType === 'topup' ||
+                diagData.purchaseType === 'package' ||
+                diagData.purchaseType === 'guest_plan'
+                  ? diagData.purchaseType
+                  : 'plan',
+              source: String(diagData.source || ''),
+              environment: diagData.environment === 'production' ? 'production' : 'test',
+              frontendOrigin: String(diagData.frontendOrigin || ''),
+              returnUrl: String(diagData.returnUrl || ''),
+              successUrl: String(diagData.successUrl || ''),
+              failUrl: String(diagData.failUrl || ''),
+              cancelUrl: String(diagData.cancelUrl || ''),
+              canonicalUrlUsed:
+                typeof diagData.canonicalUrlUsed === 'string' ? diagData.canonicalUrlUsed : null,
+              payverifyBaseUrlHost:
+                typeof diagData.payverifyBaseUrlHost === 'string'
+                  ? diagData.payverifyBaseUrlHost
+                  : null,
+              payverifySessionOk: Boolean(diagData.payverifySessionOk),
+              payverifyHttpStatus:
+                typeof diagData.payverifyHttpStatus === 'number'
+                  ? diagData.payverifyHttpStatus
+                  : null,
+              errorCode: typeof diagData.errorCode === 'string' ? diagData.errorCode : null,
+              recordedAtIso:
+                typeof diagData.recordedAtIso === 'string'
+                  ? diagData.recordedAtIso
+                  : toIsoSafe(diagData.updatedAt) || '',
+              recordedAtMs:
+                typeof diagData.recordedAtMs === 'number'
+                  ? diagData.recordedAtMs
+                  : toMillisSafe(diagData.updatedAt) || 0,
+            }
+          : null;
+
       res.json({
         ok: true,
         config: {
@@ -1207,6 +1354,7 @@ export function registerPaymentAndApiRoutes(params: {
           updatedAt: toIsoSafe(cfg.updatedAt),
         },
         webhookEndpointUrl,
+        lastReturnDiagnostic,
       });
     } catch {
       res.status(500).json({
@@ -2676,7 +2824,11 @@ export function registerPaymentAndApiRoutes(params: {
 
         const backendOrigin = await resolveCanonicalBaseUrlForRequest(req, getBackendService);
         const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
-        const frontendOrigin = resolveCheckoutFrontendOrigin(req, backendOrigin);
+        const frontendOrigin = resolveCheckoutFrontendOrigin(
+          req,
+          backendOrigin,
+          savedPv.baseUrl
+        );
         const returnUrls = buildCheckoutReturnUrls({
           frontendOrigin,
           reference,
@@ -2703,6 +2855,25 @@ export function registerPaymentAndApiRoutes(params: {
           description,
         });
 
+        void logAdminPaymentSessionDiagnostic(db, {
+          tenantId: userTenantId,
+          reference,
+          purchaseType: type,
+          source,
+          frontendOrigin,
+          returnUrl: returnUrls.returnUrl,
+          successUrl: returnUrls.successUrl,
+          failUrl: returnUrls.failUrl,
+          cancelUrl: returnUrls.cancelUrl,
+          canonicalUrlUsed: isForbiddenCheckoutReturnHost(backendOrigin, savedPv.baseUrl)
+            ? null
+            : backendOrigin,
+          payVerifyBaseUrl: savedPv.baseUrl,
+          payverifySessionOk: Boolean(pvResult.checkoutUrl),
+          payverifyHttpStatus: pvResult.httpStatus,
+          errorCode: pvResult.errorCode,
+        });
+
         const baseRecord: Record<string, unknown> = {
           tenantId: userTenantId,
           environment: APP_ENVIRONMENT,
@@ -2720,6 +2891,10 @@ export function registerPaymentAndApiRoutes(params: {
           source,
           websiteId: websiteId ?? null,
           websiteName: websiteName ?? null,
+          returnUrlSent: returnUrls.returnUrl,
+          successUrlSent: returnUrls.successUrl,
+          failUrlSent: returnUrls.failUrl,
+          cancelUrlSent: returnUrls.cancelUrl,
           transactionId: null,
           paidAmountBdt: null,
           paidAt: null,

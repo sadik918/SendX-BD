@@ -591,6 +591,37 @@ export function isWorkersDevHostname(hostnameOrUrl: string | null | undefined): 
   return clean === 'workers.dev' || clean.endsWith('.workers.dev');
 }
 
+/**
+ * Returns true if the given hostname or URL belongs to a PayVerify payment gateway host
+ * (`pay-verify.*`, `payverify.*`, or the configured PayVerify baseUrl host).
+ * Shop canonical / checkout return URLs must NEVER point back to the payment gateway.
+ */
+export function isPayVerifyDomainHost(
+  hostnameOrUrl: string | null | undefined,
+  payVerifyBaseUrl?: string | null
+): boolean {
+  const clean = normalizeHostname(hostnameOrUrl);
+  if (!clean) return false;
+
+  if (/(^|[.-])pay-?verify([.-]|$)/i.test(clean)) {
+    return true;
+  }
+
+  const configuredPvHost = normalizeHostname(payVerifyBaseUrl);
+  if (configuredPvHost && (clean === configuredPvHost || clean.endsWith(`.${configuredPvHost}`))) {
+    return true;
+  }
+
+  return false;
+}
+
+export function isForbiddenCheckoutReturnHost(
+  hostnameOrUrl: string | null | undefined,
+  payVerifyBaseUrl?: string | null
+): boolean {
+  return isWorkersDevHostname(hostnameOrUrl) || isPayVerifyDomainHost(hostnameOrUrl, payVerifyBaseUrl);
+}
+
 function isKnownTestHostingHost(hostname: string): boolean {
   return (
     hostname === 'sendx-bd-test.web.app' ||
@@ -601,9 +632,57 @@ function isKnownTestHostingHost(hostname: string): boolean {
 }
 
 /**
+ * Resolves the effective checkout environment on the server when `APP_ENV`/`SENDX_ENV` is unset
+ * (for example, an unconfigured Worker or Node server serving both web.app origins).
+ * If an explicit env flag IS set, it is always respected strictly.
+ */
+export function resolveCheckoutEnvironmentOverride(params: {
+  serverEnv: AppEnvironment;
+  explicitEnvRaw?: string | null;
+  explicitOrigin?: string | null;
+  requestOriginHeader?: string | null;
+  refererHeader?: string | null;
+  extraProdHostnames?: readonly string[] | string | null;
+}): AppEnvironment {
+  const explicitFlag = (params.explicitEnvRaw ?? '').trim().toLowerCase();
+  if (explicitFlag === 'production' || explicitFlag === 'prod') return 'production';
+  if (
+    explicitFlag === 'test' ||
+    explicitFlag === 'staging' ||
+    explicitFlag === 'development' ||
+    explicitFlag === 'dev'
+  ) {
+    return 'test';
+  }
+
+  if (params.serverEnv === 'production') {
+    return 'production';
+  }
+
+  const prodHosts = new Set<string>(PRODUCTION_HOSTNAMES);
+  if (typeof params.extraProdHostnames === 'string') {
+    for (const h of parseExtraProductionHostnames(params.extraProdHostnames)) prodHosts.add(h);
+  } else if (Array.isArray(params.extraProdHostnames)) {
+    for (const h of params.extraProdHostnames) {
+      const clean = normalizeHostname(h);
+      if (clean && !clean.includes('*')) prodHosts.add(clean);
+    }
+  }
+
+  for (const candidate of [params.explicitOrigin, params.requestOriginHeader, params.refererHeader]) {
+    const h = normalizeHostname(candidate);
+    if (!h) continue;
+    if (isKnownTestHostingHost(h)) return 'test';
+    if (prodHosts.has(h)) return 'production';
+  }
+
+  return params.serverEnv;
+}
+
+/**
  * Resolves the safe public frontend origin for PayVerify buyer return URLs
  * (`successUrl`, `failUrl`, `cancelUrl`, `returnUrl`).
- * - Strictly rejects any `*.workers.dev` origin.
+ * - Strictly rejects any `*.workers.dev` or PayVerify gateway domain.
  * - Strictly blocks cross-environment origins (never sends a TEST buyer to prod or vice versa).
  * - Only trusts explicit/header origins that match known environment hosts, local/preview hosts,
  *   or an already-trusted canonical/custom domain host (preventing open redirects).
@@ -616,11 +695,12 @@ export function resolveFrontendOriginForCheckout(params: {
   refererHeader?: string | null;
   canonicalUrl?: string | null;
   appUrl?: string | null;
+  payVerifyBaseUrl?: string | null;
   requestHost?: string | null;
   requestProto?: string | null;
   extraProdHostnames?: readonly string[] | string | null;
 }): string {
-  const { env, extraProdHostnames } = params;
+  const { env, extraProdHostnames, payVerifyBaseUrl } = params;
   const fallbackDefault =
     env === 'production' ? DEFAULT_PRODUCTION_FRONTEND_URL : DEFAULT_TEST_FRONTEND_URL;
 
@@ -634,7 +714,7 @@ export function resolveFrontendOriginForCheckout(params: {
     }
   }
 
-  // Gather server-trusted custom domain hosts (canonicalUrl / appUrl) if non-worker & env-compatible
+  // Gather server-trusted custom domain hosts (canonicalUrl / appUrl) if non-worker, non-PayVerify & env-compatible
   const trustedCustomHosts = new Set<string>();
   for (const trustedRaw of [params.canonicalUrl, params.appUrl]) {
     if (!trustedRaw || typeof trustedRaw !== 'string') continue;
@@ -644,7 +724,7 @@ export function resolveFrontendOriginForCheckout(params: {
       const u = new URL(trimmed);
       if (u.protocol !== 'https:' && u.protocol !== 'http:') continue;
       const h = normalizeHostname(u.hostname);
-      if (!h || isWorkersDevHostname(h)) continue;
+      if (!h || isForbiddenCheckoutReturnHost(h, payVerifyBaseUrl)) continue;
       if (env === 'production' && isKnownTestHostingHost(h)) continue;
       if (env === 'test' && prodHosts.has(h)) continue;
       trustedCustomHosts.add(h);
@@ -668,7 +748,7 @@ export function resolveFrontendOriginForCheckout(params: {
     }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
     const host = normalizeHostname(parsed.hostname);
-    if (!host || isWorkersDevHostname(host)) return null;
+    if (!host || isForbiddenCheckoutReturnHost(host, payVerifyBaseUrl)) return null;
 
     if (env === 'production') {
       if (isKnownTestHostingHost(host)) return null;
@@ -722,19 +802,27 @@ export function resolveFrontendOriginForCheckout(params: {
 /**
  * Builds frontend-hosted PayVerify checkout return URLs (`/checkout/return?ref=...`).
  * Guarantees distinct `successUrl`, `failUrl`, `cancelUrl`, and `returnUrl` pointing to
- * the shop frontend (and tenant path `/t/:slug/checkout/return` when scoped), never `workers.dev`.
+ * the shop frontend (and tenant path `/t/:slug/checkout/return` when scoped), never `workers.dev`
+ * and never a PayVerify gateway domain.
  */
 export function buildCheckoutReturnUrls(params: {
   frontendOrigin: string;
   reference: string;
   tenantSlug?: string | null;
+  fallbackOrigin?: string;
 }): {
   returnUrl: string;
   successUrl: string;
   failUrl: string;
   cancelUrl: string;
 } {
-  const cleanOrigin = params.frontendOrigin.trim().replace(/\/+$/, '');
+  const safeFallback =
+    params.fallbackOrigin && !isForbiddenCheckoutReturnHost(params.fallbackOrigin)
+      ? params.fallbackOrigin.trim().replace(/\/+$/, '')
+      : DEFAULT_PRODUCTION_FRONTEND_URL;
+  const rawOrigin = params.frontendOrigin.trim().replace(/\/+$/, '');
+  const cleanOrigin =
+    rawOrigin && !isForbiddenCheckoutReturnHost(rawOrigin) ? rawOrigin : safeFallback;
   const slug = (params.tenantSlug ?? '').trim().toLowerCase();
   const basePath = slug
     ? `/t/${encodeURIComponent(slug)}/checkout/return`

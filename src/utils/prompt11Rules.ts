@@ -12,6 +12,7 @@ import type {
   RateLimitConfig,
   SecuritySettings,
 } from '../types/models';
+import { isPayVerifyDomainHost, isWorkersDevHostname } from './environmentRules';
 
 export const BACKUP_SCHEMA_VERSION = 'sendx-backup-v1';
 
@@ -748,18 +749,82 @@ export function isStatusDataStale(
 // 8. Canonical Custom Domain Normalization & Resolution
 // =============================================================================
 
-export function normalizeCanonicalUrl(raw: string): string {
+export interface CanonicalUrlValidationResult {
+  valid: boolean;
+  normalized: string;
+  isWorkerOrGatewayUrl: boolean;
+  reasonBn: string | null;
+}
+
+export function validateCanonicalShopUrl(
+  raw: string | null | undefined,
+  payVerifyBaseUrl?: string | null
+): CanonicalUrlValidationResult {
   const trimmed = (raw ?? '').trim();
-  if (!trimmed) return '';
-  try {
-    const u = new URL(trimmed);
-    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && u.hostname === 'localhost')) {
-      return '';
-    }
-    return `${u.protocol}//${u.host}`.replace(/\/+$/, '');
-  } catch {
-    return '';
+  if (!trimmed) {
+    return {
+      valid: true,
+      normalized: '',
+      isWorkerOrGatewayUrl: false,
+      reasonBn: null,
+    };
   }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      valid: false,
+      normalized: '',
+      isWorkerOrGatewayUrl: false,
+      reasonBn: 'কাস্টম ডোমেইন অবশ্যই বৈধ https:// শপ URL হতে হবে (যেমন https://sendxbd.web.app)।',
+    };
+  }
+
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && parsed.hostname === 'localhost')) {
+    return {
+      valid: false,
+      normalized: '',
+      isWorkerOrGatewayUrl: false,
+      reasonBn: 'কাস্টম ডোমেইন অবশ্যই বৈধ https:// শপ URL হতে হবে।',
+    };
+  }
+
+  if (isWorkersDevHostname(parsed.hostname)) {
+    return {
+      valid: false,
+      normalized: '',
+      isWorkerOrGatewayUrl: true,
+      reasonBn:
+        'Cloudflare Worker (workers.dev) ঠিকানা শপের কাস্টম ডোমেইন হিসেবে ব্যবহার করা যাবে না — এটি ব্যাকএন্ড API ডোমেইন। শপের ফ্রন্টএন্ড ডোমেইন দিন।',
+    };
+  }
+
+  if (isPayVerifyDomainHost(parsed.hostname, payVerifyBaseUrl)) {
+    return {
+      valid: false,
+      normalized: '',
+      isWorkerOrGatewayUrl: true,
+      reasonBn:
+        'PayVerify পেমেন্ট গেটওয়ে ডোমেইন শপের কাস্টম ডোমেইন হিসেবে ব্যবহার করা যাবে না। শপের নিজস্ব ফ্রন্টএন্ড ডোমেইন দিন।',
+    };
+  }
+
+  return {
+    valid: true,
+    normalized: `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, ''),
+    isWorkerOrGatewayUrl: false,
+    reasonBn: null,
+  };
+}
+
+export function normalizeCanonicalUrl(
+  raw: string,
+  payVerifyBaseUrl?: string | null
+): string {
+  const check = validateCanonicalShopUrl(raw, payVerifyBaseUrl);
+  return check.valid ? check.normalized : '';
 }
 
 export function resolveEffectiveBaseUrl(canonicalUrl: string | null | undefined, fallbackOrigin: string): string {

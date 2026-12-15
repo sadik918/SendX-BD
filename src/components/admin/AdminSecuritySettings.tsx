@@ -27,7 +27,15 @@ import type {
   SecuritySettings,
   UserProfile,
 } from '../../types/models';
-import { DEFAULT_SECURITY_SETTINGS } from '../../utils/prompt11Rules';
+import {
+  DEFAULT_SECURITY_SETTINGS,
+  validateCanonicalShopUrl,
+} from '../../utils/prompt11Rules';
+import {
+  DEFAULT_PRODUCTION_FRONTEND_URL,
+  DEFAULT_TEST_FRONTEND_URL,
+} from '../../utils/environmentRules';
+import { IS_TEST_ENVIRONMENT } from '../../config/firebaseConfig';
 import { formatNumber } from '../../utils/smsUtils';
 import { useOffline } from '../OfflineContext';
 import { usePreferences } from '../PreferencesContext';
@@ -55,6 +63,15 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
   // Canonical URL edit lock
   const [domainEditing, setDomainEditing] = useState(false);
   const [canonicalInput, setCanonicalInput] = useState('');
+  const [recommendedShopUrl, setRecommendedShopUrl] = useState(() =>
+    IS_TEST_ENVIRONMENT ? DEFAULT_TEST_FRONTEND_URL : DEFAULT_PRODUCTION_FRONTEND_URL
+  );
+  const [payVerifyBaseUrl, setPayVerifyBaseUrl] = useState('');
+  const [clearedCanonicalNotice, setClearedCanonicalNotice] = useState<{
+    previousUrl: string;
+    reasonBn: string;
+  } | null>(null);
+  const [fixingCanonical, setFixingCanonical] = useState(false);
 
   // CAPTCHA secret input (never pre-filled from server)
   const [captchaSecretInput, setCaptchaSecretInput] = useState('');
@@ -75,6 +92,8 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
   // Feedback
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  const canonicalValidation = validateCanonicalShopUrl(canonicalInput, payVerifyBaseUrl);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
@@ -85,6 +104,9 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
       setSettings(sec.settings);
       setCanonicalInput(sec.settings.canonicalUrl || '');
       setDomainEditing(!sec.settings.canonicalUrl);
+      if (sec.recommendedShopUrl) setRecommendedShopUrl(sec.recommendedShopUrl);
+      setPayVerifyBaseUrl(sec.payVerifyBaseUrl || '');
+      setClearedCanonicalNotice(sec.invalidCanonicalCleared ?? null);
       setLockedAccounts(sec.lockedAccounts);
       setStaffList(sec.staffList);
       setTwoFaUserIds(sec.twoFaUserIds);
@@ -110,6 +132,15 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
       setFeedback({ ok: false, text: getBlockedMessage() });
       return;
     }
+    if (!canonicalValidation.valid) {
+      const msg =
+        canonicalValidation.reasonBn ||
+        'কাস্টম ডোমেইন অবশ্যই বৈধ https:// শপ URL হতে হবে।';
+      setFeedback({ ok: false, text: msg });
+      onShowToast?.(msg, 'error');
+      setDomainEditing(true);
+      return;
+    }
     setSaving(true);
     try {
       const payload: Record<string, unknown> = {
@@ -119,7 +150,7 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
         adminIdleTimeoutHours: settings.adminIdleTimeoutHours,
         captchaEnabled: settings.captchaEnabled,
         captchaSiteKey: settings.captchaSiteKey,
-        canonicalUrl: canonicalInput.trim(),
+        canonicalUrl: canonicalValidation.normalized,
         backupReminderInterval: settings.backupReminderInterval,
         rateLimits: settings.rateLimits,
       };
@@ -130,6 +161,7 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
       setSettings(res.settings);
       setCanonicalInput(res.settings.canonicalUrl || '');
       setDomainEditing(!res.settings.canonicalUrl);
+      setClearedCanonicalNotice(null);
       setCaptchaSecretInput('');
       setFeedback({ ok: true, text: res.message });
       onShowToast?.(res.message, 'success');
@@ -139,6 +171,33 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
       onShowToast?.(msg, 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleFixCanonicalUrl = async () => {
+    setFeedback(null);
+    if (!isOnline) {
+      setFeedback({ ok: false, text: getBlockedMessage() });
+      return;
+    }
+    setFixingCanonical(true);
+    try {
+      const res = await saveAdminSecuritySettingsApi({
+        canonicalUrl: recommendedShopUrl,
+      });
+      setSettings(res.settings);
+      setCanonicalInput(res.settings.canonicalUrl || recommendedShopUrl);
+      setDomainEditing(false);
+      setClearedCanonicalNotice(null);
+      const msg = `কাস্টম ডোমেইন ঠিক করে ${recommendedShopUrl} সংরক্ষণ করা হয়েছে।`;
+      setFeedback({ ok: true, text: msg });
+      onShowToast?.(msg, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'কাস্টম ডোমেইন ঠিক করা যায়নি।';
+      setFeedback({ ok: false, text: msg });
+      onShowToast?.(msg, 'error');
+    } finally {
+      setFixingCanonical(false);
     }
   };
 
@@ -266,39 +325,97 @@ export function AdminSecuritySettings({ customers, onShowToast }: AdminSecurityS
                 {tr('কাস্টম ডোমেইন (Canonical URL)', 'Custom Domain (Canonical URL)')}
               </h2>
             </div>
-            {settings.canonicalUrl && !domainEditing && (
-              <div className="flex items-center gap-2">
-                <span className="px-2.5 py-0.5 rounded-full bg-[#EEF6F4] text-[#0E6B5C] text-xs font-bold">
-                  {tr('সংরক্ষিত', 'Saved')}
-                </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {settings.canonicalUrl && !domainEditing && (
+                <>
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#EEF6F4] text-[#0E6B5C] text-xs font-bold">
+                    {tr('সংরক্ষিত', 'Saved')}
+                  </span>
+                  <AdminActionButton
+                    variant="secondary"
+                    icon={<Edit3 />}
+                    onClick={() => setDomainEditing(true)}
+                  >
+                    {tr('সম্পাদনা', 'Edit')}
+                  </AdminActionButton>
+                </>
+              )}
+              {(canonicalInput.trim() !== recommendedShopUrl || !canonicalValidation.valid || clearedCanonicalNotice) && (
                 <AdminActionButton
                   variant="secondary"
-                  icon={<Edit3 />}
-                  onClick={() => setDomainEditing(true)}
+                  loading={fixingCanonical}
+                  disabled={fixingCanonical || !isOnline}
+                  data-testid="fix-canonical-url-btn"
+                  onClick={() => void handleFixCanonicalUrl()}
                 >
-                  {tr('সম্পাদনা', 'Edit')}
+                  {tr('শপ ডোমেইন ঠিক করুন', 'Fix to Shop URL')}
                 </AdminActionButton>
-              </div>
-            )}
+              )}
+            </div>
           </div>
+
+          {clearedCanonicalNotice && (
+            <div
+              role="alert"
+              data-testid="canonical-cleared-notice"
+              className="rounded-xl px-4 py-3 border border-[#E5B85C] bg-[#FEF5E3] text-xs text-[#7A4B00] space-y-1"
+            >
+              <div className="font-bold">
+                পূর্বের ভুল Canonical URL স্বয়ংক্রিয়ভাবে মুছে ফেলা হয়েছে:
+              </div>
+              <div className="font-mono break-all text-[#9B1C1C]">
+                {clearedCanonicalNotice.previousUrl}
+              </div>
+              <div>{clearedCanonicalNotice.reasonBn}</div>
+            </div>
+          )}
 
           <div className="space-y-1.5">
             <label htmlFor="canonical-url-input" className="block text-xs font-semibold text-[#3B4B46]">
-              {tr('মূল ওয়েবসাইট ঠিকানা (https:// সহ)', 'Primary Site URL (with https://)')}
+              {tr('শপের মূল ওয়েবসাইট ঠিকানা (https:// সহ — workers.dev বা PayVerify নয়)', 'Primary Shop URL (with https:// — never workers.dev or PayVerify)')}
             </label>
             <input
               id="canonical-url-input"
+              data-testid="canonical-url-input"
               type="url"
               value={canonicalInput}
               disabled={!domainEditing}
               onChange={(e) => setCanonicalInput(e.target.value)}
-              placeholder="https://sms.yourbusiness.com"
-              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white disabled:bg-[#FAF6F0] text-sm font-mono"
+              placeholder={recommendedShopUrl}
+              className={`w-full min-h-[44px] px-3.5 py-2 rounded-xl border bg-white disabled:bg-[#FAF6F0] text-sm font-mono ${
+                canonicalValidation.valid
+                  ? 'border-[#D8D1C5]'
+                  : 'border-[#DC2626] focus:border-[#DC2626]'
+              }`}
             />
+            {!canonicalValidation.valid && canonicalValidation.reasonBn && (
+              <div
+                role="alert"
+                data-testid="canonical-validation-error"
+                className="text-xs font-semibold text-[#9B1C1C] bg-[#FDF2F2] border border-[#F5C6C6] rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+              >
+                <span>{canonicalValidation.reasonBn}</span>
+                <button
+                  type="button"
+                  onClick={() => void handleFixCanonicalUrl()}
+                  className="px-2.5 py-1 rounded-lg bg-[#0E6B5C] text-white font-semibold hover:opacity-90 cursor-pointer shrink-0"
+                >
+                  {recommendedShopUrl} ব্যবহার করুন
+                </button>
+              </div>
+            )}
+            <div className="text-xs text-[#4E5E59] bg-[#FAF6F0] border border-[#ECE5DA] rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+              <span>সক্রিয় চেকআউট রিটার্ন URL:</span>
+              <span className="font-mono font-semibold text-[#0E6B5C] break-all">
+                {(canonicalValidation.valid && canonicalValidation.normalized
+                  ? canonicalValidation.normalized
+                  : recommendedShopUrl)}/checkout/return?ref=...
+              </span>
+            </div>
             <p className="text-xs text-[#5A6A65] leading-relaxed">
               {tr(
-                'সংরক্ষণ করলে নতুন রিচার্জ লিংক, ওয়েবসুক URL এবং স্টাফ আমন্ত্রণ লিংকে এই ডোমেইন ব্যবহৃত হবে। পুরনো ডিফল্ট ডোমেইনের লিংকগুলোও সচল থাকবে।',
-                'Once saved, new recharge links, webhook URLs, and staff invite links use this domain while old default-domain links keep working.'
+                'সংরক্ষণ করলে নতুন রিচার্জ লিংক, পেমেন্ট রিটার্ন URL এবং স্টাফ আমন্ত্রণ লিংকে এই শপ ডোমেইন ব্যবহৃত হবে। ব্যাকএন্ড workers.dev বা পেমেন্ট গেটওয়ে ডোমেইন এখানে অনুমোদিত নয়।',
+                'Once saved, new recharge links, payment return URLs, and staff invite links use this shop domain. Worker or payment gateway domains are blocked.'
               )}
             </p>
           </div>

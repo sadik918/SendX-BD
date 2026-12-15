@@ -39,6 +39,7 @@ import {
 import { buildCheckoutReturnUrls } from '../utils/environmentRules';
 import {
   createPayVerifyCheckout,
+  logAdminPaymentSessionDiagnostic,
   readSavedPayVerifyConfig,
   resolveCheckoutFrontendOrigin,
   type BackendServiceContext,
@@ -47,6 +48,7 @@ import {
 import { lookupFirebaseTokenUser } from './portalAuthRoutes';
 import { writeAdminAudit } from './prompt05Routes';
 import { requireAdminActorOrSend } from './prompt09Routes';
+import { getLiveSecuritySettings } from './prompt11Routes';
 import { getTenantSettingDoc, resolveRequestTenantContext } from './prompt13Routes';
 import { APP_ENVIRONMENT } from '../config/firebaseConfig';
 
@@ -673,7 +675,12 @@ export function registerFeatureRoutes(params: {
       const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
       const backendOrigin = resolveRequestOrigin(req);
       const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
-      const frontendOrigin = resolveCheckoutFrontendOrigin(req);
+      const secCfg = await getLiveSecuritySettings(getBackendService, scopedTid).catch(() => null);
+      const frontendOrigin = resolveCheckoutFrontendOrigin(
+        req,
+        secCfg?.canonicalUrl || null,
+        savedPv.baseUrl
+      );
       const returnUrls = buildCheckoutReturnUrls({
         frontendOrigin,
         reference,
@@ -700,6 +707,23 @@ export function registerFeatureRoutes(params: {
         description: `${planName} (${smsCount} SMS)`,
       });
 
+      void logAdminPaymentSessionDiagnostic(db, {
+        tenantId: scopedTid,
+        reference,
+        purchaseType: 'guest_plan',
+        source: 'guest_checkout',
+        frontendOrigin,
+        returnUrl: returnUrls.returnUrl,
+        successUrl: returnUrls.successUrl,
+        failUrl: returnUrls.failUrl,
+        cancelUrl: returnUrls.cancelUrl,
+        canonicalUrlUsed: secCfg?.canonicalUrl || null,
+        payVerifyBaseUrl: savedPv.baseUrl,
+        payverifySessionOk: Boolean(pvResult.checkoutUrl),
+        payverifyHttpStatus: pvResult.httpStatus,
+        errorCode: pvResult.errorCode,
+      });
+
       const baseGuestDoc: Record<string, unknown> = {
         tenantId: scopedTid,
         environment: APP_ENVIRONMENT,
@@ -718,6 +742,10 @@ export function registerFeatureRoutes(params: {
         source: 'guest_checkout',
         websiteId: null,
         websiteName: null,
+        returnUrlSent: returnUrls.returnUrl,
+        successUrlSent: returnUrls.successUrl,
+        failUrlSent: returnUrls.failUrl,
+        cancelUrlSent: returnUrls.cancelUrl,
         transactionId: null,
         submittedTrxId: null,
         webhookVerified: false,
@@ -1158,7 +1186,12 @@ export function registerFeatureRoutes(params: {
       const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
       const backendOrigin = resolveRequestOrigin(req);
       const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
-      const frontendOrigin = resolveCheckoutFrontendOrigin(req);
+      const secCfg = await getLiveSecuritySettings(getBackendService, scopedTid).catch(() => null);
+      const frontendOrigin = resolveCheckoutFrontendOrigin(
+        req,
+        secCfg?.canonicalUrl || null,
+        savedPv.baseUrl
+      );
       const returnUrls = buildCheckoutReturnUrls({
         frontendOrigin,
         reference,
@@ -1185,6 +1218,23 @@ export function registerFeatureRoutes(params: {
         description: `${planName} (${smsCount} SMS)`,
       });
 
+      void logAdminPaymentSessionDiagnostic(db, {
+        tenantId: scopedTid,
+        reference,
+        purchaseType: 'guest_plan',
+        source: 'guest_checkout',
+        frontendOrigin,
+        returnUrl: returnUrls.returnUrl,
+        successUrl: returnUrls.successUrl,
+        failUrl: returnUrls.failUrl,
+        cancelUrl: returnUrls.cancelUrl,
+        canonicalUrlUsed: secCfg?.canonicalUrl || null,
+        payVerifyBaseUrl: savedPv.baseUrl,
+        payverifySessionOk: Boolean(pvResult.checkoutUrl),
+        payverifyHttpStatus: pvResult.httpStatus,
+        errorCode: pvResult.errorCode,
+      });
+
       const basePlanGuestDoc: Record<string, unknown> = {
         tenantId: scopedTid,
         environment: APP_ENVIRONMENT,
@@ -1203,6 +1253,10 @@ export function registerFeatureRoutes(params: {
         source: 'guest_checkout',
         websiteId: null,
         websiteName: null,
+        returnUrlSent: returnUrls.returnUrl,
+        successUrlSent: returnUrls.successUrl,
+        failUrlSent: returnUrls.failUrl,
+        cancelUrlSent: returnUrls.cancelUrl,
         transactionId: null,
         submittedTrxId: null,
         webhookVerified: false,

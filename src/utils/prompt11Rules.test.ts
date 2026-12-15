@@ -24,6 +24,7 @@ import {
   resolveEffectiveBaseUrl,
   stripSecretsFromBackupDoc,
   validateBackupPayload,
+  validateCanonicalShopUrl,
   verifyTotpWithHmac,
 } from './prompt11Rules';
 
@@ -217,10 +218,27 @@ describe('Prompt 11: Security Hardening, TOTP, Backup/Restore, Status & Launch C
 
     assert.equal(normalizeCanonicalUrl('https://sms.myshop.com/'), 'https://sms.myshop.com');
     assert.equal(normalizeCanonicalUrl('javascript:alert(1)'), '');
+    assert.equal(normalizeCanonicalUrl('https://sendxbd.sadikulislam45974.workers.dev'), '');
+    assert.equal(normalizeCanonicalUrl('https://pay-verify.example.com'), '');
+    assert.equal(normalizeCanonicalUrl('https://pay.gateway.com', 'https://pay.gateway.com'), '');
     assert.equal(resolveEffectiveBaseUrl('https://sms.myshop.com/', 'https://fallback.app'), 'https://sms.myshop.com');
+    assert.equal(resolveEffectiveBaseUrl('https://sendxbd.sadikulislam45974.workers.dev', 'https://fallback.app'), 'https://fallback.app');
     assert.equal(resolveEffectiveBaseUrl('', 'https://fallback.app/'), 'https://fallback.app');
     assert.equal(isCustomDomainHostConnected('https://sms.myshop.com', 'sms.myshop.com'), true);
     assert.equal(isCustomDomainHostConnected('https://abc.run.app', 'abc.run.app'), false);
+
+    const workerCheck = validateCanonicalShopUrl('https://sendxbd.sadikulislam45974.workers.dev');
+    assert.equal(workerCheck.valid, false);
+    assert.equal(workerCheck.isWorkerOrGatewayUrl, true);
+    assert.ok(workerCheck.reasonBn?.includes('workers.dev'));
+
+    const gatewayCheck = validateCanonicalShopUrl('https://pay.mygateway.com', 'https://pay.mygateway.com');
+    assert.equal(gatewayCheck.valid, false);
+    assert.equal(gatewayCheck.isWorkerOrGatewayUrl, true);
+
+    const shopCheck = validateCanonicalShopUrl('https://sendxbd.web.app/');
+    assert.equal(shopCheck.valid, true);
+    assert.equal(shopCheck.normalized, 'https://sendxbd.web.app');
 
     const allTrue = evaluateLaunchChecklist({
       brandingConfigured: true,

@@ -11,11 +11,14 @@ import {
   formatEnvironmentDocumentTitle,
   getEnvironmentPortalAppName,
   isEnvironmentHeaderMismatch,
+  isForbiddenCheckoutReturnHost,
   isLocalOrPreviewHostname,
+  isPayVerifyDomainHost,
   isPurchaseEnvironmentMismatch,
   isWorkersDevHostname,
   normalizeHostname,
   parseExtraProductionHostnames,
+  resolveCheckoutEnvironmentOverride,
   resolveEnvironmentApiBaseUrls,
   resolveEnvironmentFromHostname,
   resolveFrontendOriginForCheckout,
@@ -541,5 +544,47 @@ test('checkout return URLs always resolve to shop frontend (never workers.dev) a
   assert.equal(
     builtTenant.failUrl,
     'https://sendx-bd-test.web.app/t/bdshop/checkout/return?ref=SXG-999&payment=fail'
+  );
+
+  // Reject PayVerify domain hosts as return/canonical URLs
+  assert.equal(isPayVerifyDomainHost('https://pay-verify.sadikulislam45974.workers.dev'), true);
+  assert.equal(isPayVerifyDomainHost('https://pay.example.com', 'https://pay.example.com'), true);
+  assert.equal(isPayVerifyDomainHost('https://sendxbd.web.app', 'https://pay.example.com'), false);
+  assert.equal(isForbiddenCheckoutReturnHost('https://pay-verify.example.com'), true);
+
+  const rejectPvGateway = resolveFrontendOriginForCheckout({
+    env: 'production',
+    explicitOrigin: 'https://pay.mygateway.com',
+    refererHeader: 'https://pay-verify.workers.dev/checkout',
+    canonicalUrl: 'https://pay.mygateway.com',
+    payVerifyBaseUrl: 'https://pay.mygateway.com',
+    requestHost: 'sendxbd.sadikulislam45974.workers.dev',
+  });
+  assert.equal(rejectPvGateway, DEFAULT_PRODUCTION_FRONTEND_URL);
+
+  // buildCheckoutReturnUrls never emits workers.dev even if a caller passes it by mistake
+  const forcedSafe = buildCheckoutReturnUrls({
+    frontendOrigin: 'https://sendxbd.sadikulislam45974.workers.dev',
+    reference: 'SXB-SAFE-1',
+  });
+  assert.equal(forcedSafe.failUrl, 'https://sendxbd.web.app/checkout/return?ref=SXB-SAFE-1&payment=fail');
+
+  // Unconfigured server (APP_ENV unset -> serverEnv='test') honors exact production Origin
+  assert.equal(
+    resolveCheckoutEnvironmentOverride({
+      serverEnv: 'test',
+      explicitEnvRaw: '',
+      requestOriginHeader: 'https://sendxbd.web.app',
+    }),
+    'production'
+  );
+  // Explicit APP_ENV='test' strictly wins even if Origin says production
+  assert.equal(
+    resolveCheckoutEnvironmentOverride({
+      serverEnv: 'test',
+      explicitEnvRaw: 'test',
+      requestOriginHeader: 'https://sendxbd.web.app',
+    }),
+    'test'
   );
 });

@@ -21,6 +21,7 @@ export interface SeedTestPlanDefinition {
   smsCount: number;
   priceBdt: number;
   isPopular: boolean;
+  isActive: boolean;
   sortOrder: number;
   isTestSeed: true;
   environment: 'test';
@@ -31,8 +32,10 @@ export interface SeedTestRechargePackageDefinition {
   name: string;
   smsCount: number;
   priceBdt: number;
-  badge: string;
-  active: boolean;
+  offerLabel: string | null;
+  validityLabel: string | null;
+  isPopular: boolean;
+  isActive: boolean;
   sortOrder: number;
   isTestSeed: true;
   environment: 'test';
@@ -49,6 +52,8 @@ export const PRODUCTION_HOSTNAMES: readonly string[] = Object.freeze([
 ]);
 
 export const DEFAULT_PRODUCTION_WORKER_URL = 'https://sendxbd.sadikulislam45974.workers.dev';
+export const DEFAULT_PRODUCTION_FRONTEND_URL = 'https://sendxbd.web.app';
+export const DEFAULT_TEST_FRONTEND_URL = 'https://sendx-bd-test.web.app';
 export const TEST_TITLE_PREFIX = '[TEST] ';
 export const SENDX_ENV_HEADER = 'X-SendX-Env';
 
@@ -457,6 +462,7 @@ export const TEST_SEED_PLANS: readonly SeedTestPlanDefinition[] = Object.freeze(
     smsCount: 500,
     priceBdt: 149,
     isPopular: false,
+    isActive: true,
     sortOrder: 1,
     isTestSeed: true,
     environment: 'test',
@@ -467,6 +473,7 @@ export const TEST_SEED_PLANS: readonly SeedTestPlanDefinition[] = Object.freeze(
     smsCount: 2000,
     priceBdt: 499,
     isPopular: true,
+    isActive: true,
     sortOrder: 2,
     isTestSeed: true,
     environment: 'test',
@@ -477,6 +484,7 @@ export const TEST_SEED_PLANS: readonly SeedTestPlanDefinition[] = Object.freeze(
     smsCount: 5000,
     priceBdt: 999,
     isPopular: false,
+    isActive: true,
     sortOrder: 3,
     isTestSeed: true,
     environment: 'test',
@@ -494,8 +502,10 @@ export const TEST_SEED_RECHARGE_PACKAGES: readonly SeedTestRechargePackageDefini
       name: '২৫০ SMS প্যাক [TEST]',
       smsCount: 250,
       priceBdt: 30,
-      badge: 'টেস্ট অফার',
-      active: true,
+      offerLabel: 'টেস্ট অফার',
+      validityLabel: null,
+      isPopular: false,
+      isActive: true,
       sortOrder: 1,
       isTestSeed: true,
       environment: 'test',
@@ -505,10 +515,237 @@ export const TEST_SEED_RECHARGE_PACKAGES: readonly SeedTestRechargePackageDefini
       name: '১,০০০ SMS প্যাক [TEST]',
       smsCount: 1000,
       priceBdt: 110,
-      badge: 'টেস্ট জনপ্রিয়',
-      active: true,
+      offerLabel: 'টেস্ট জনপ্রিয়',
+      validityLabel: null,
+      isPopular: true,
+      isActive: true,
       sortOrder: 2,
       isTestSeed: true,
       environment: 'test',
     },
   ]);
+
+/**
+ * Default non-secret baseline settings seeded ONLY into the isolated TEST project
+ * (`sendx-bd-test`) when those documents do not yet exist.
+ * Never touches production (`sendxbd`) and never pre-seeds `settings/bootstrap`.
+ */
+export const TEST_SEED_SETTINGS = Object.freeze({
+  public: Object.freeze({
+    contactPhone: '+880 1700-000000',
+    contactWhatsapp: '+880 1700-000000',
+    contactEmail: 'test-support@sendxbd.com',
+    contactAddress: 'ঢাকা, বাংলাদেশ (Test Environment)',
+  }),
+  branding: Object.freeze({
+    brandName: 'SendX BD',
+    logoUrl: null as string | null,
+    logoSavedAt: null as string | null,
+    accentColor: '#0E6B5C',
+    accentHover: '#0B564A',
+    accentSoft: '#EEF6F4',
+    supportPhone: '+880 1700-000000',
+    supportEmail: 'test-support@sendxbd.com',
+    minAppVersion: '',
+    latestVersion: '',
+    seoTitle: null as string | null,
+    seoDescription: null as string | null,
+    ogImageUrl: null as string | null,
+    isTestSeed: true as const,
+    environment: 'test' as const,
+  }),
+  edition: Object.freeze({
+    mode: 'provider' as const,
+    ownerUid: null as string | null,
+    updatedBy: 'test-seed',
+    isTestSeed: true as const,
+    environment: 'test' as const,
+  }),
+  simAlerts: Object.freeze({
+    thresholdHigh: 200,
+    thresholdMedium: 100,
+    thresholdLow: 50,
+    hardStopOnEmptyStock: true,
+  }),
+  paymentPublic: Object.freeze({
+    topUpRateBdt: 0.4,
+    minTopUpSms: 50,
+    payverifyConfigured: false,
+    payverifyConnected: false,
+    lastTestOk: null as boolean | null,
+    lastTestedAt: null as string | null,
+    lastTestMessageBn: null as string | null,
+    paymentMethods: Object.freeze(['bKash', 'Nagad', 'Rocket']),
+    isTestSeed: true as const,
+    environment: 'test' as const,
+  }),
+});
+
+/**
+ * Returns true if the given hostname or URL points to Cloudflare Workers (`*.workers.dev`).
+ * Buyer redirect URLs (successUrl / failUrl / cancelUrl / returnUrl) must NEVER point to a Worker.
+ */
+export function isWorkersDevHostname(hostnameOrUrl: string | null | undefined): boolean {
+  const clean = normalizeHostname(hostnameOrUrl);
+  if (!clean) return false;
+  return clean === 'workers.dev' || clean.endsWith('.workers.dev');
+}
+
+function isKnownTestHostingHost(hostname: string): boolean {
+  return (
+    hostname === 'sendx-bd-test.web.app' ||
+    hostname === 'sendx-bd-test.firebaseapp.com' ||
+    hostname.endsWith('-test.web.app') ||
+    hostname.endsWith('-test.firebaseapp.com')
+  );
+}
+
+/**
+ * Resolves the safe public frontend origin for PayVerify buyer return URLs
+ * (`successUrl`, `failUrl`, `cancelUrl`, `returnUrl`).
+ * - Strictly rejects any `*.workers.dev` origin.
+ * - Strictly blocks cross-environment origins (never sends a TEST buyer to prod or vice versa).
+ * - Only trusts explicit/header origins that match known environment hosts, local/preview hosts,
+ *   or an already-trusted canonical/custom domain host (preventing open redirects).
+ * - Always fails safe to `https://sendxbd.web.app` (prod) or `https://sendx-bd-test.web.app` (test).
+ */
+export function resolveFrontendOriginForCheckout(params: {
+  env: AppEnvironment;
+  explicitOrigin?: string | null;
+  requestOriginHeader?: string | null;
+  refererHeader?: string | null;
+  canonicalUrl?: string | null;
+  appUrl?: string | null;
+  requestHost?: string | null;
+  requestProto?: string | null;
+  extraProdHostnames?: readonly string[] | string | null;
+}): string {
+  const { env, extraProdHostnames } = params;
+  const fallbackDefault =
+    env === 'production' ? DEFAULT_PRODUCTION_FRONTEND_URL : DEFAULT_TEST_FRONTEND_URL;
+
+  const prodHosts = new Set<string>(PRODUCTION_HOSTNAMES);
+  if (typeof extraProdHostnames === 'string') {
+    for (const h of parseExtraProductionHostnames(extraProdHostnames)) prodHosts.add(h);
+  } else if (Array.isArray(extraProdHostnames)) {
+    for (const h of extraProdHostnames) {
+      const clean = normalizeHostname(h);
+      if (clean && !clean.includes('*')) prodHosts.add(clean);
+    }
+  }
+
+  // Gather server-trusted custom domain hosts (canonicalUrl / appUrl) if non-worker & env-compatible
+  const trustedCustomHosts = new Set<string>();
+  for (const trustedRaw of [params.canonicalUrl, params.appUrl]) {
+    if (!trustedRaw || typeof trustedRaw !== 'string') continue;
+    const trimmed = trustedRaw.trim();
+    if (!trimmed || trimmed === 'MY_APP_URL') continue;
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') continue;
+      const h = normalizeHostname(u.hostname);
+      if (!h || isWorkersDevHostname(h)) continue;
+      if (env === 'production' && isKnownTestHostingHost(h)) continue;
+      if (env === 'test' && prodHosts.has(h)) continue;
+      trustedCustomHosts.add(h);
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  const normalizeOriginCandidate = (
+    raw: string | null | undefined,
+    requireAllowlistedHost: boolean
+  ): string | null => {
+    if (!raw || typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === 'MY_APP_URL') return null;
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = normalizeHostname(parsed.hostname);
+    if (!host || isWorkersDevHostname(host)) return null;
+
+    if (env === 'production') {
+      if (isKnownTestHostingHost(host)) return null;
+      if (requireAllowlistedHost) {
+        const allowed =
+          prodHosts.has(host) ||
+          trustedCustomHosts.has(host) ||
+          isLocalOrPreviewHostname(host);
+        if (!allowed) return null;
+      }
+      return parsed.origin;
+    }
+
+    // Test / preview / local
+    if (prodHosts.has(host)) return null;
+    if (requireAllowlistedHost) {
+      const allowed =
+        isKnownTestHostingHost(host) ||
+        trustedCustomHosts.has(host) ||
+        isLocalOrPreviewHostname(host);
+      if (!allowed) return null;
+    }
+    return parsed.origin;
+  };
+
+  const requestHostOrigin = (() => {
+    const rawHost = (params.requestHost ?? '').trim();
+    if (!rawHost) return null;
+    const rawProto = (params.requestProto ?? '').split(',')[0].trim().toLowerCase();
+    const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+    return `${proto}://${rawHost}`;
+  })();
+
+  const candidates: Array<{ raw: string | null | undefined; requireAllowlisted: boolean }> = [
+    { raw: params.explicitOrigin, requireAllowlisted: true },
+    { raw: params.requestOriginHeader, requireAllowlisted: true },
+    { raw: params.refererHeader, requireAllowlisted: true },
+    { raw: params.canonicalUrl, requireAllowlisted: false },
+    { raw: params.appUrl, requireAllowlisted: false },
+    { raw: requestHostOrigin, requireAllowlisted: true },
+  ];
+
+  for (const item of candidates) {
+    const resolved = normalizeOriginCandidate(item.raw, item.requireAllowlisted);
+    if (resolved) return resolved;
+  }
+
+  return fallbackDefault;
+}
+
+/**
+ * Builds frontend-hosted PayVerify checkout return URLs (`/checkout/return?ref=...`).
+ * Guarantees distinct `successUrl`, `failUrl`, `cancelUrl`, and `returnUrl` pointing to
+ * the shop frontend (and tenant path `/t/:slug/checkout/return` when scoped), never `workers.dev`.
+ */
+export function buildCheckoutReturnUrls(params: {
+  frontendOrigin: string;
+  reference: string;
+  tenantSlug?: string | null;
+}): {
+  returnUrl: string;
+  successUrl: string;
+  failUrl: string;
+  cancelUrl: string;
+} {
+  const cleanOrigin = params.frontendOrigin.trim().replace(/\/+$/, '');
+  const slug = (params.tenantSlug ?? '').trim().toLowerCase();
+  const basePath = slug
+    ? `/t/${encodeURIComponent(slug)}/checkout/return`
+    : '/checkout/return';
+  const encRef = encodeURIComponent(params.reference.trim());
+  const base = `${cleanOrigin}${basePath}?ref=${encRef}`;
+  return {
+    returnUrl: `${base}&payment=return`,
+    successUrl: `${base}&payment=success`,
+    failUrl: `${base}&payment=fail`,
+    cancelUrl: `${base}&payment=cancelled`,
+  };
+}
+

@@ -6,6 +6,7 @@ import { APP_ENVIRONMENT } from './firebaseConfig';
 import {
   DEFAULT_PRODUCTION_WORKER_URL,
   resolveEnvironmentApiBaseUrls,
+  resolveFrontendOriginForCheckout,
   SENDX_ENV_HEADER,
   shouldAttachEnvHeader,
 } from '../utils/environmentRules';
@@ -144,6 +145,42 @@ export function getDefaultPayVerifyWebhookUrl(): string {
   return `${DEFAULT_PRODUCTION_WORKER_URL}/api/payments/payverify/webhook`;
 }
 
+export function getFrontendCheckoutReturnPayload(tenantSlug?: string | null): {
+  frontendOrigin: string;
+  returnBaseUrl: string;
+  successUrl: string;
+  failUrl: string;
+  cancelUrl: string;
+} {
+  let browserOrigin: string | null = null;
+  let browserHost: string | null = null;
+  let browserProto: string | null = null;
+  if (typeof window !== 'undefined' && window.location) {
+    browserOrigin = window.location.origin || null;
+    browserHost = window.location.host || null;
+    browserProto = window.location.protocol ? window.location.protocol.replace(':', '') : null;
+  }
+
+  const frontendOrigin = resolveFrontendOriginForCheckout({
+    env: APP_ENVIRONMENT,
+    explicitOrigin: browserOrigin,
+    requestHost: browserHost,
+    requestProto: browserProto,
+  });
+  const slug = (tenantSlug ?? '').trim().toLowerCase();
+  const basePath = slug
+    ? `/t/${encodeURIComponent(slug)}/checkout/return`
+    : '/checkout/return';
+  const returnBaseUrl = `${frontendOrigin}${basePath}`;
+  return {
+    frontendOrigin,
+    returnBaseUrl,
+    successUrl: `${returnBaseUrl}?payment=success`,
+    failUrl: `${returnBaseUrl}?payment=fail`,
+    cancelUrl: `${returnBaseUrl}?payment=cancelled`,
+  };
+}
+
 export function isStaticHostingWithoutApiBase(
   hostnameOverride?: string,
   baseOverride?: string
@@ -158,6 +195,16 @@ export function isStaticHostingWithoutApiBase(
     .trim()
     .toLowerCase();
   return host.endsWith('.web.app') || host.endsWith('.firebaseapp.com');
+}
+
+export function isTestStaticHostingWithoutApi(
+  hostnameOverride?: string,
+  baseOverride?: string
+): boolean {
+  return (
+    APP_ENVIRONMENT === 'test' &&
+    isStaticHostingWithoutApiBase(hostnameOverride, baseOverride)
+  );
 }
 
 export function isHtmlPayload(bodyText: string, contentType: string | null): boolean {

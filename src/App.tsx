@@ -41,6 +41,7 @@ import { SESSION_REVOKED_WINDOW_EVENT } from './utils/sessionIsolationRules';
 import {
   buildFallbackMerchantProfile,
   ensureOrBootstrapUserProfile,
+  fetchPlansOnceFromFirestore,
   fetchPortalSessionStatus,
   fetchPublicPlansApi,
   logAdminPortalAuthAttempt,
@@ -401,20 +402,29 @@ function SendXApp({
           setPlansLoading(false);
         },
         () => {
-          // Resilient fallback to /api/public/plans when Firestore direct read is unavailable
-          void fetchPublicPlansApi()
-            .then((apiPlans) => {
+          // Resilient fallback: first retry a direct Firestore read (indexless), then /api/public/plans
+          void fetchPlansOnceFromFirestore(resolvedTenantId)
+            .then((fsPlans) => {
               if (cancelled) return;
-              setPlans(apiPlans);
+              setPlans(fsPlans);
               setPlansError(null);
               setPlansLoading(false);
             })
-            .catch(() => {
-              if (cancelled) return;
-              setPlans([]);
-              setPlansError('unavailable');
-              setPlansLoading(false);
-            });
+            .catch(() =>
+              fetchPublicPlansApi()
+                .then((apiPlans) => {
+                  if (cancelled) return;
+                  setPlans(apiPlans);
+                  setPlansError(null);
+                  setPlansLoading(false);
+                })
+                .catch(() => {
+                  if (cancelled) return;
+                  setPlans([]);
+                  setPlansError('unavailable');
+                  setPlansLoading(false);
+                })
+            );
         },
         resolvedTenantId
       )
@@ -1103,11 +1113,26 @@ function SendXApp({
           plans={plans}
           plansLoading={plansLoading}
           initialReturnRef={resolved.paymentReturnRef}
+          initialReturnStatus={resolved.paymentReturnStatus}
           currentUserEmail={firebaseUser?.email ?? userProfile?.email ?? null}
           currentUserName={userProfile?.name ?? firebaseUser?.displayName ?? null}
           currentUserPhone={userProfile?.phone ?? null}
           isMerchantSignedIn={Boolean(firebaseUser && userProfile?.role === 'customer')}
+          supportPhone={publicSettings.contactPhone || branding.supportPhone || null}
+          supportEmail={publicSettings.contactEmail || branding.supportEmail || null}
           onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
+          onNavigatePlans={() => {
+            navigateTo(buildTenantPrefixedPath('/', urlTenantSlug));
+            setTimeout(() => {
+              document.getElementById('plans')?.scrollIntoView({ behavior: 'smooth' });
+            }, 80);
+          }}
+          onNavigateMerchantPlans={() =>
+            navigateTo(buildTenantPrefixedPath('/login/plans', urlTenantSlug))
+          }
+          onNavigateMerchantRecharge={() =>
+            navigateTo(buildTenantPrefixedPath('/login/recharge', urlTenantSlug))
+          }
           onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}
           onOpenLogin={() => navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug))}
           onNotifyToast={showAuthToast}

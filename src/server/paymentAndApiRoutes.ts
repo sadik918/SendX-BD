@@ -79,8 +79,11 @@ import {
 } from '../utils/checkoutSessionRules';
 import { APP_ENVIRONMENT } from '../config/firebaseConfig';
 import {
+  buildCheckoutReturnUrls,
   isEnvironmentHeaderMismatch,
   isPurchaseEnvironmentMismatch,
+  isWorkersDevHostname,
+  resolveFrontendOriginForCheckout,
   SENDX_ENV_HEADER,
 } from '../utils/environmentRules';
 import { analyzeSmsText } from '../utils/smsUtils';
@@ -94,7 +97,7 @@ import {
   getEditionModeAndOwner,
 } from './licenceAndBrandingRoutes';
 import { lookupFirebaseTokenUser } from './portalAuthRoutes';
-import { buildTenantPrefixedPath, isSessionRevokedByTimestamp } from '../utils/portalRules';
+import { isSessionRevokedByTimestamp } from '../utils/portalRules';
 import { validateMandatoryReason } from '../utils/prompt09Rules';
 import {
   buildManualOrderReference,
@@ -184,6 +187,36 @@ function resolvePublicOrigin(req: Request): string {
   const proto = (req.header('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
   const host = req.get('host') || 'localhost:3000';
   return `${proto}://${host}`;
+}
+
+export function resolveCheckoutFrontendOrigin(
+  req: Request,
+  canonicalOrigin?: string | null
+): string {
+  const body =
+    req.body && typeof req.body === 'object'
+      ? (req.body as Record<string, unknown>)
+      : {};
+  const explicitOrigin =
+    typeof body.frontendOrigin === 'string' && body.frontendOrigin.trim()
+      ? body.frontendOrigin.trim()
+      : typeof body.returnBaseUrl === 'string' && body.returnBaseUrl.trim()
+        ? body.returnBaseUrl.trim()
+        : typeof body.successUrl === 'string' && body.successUrl.trim()
+          ? body.successUrl.trim()
+          : null;
+
+  return resolveFrontendOriginForCheckout({
+    env: APP_ENVIRONMENT,
+    explicitOrigin,
+    requestOriginHeader: req.header('origin') ?? null,
+    refererHeader: req.header('referer') ?? null,
+    canonicalUrl: canonicalOrigin && !isWorkersDevHostname(canonicalOrigin) ? canonicalOrigin : null,
+    appUrl: process.env.APP_URL ?? null,
+    requestHost: req.get('host') ?? null,
+    requestProto: req.header('x-forwarded-proto') || req.protocol || null,
+    extraProdHostnames: process.env.PROD_HOSTNAMES || process.env.VITE_PROD_HOSTNAMES || null,
+  });
 }
 
 // =============================================================================
@@ -670,6 +703,9 @@ export async function createPayVerifyCheckout(params: {
   customerEmail: string;
   customerPhone?: string;
   returnUrl: string;
+  successUrl?: string;
+  failUrl?: string;
+  cancelUrl?: string;
   webhookUrl: string;
   description: string;
 }): Promise<PayVerifyCheckoutResult> {
@@ -713,6 +749,11 @@ export async function createPayVerifyCheckout(params: {
   const cleanStoreKey = mergedCfg.storeKey;
   const endpoints = buildPayVerifySessionEndpoints(urlCheck.normalized);
 
+  const resolvedReturnUrl = params.returnUrl;
+  const resolvedSuccessUrl = params.successUrl || resolvedReturnUrl;
+  const resolvedFailUrl = params.failUrl || resolvedReturnUrl;
+  const resolvedCancelUrl = params.cancelUrl || resolvedFailUrl;
+
   const requestBody: Record<string, unknown> = {
     store_id: cleanStoreId,
     storeId: cleanStoreId,
@@ -724,9 +765,14 @@ export async function createPayVerifyCheckout(params: {
     description: params.description,
     customer_name: params.customerName,
     customer_email: params.customerEmail,
-    return_url: params.returnUrl,
-    success_url: params.returnUrl,
-    cancel_url: params.returnUrl,
+    return_url: resolvedReturnUrl,
+    returnUrl: resolvedReturnUrl,
+    success_url: resolvedSuccessUrl,
+    successUrl: resolvedSuccessUrl,
+    fail_url: resolvedFailUrl,
+    failUrl: resolvedFailUrl,
+    cancel_url: resolvedCancelUrl,
+    cancelUrl: resolvedCancelUrl,
     webhook_url: params.webhookUrl,
     callback_url: params.webhookUrl,
   };
@@ -2356,7 +2402,6 @@ export function registerPaymentAndApiRoutes(params: {
       source,
       websiteId,
       websiteName,
-      returnPath,
     } = opts;
 
     const cleanIdempotencyKey =
@@ -2629,13 +2674,15 @@ export function registerPaymentAndApiRoutes(params: {
         const nextAttemptCount = reusableFailedDoc ? reusableFailedDoc.attemptCount + 1 : 1;
         const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
 
-        const origin = await resolveCanonicalBaseUrlForRequest(req, getBackendService);
+        const backendOrigin = await resolveCanonicalBaseUrlForRequest(req, getBackendService);
         const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
-        const effectiveReturnPath = slugHdr
-          ? buildTenantPrefixedPath(returnPath, slugHdr)
-          : returnPath;
-        const returnUrl = `${origin}${effectiveReturnPath}${effectiveReturnPath.includes('?') ? '&' : '?'}payment=return&ref=${encodeURIComponent(reference)}`;
-        const webhookUrl = `${origin}/api/payments/payverify/webhook${
+        const frontendOrigin = resolveCheckoutFrontendOrigin(req, backendOrigin);
+        const returnUrls = buildCheckoutReturnUrls({
+          frontendOrigin,
+          reference,
+          tenantSlug: slugHdr || null,
+        });
+        const webhookUrl = `${backendOrigin}/api/payments/payverify/webhook${
           userTenantId ? `?tenant=${encodeURIComponent(userTenantId)}` : ''
         }`;
 
@@ -2648,7 +2695,10 @@ export function registerPaymentAndApiRoutes(params: {
           customerName: String(userData.name || 'Customer'),
           customerEmail: String(userData.email || ''),
           customerPhone: typeof userData.phone === 'string' ? userData.phone : undefined,
-          returnUrl,
+          returnUrl: returnUrls.returnUrl,
+          successUrl: returnUrls.successUrl,
+          failUrl: returnUrls.failUrl,
+          cancelUrl: returnUrls.cancelUrl,
           webhookUrl,
           description,
         });
@@ -3428,8 +3478,12 @@ export function registerPaymentAndApiRoutes(params: {
         ok: true,
         reference: String(p.reference),
         status,
-        type: String(p.type),
+        type: String(p.type || 'plan'),
+        planId: p.planId ?? null,
         planName: p.planName ?? null,
+        packageId: p.packageId ?? null,
+        packageName: p.packageName ?? null,
+        source: typeof p.source === 'string' ? p.source : null,
         smsCount: Number(p.smsCount || 0),
         amountBdt: Number(p.amountBdt || 0),
         expiresAtMs,
@@ -5096,4 +5150,25 @@ export function registerPaymentAndApiRoutes(params: {
       });
     }
   });
+
+  // Safety redirect: if any legacy/external PayVerify return lands on workers.dev/checkout/return,
+  // redirect cleanly to the shop frontend /checkout/return instead of returning JSON NOT_FOUND.
+  const handleWorkerCheckoutReturnRedirect = (
+    req: Request,
+    res: Response,
+    next: () => void
+  ) => {
+    const host = req.get('host') || '';
+    if (!isWorkersDevHostname(host)) {
+      next();
+      return;
+    }
+    const frontendOrigin = resolveCheckoutFrontendOrigin(req, null);
+    const qsIndex = req.originalUrl.indexOf('?');
+    const qs = qsIndex >= 0 ? req.originalUrl.slice(qsIndex) : '';
+    const targetPath = req.path || '/checkout/return';
+    res.redirect(302, `${frontendOrigin}${targetPath}${qs}`);
+  };
+  app.get('/checkout/return', handleWorkerCheckoutReturnRedirect);
+  app.get('/t/:slug/checkout/return', handleWorkerCheckoutReturnRedirect);
 }

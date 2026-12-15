@@ -12,6 +12,7 @@ import {
   getActiveUiLanguage,
   getFriendlyApiErrorMessage,
   isLikelyRawParseOrNetworkError,
+  isTestStaticHostingWithoutApi,
 } from '../config/apiConfig';
 import { merchantAuth } from '../lib/firebase';
 import { syncAccountProvidersApi } from '../services/featureService';
@@ -339,15 +340,19 @@ export function MerchantAuthPage({
 
     setSubmitting(true);
 
+    const skipApiPrecheck = isTestStaticHostingWithoutApi();
+
     try {
       if (effectiveMode === 'reset') {
         await withAuthTimeout(
           (async () => {
-            await botCheckApi({
-              website: honeypot,
-              formLoadedAtMs: formLoadedAtRef.current,
-              language,
-            });
+            if (!skipApiPrecheck) {
+              await botCheckApi({
+                website: honeypot,
+                formLoadedAtMs: formLoadedAtRef.current,
+                language,
+              });
+            }
             await sendPortalPasswordResetEmail(trimmedEmail, 'merchant');
           })(),
           AUTH_FLOW_TIMEOUT_MS,
@@ -364,11 +369,13 @@ export function MerchantAuthPage({
         onBeginAuthIntent?.('register');
         await withAuthTimeout(
           (async () => {
-            await botCheckApi({
-              website: honeypot,
-              formLoadedAtMs: formLoadedAtRef.current,
-              language,
-            });
+            if (!skipApiPrecheck) {
+              await botCheckApi({
+                website: honeypot,
+                formLoadedAtMs: formLoadedAtRef.current,
+                language,
+              });
+            }
             const phoneCheck = validateOptionalBdPhone(phone);
             await registerAccount(name, trimmedEmail, password, phoneCheck.normalized);
           })(),
@@ -380,25 +387,29 @@ export function MerchantAuthPage({
         onBeginAuthIntent?.('login');
         await withAuthTimeout(
           (async () => {
-            await loginPrecheckApi({
-              email: trimmedEmail,
-              website: honeypot,
-              formLoadedAtMs: formLoadedAtRef.current,
-              language,
-            });
+            if (!skipApiPrecheck) {
+              await loginPrecheckApi({
+                email: trimmedEmail,
+                website: honeypot,
+                formLoadedAtMs: formLoadedAtRef.current,
+                language,
+              });
+            }
             try {
               await loginOnlyCredentials(trimmedEmail, password, 'merchant');
             } catch (loginErr) {
-              const rec = await recordLoginFailureApi({
-                email: trimmedEmail,
-                portal: 'merchant',
-              });
-              if (rec.locked && (rec.message || rec.messageEn)) {
-                const lockedMsg =
-                  language === 'en'
-                    ? rec.messageEn || rec.message || mapPortalAuthError(loginErr, language)
-                    : rec.message || rec.messageEn || mapPortalAuthError(loginErr, language);
-                throw new Error(lockedMsg);
+              if (!skipApiPrecheck) {
+                const rec = await recordLoginFailureApi({
+                  email: trimmedEmail,
+                  portal: 'merchant',
+                });
+                if (rec.locked && (rec.message || rec.messageEn)) {
+                  const lockedMsg =
+                    language === 'en'
+                      ? rec.messageEn || rec.message || mapPortalAuthError(loginErr, language)
+                      : rec.message || rec.messageEn || mapPortalAuthError(loginErr, language);
+                  throw new Error(lockedMsg);
+                }
               }
               throw loginErr;
             }

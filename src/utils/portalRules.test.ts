@@ -117,6 +117,22 @@ test('portal route resolver cleanly separates public, /login merchant, /admin, a
   assert.equal(checkoutReturnOnly.portal, 'checkout');
   assert.equal(checkoutReturnOnly.checkoutPlanId, null);
   assert.equal(checkoutReturnOnly.paymentReturnRef, 'SXG-RET-99');
+  assert.equal(checkoutReturnOnly.paymentReturnStatus, null);
+
+  const checkoutFail = resolvePortalFromLocation('/checkout/return', '?ref=SXB-FAIL-1&payment=fail');
+  assert.equal(checkoutFail.portal, 'checkout');
+  assert.equal(checkoutFail.paymentReturnRef, 'SXB-FAIL-1');
+  assert.equal(checkoutFail.paymentReturnStatus, 'fail');
+
+  const checkoutCancelled = resolvePortalFromLocation('/checkout/return', '?ref=SXB-CANC-1&status=cancelled');
+  assert.equal(checkoutCancelled.portal, 'checkout');
+  assert.equal(checkoutCancelled.paymentReturnRef, 'SXB-CANC-1');
+  assert.equal(checkoutCancelled.paymentReturnStatus, 'cancelled');
+
+  const checkoutSuccess = resolvePortalFromLocation('/checkout/return', '?order_id=SXB-OK-1&payment=success');
+  assert.equal(checkoutSuccess.portal, 'checkout');
+  assert.equal(checkoutSuccess.paymentReturnRef, 'SXB-OK-1');
+  assert.equal(checkoutSuccess.paymentReturnStatus, 'success');
 
   const claimRoute = resolvePortalFromLocation('/claim');
   assert.equal(claimRoute.portal, 'claim');

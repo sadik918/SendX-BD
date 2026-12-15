@@ -7,11 +7,13 @@ import {
   CheckCircle2,
   Clock,
   ExternalLink,
+  Headphones,
   Loader2,
   Lock,
   RefreshCw,
   ShieldCheck,
   ShoppingBag,
+  XCircle,
 } from 'lucide-react';
 import {
   claimPublicPlanCheckoutApi,
@@ -23,6 +25,7 @@ import { loginAccount, registerAccount } from '../services/firestoreService';
 import type { PlanRecord } from '../types/models';
 import { validateGuestCheckoutInput } from '../utils/checkoutRecoveryRules';
 import { formatBdtAmount } from '../utils/paymentClientUtils';
+import { isValidPublicContactValue } from '../utils/portalRules';
 import { formatNumber } from '../utils/smsUtils';
 import { BrandWordmark } from './BrandWordmark';
 import { mapPortalAuthError } from './MerchantAuthPage';
@@ -36,11 +39,17 @@ export interface PublicPlanCheckoutPageProps {
   plans: PlanRecord[];
   plansLoading: boolean;
   initialReturnRef?: string | null;
+  initialReturnStatus?: 'success' | 'fail' | 'cancelled' | null;
   currentUserEmail?: string | null;
   currentUserName?: string | null;
   currentUserPhone?: string | null;
   isMerchantSignedIn?: boolean;
+  supportPhone?: string | null;
+  supportEmail?: string | null;
   onNavigateHome: () => void;
+  onNavigatePlans?: () => void;
+  onNavigateMerchantPlans?: () => void;
+  onNavigateMerchantRecharge?: () => void;
   onNavigateClaim: () => void;
   onOpenLogin: () => void;
   onNotifyToast?: (kind: 'success' | 'error', message: string) => void;
@@ -49,7 +58,8 @@ export interface PublicPlanCheckoutPageProps {
 
 export const GUEST_CHECKOUT_SESSION_KEY = 'sendx_guest_plan_checkout_v1';
 const POLL_INTERVAL_MS = 5_000;
-const POLL_MAX_DURATION_MS = 3 * 60 * 1_000;
+const POLL_MAX_DURATION_MS = 90 * 1_000;
+const POLL_MAX_SECONDS = 90;
 
 interface StoredGuestCheckoutSession {
   reference: string;
@@ -114,11 +124,17 @@ export function PublicPlanCheckoutPage({
   plans,
   plansLoading,
   initialReturnRef = null,
+  initialReturnStatus = null,
   currentUserEmail = null,
   currentUserName = null,
   currentUserPhone = null,
   isMerchantSignedIn = false,
+  supportPhone = null,
+  supportEmail = null,
   onNavigateHome,
+  onNavigatePlans,
+  onNavigateMerchantPlans,
+  onNavigateMerchantRecharge,
   onNavigateClaim,
   onOpenLogin,
   onNotifyToast,
@@ -127,7 +143,13 @@ export function PublicPlanCheckoutPage({
   const { language, tr } = usePreferences();
 
   const initialSession = useMemo(() => readStoredCheckoutSession(), []);
-  const isReturnRoute = Boolean(initialReturnRef) || planId === null || planId.toLowerCase() === 'return';
+  const isReturnRoute =
+    Boolean(initialReturnRef) ||
+    Boolean(initialReturnStatus) ||
+    planId === null ||
+    planId.toLowerCase() === 'return';
+  const isCancelledReturnHint =
+    initialReturnStatus === 'fail' || initialReturnStatus === 'cancelled';
 
   const effectivePlanId = useMemo(() => {
     if (planId && planId.toLowerCase() !== 'return') return planId;
@@ -168,10 +190,11 @@ export function PublicPlanCheckoutPage({
   });
 
   const [viewMode, setViewMode] = useState<CheckoutViewMode>(() => {
-    if (initialReturnRef) return 'return_poll';
+    if (initialReturnRef || isCancelledReturnHint) return 'return_poll';
     if (isReturnRoute && initialSession) return 'return_poll';
     return 'form';
   });
+  const [manualOverrideCancel, setManualOverrideCancel] = useState(false);
 
   // Step 1: Buyer Info form state (NO password field on checkout form)
   const [buyerName, setBuyerName] = useState(() => currentUserName || '');
@@ -205,32 +228,37 @@ export function PublicPlanCheckoutPage({
     if (!buyerEmail && currentUserEmail) setBuyerEmail(currentUserEmail);
   }, [viewMode, buyerName, buyerPhone, buyerEmail, currentUserName, currentUserPhone, currentUserEmail]);
 
-  // Sync URL return ref changes (e.g. client-side navigation back to ?reference=...)
+  // Sync URL return ref/status changes (e.g. client-side navigation back to /checkout/return?ref=...&payment=...)
   useEffect(() => {
-    if (!initialReturnRef || lastLoadedRef.current === initialReturnRef) return;
-    lastLoadedRef.current = initialReturnRef;
-    const saved = readStoredCheckoutSession();
-    if (saved && saved.reference === initialReturnRef) {
-      setActiveOrder(saved);
-    } else {
-      setActiveOrder({
-        reference: initialReturnRef,
-        claimToken: '',
-        planId: effectivePlanId || '',
-        buyerName: '',
-        buyerPhone: '',
-        buyerEmail: '',
-        amountBdt: 0,
-        smsCount: 0,
-        planName: '',
-      });
+    const syncKey = `${initialReturnRef || ''}:${initialReturnStatus || ''}`;
+    if ((!initialReturnRef && !isCancelledReturnHint) || lastLoadedRef.current === syncKey) return;
+    lastLoadedRef.current = syncKey;
+    setManualOverrideCancel(false);
+    if (initialReturnRef) {
+      const saved = readStoredCheckoutSession();
+      if (saved && saved.reference === initialReturnRef) {
+        setActiveOrder(saved);
+      } else {
+        setActiveOrder({
+          reference: initialReturnRef,
+          claimToken: '',
+          planId: effectivePlanId || '',
+          buyerName: '',
+          buyerPhone: '',
+          buyerEmail: '',
+          amountBdt: 0,
+          smsCount: 0,
+          planName: '',
+        });
+      }
     }
     setStatusOrder('payment_pending');
     setStatusData(null);
     setPollTimedOut(false);
+    setPollElapsedSec(0);
     setPollStartMs(Date.now());
     setViewMode('return_poll');
-  }, [initialReturnRef, effectivePlanId]);
+  }, [initialReturnRef, initialReturnStatus, isCancelledReturnHint, effectivePlanId]);
 
   const resumableSavedOrder = useMemo(() => {
     if (viewMode !== 'form' || !initialSession || !effectivePlanId) return null;
@@ -296,7 +324,16 @@ export function PublicPlanCheckoutPage({
     [activeReference, activeOrder, effectivePlanId]
   );
 
-  // Poll GET /api/public/plan-checkout/status?reference=... every 5s up to 3 minutes
+  const showCancelledResult =
+    isCancelledReturnHint &&
+    !manualOverrideCancel &&
+    statusOrder !== 'paid' &&
+    statusOrder !== 'paid_unclaimed' &&
+    statusOrder !== 'expired' &&
+    statusOrder !== 'amount_mismatch' &&
+    statusOrder !== 'refunded';
+
+  // Poll purchase status every 5s up to 90 seconds (or 1 quick verification if fail/cancelled hint is present)
   useEffect(() => {
     if (viewMode !== 'return_poll' || !activeReference) return;
 
@@ -304,13 +341,22 @@ export function PublicPlanCheckoutPage({
       statusOrder === 'paid_unclaimed' ||
       statusOrder === 'paid' ||
       statusOrder === 'expired' ||
+      statusOrder === 'failed' ||
+      statusOrder === 'cancelled' ||
       statusOrder === 'amount_mismatch' ||
       statusOrder === 'refunded';
 
     if (isTerminal) return;
 
+    if (showCancelledResult) {
+      // Single quiet status check in case payment was actually finalized before cancel click
+      void checkCheckoutStatus(true);
+      return;
+    }
+
     const elapsedMs = Date.now() - pollStartMs;
     if (elapsedMs >= POLL_MAX_DURATION_MS) {
+      setPollElapsedSec(POLL_MAX_SECONDS);
       setPollTimedOut(true);
       return;
     }
@@ -320,8 +366,9 @@ export function PublicPlanCheckoutPage({
 
     const pollTimer = setInterval(() => {
       const nowElapsed = Date.now() - pollStartMs;
-      setPollElapsedSec(Math.min(180, Math.floor(nowElapsed / 1000)));
+      setPollElapsedSec(Math.min(POLL_MAX_SECONDS, Math.floor(nowElapsed / 1000)));
       if (nowElapsed >= POLL_MAX_DURATION_MS) {
+        setPollElapsedSec(POLL_MAX_SECONDS);
         setPollTimedOut(true);
         clearInterval(pollTimer);
         return;
@@ -331,14 +378,14 @@ export function PublicPlanCheckoutPage({
 
     const tickTimer = setInterval(() => {
       const nowElapsed = Date.now() - pollStartMs;
-      setPollElapsedSec(Math.min(180, Math.floor(nowElapsed / 1000)));
+      setPollElapsedSec(Math.min(POLL_MAX_SECONDS, Math.floor(nowElapsed / 1000)));
     }, 1_000);
 
     return () => {
       clearInterval(pollTimer);
       clearInterval(tickTimer);
     };
-  }, [viewMode, activeReference, statusOrder, pollStartMs, checkCheckoutStatus]);
+  }, [viewMode, activeReference, statusOrder, pollStartMs, showCancelledResult, checkCheckoutStatus]);
 
   const inFlightCheckoutRef = useRef(false);
   const [failedSessionRetry, setFailedSessionRetry] = useState(false);
@@ -443,6 +490,13 @@ export function PublicPlanCheckoutPage({
     }
   };
 
+  const resolvedPurchaseType: 'plan' | 'topup' | 'package' =
+    statusData?.type === 'topup'
+      ? 'topup'
+      : statusData?.type === 'package'
+        ? 'package'
+        : 'plan';
+
   const handleRestartCheckout = () => {
     clearStoredCheckoutSession();
     setActiveOrder(null);
@@ -450,13 +504,39 @@ export function PublicPlanCheckoutPage({
     setStatusOrder('payment_pending');
     setErrorMsg(null);
     setPollTimedOut(false);
+    setManualOverrideCancel(false);
     setPassword('');
     setConfirmPassword('');
     setViewMode('form');
   };
 
+  const handleBackToPlansOrCheckout = () => {
+    clearStoredCheckoutSession();
+    if (isMerchantSignedIn) {
+      if (resolvedPurchaseType === 'topup' || resolvedPurchaseType === 'package') {
+        if (onNavigateMerchantRecharge) {
+          onNavigateMerchantRecharge();
+          return;
+        }
+      } else if (onNavigateMerchantPlans) {
+        onNavigateMerchantPlans();
+        return;
+      }
+    }
+    if (selectedPlan && !isReturnRoute) {
+      handleRestartCheckout();
+      return;
+    }
+    if (onNavigatePlans) {
+      onNavigatePlans();
+      return;
+    }
+    onNavigateHome();
+  };
+
   const handleRetryPolling = () => {
     setErrorMsg(null);
+    setManualOverrideCancel(true);
     setPollTimedOut(false);
     setPollElapsedSec(0);
     setPollStartMs(Date.now());
@@ -555,11 +635,22 @@ export function PublicPlanCheckoutPage({
   };
 
   const activePlanName =
-    statusData?.planName || activeOrder?.planName || selectedPlan?.name || effectivePlanId || 'SMS প্ল্যান';
+    statusData?.packageName ||
+    statusData?.planName ||
+    activeOrder?.planName ||
+    selectedPlan?.name ||
+    (resolvedPurchaseType === 'topup'
+      ? 'কাস্টম SMS রিচার্জ'
+      : resolvedPurchaseType === 'package'
+        ? 'SMS প্যাকেজ'
+        : effectivePlanId || 'SMS প্ল্যান');
   const activeSmsCount =
     statusData?.smsCount || activeOrder?.smsCount || selectedPlan?.smsCount || 0;
   const activePriceBdt =
     statusData?.amountBdt || activeOrder?.amountBdt || selectedPlan?.priceBdt || 0;
+
+  const validSupportPhone = isValidPublicContactValue(supportPhone) ? supportPhone!.trim() : null;
+  const validSupportEmail = isValidPublicContactValue(supportEmail) ? supportEmail!.trim() : null;
 
   return (
     <div className="min-h-screen page-canvas-warm bg-[#FAF6F0] text-[#1A2E2A] dark:!bg-[#0B1F1C] dark:!text-[#F4F7F5] flex flex-col">
@@ -588,11 +679,11 @@ export function PublicPlanCheckoutPage({
       </header>
 
       <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-7 sm:py-11 space-y-6">
-        {plansLoading && !activeOrder && !selectedPlan ? (
+        {plansLoading && !activeOrder && !selectedPlan && !isCancelledReturnHint && !initialReturnRef ? (
           <div className="card-surface p-8 text-center text-sm text-[#5C6B66] dark:!text-[#B9CFC8]">
             প্ল্যানের তথ্য লোড হচ্ছে...
           </div>
-        ) : !selectedPlan && !activeOrder && !initialReturnRef ? (
+        ) : !selectedPlan && !activeOrder && !initialReturnRef && !isCancelledReturnHint ? (
           <div className="card-surface p-8 text-center space-y-4">
             <h1 className="text-xl font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
               {isReturnRoute ? 'সক্রিয় অর্ডার পাওয়া যায়নি' : 'প্ল্যানটি পাওয়া যায়নি'}
@@ -651,11 +742,19 @@ export function PublicPlanCheckoutPage({
                 <ul className="space-y-2 text-xs sm:text-sm text-[#3B4B46] dark:!text-[#D2E2DD]">
                   <li className="flex items-center gap-2">
                     <Check className="w-4 h-4 text-[#0E6B5C] dark:!text-[#2FBF9B] shrink-0" />
-                    <span>আগে অ্যাকাউন্ট খোলা ছাড়া সরাসরি পেমেন্ট</span>
+                    <span>
+                      {resolvedPurchaseType === 'topup' || resolvedPurchaseType === 'package'
+                        ? 'নিরাপদ PayVerify অনলাইন পেমেন্ট'
+                        : 'আগে অ্যাকাউন্ট খোলা ছাড়া সরাসরি পেমেন্ট'}
+                    </span>
                   </li>
                   <li className="flex items-center gap-2">
                     <Check className="w-4 h-4 text-[#0E6B5C] dark:!text-[#2FBF9B] shrink-0" />
-                    <span>পেমেন্ট নিশ্চিত হলেই সাথে সাথে প্ল্যান সক্রিয়</span>
+                    <span>
+                      {resolvedPurchaseType === 'topup' || resolvedPurchaseType === 'package'
+                        ? 'পেমেন্ট নিশ্চিত হলেই সাথে সাথে SMS ক্রেডিট যুক্ত'
+                        : 'পেমেন্ট নিশ্চিত হলেই সাথে সাথে প্ল্যান সক্রিয়'}
+                    </span>
                   </li>
                 </ul>
 
@@ -900,18 +999,81 @@ export function PublicPlanCheckoutPage({
               {/* VIEW 3: PayVerify Return / Status Polling + Verified Account Creation */}
               {viewMode === 'return_poll' && (
                 <div className="space-y-4" data-testid="guest-checkout-return-poll">
+                  {/* State: cancelled / failed return from PayVerify */}
+                  {(showCancelledResult || statusOrder === 'failed' || statusOrder === 'cancelled') && (
+                    <div className="card-surface overflow-hidden" data-testid="checkout-return-cancelled">
+                      <div className="px-6 py-4 bg-[#FCEAEA] dark:!bg-[#3D1F1F] border-b border-[#F2BDBD] dark:!border-[#863838] flex items-center gap-2.5">
+                        <XCircle className="w-5 h-5 text-[#9B1C1C] dark:!text-[#FCA5A5] shrink-0" />
+                        <h1 className="text-lg font-bold text-[#9B1C1C] dark:!text-[#FCA5A5]">
+                          পেমেন্ট বাতিল হয়েছে
+                        </h1>
+                      </div>
+                      <div className="p-6 space-y-4">
+                        <p className="text-sm text-[#3B4B46] dark:!text-[#D2E2DD]">
+                          PayVerify পেমেন্ট প্রক্রিয়াটি বাতিল হয়েছে বা সম্পন্ন হয়নি। আপনার অ্যাকাউন্ট থেকে কোনো চার্জ হয়ে থাকলে পুনরায় যাচাই করুন অথবা আবার চেষ্টা করুন।
+                        </p>
+                        {activeReference && (
+                          <div className="rounded-xl bg-[#FAF6F0] dark:!bg-[#0E2723] border border-[#E6DDD0] dark:!border-[#24544B] px-4 py-2.5 text-xs text-[#5C6B66] dark:!text-[#B9CFC8] flex items-center justify-between gap-2">
+                            <span>অর্ডার রেফারেন্স</span>
+                            <span className="font-mono font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
+                              {activeReference}
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex flex-wrap items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={handleBackToPlansOrCheckout}
+                            data-testid="checkout-cancelled-retry-btn"
+                            className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
+                          >
+                            <RefreshCw className="w-4 h-4" />
+                            আবার চেষ্টা করুন
+                          </button>
+                          {activeReference && (
+                            <button
+                              type="button"
+                              onClick={handleRetryPolling}
+                              disabled={statusChecking}
+                              className="btn-secondary-teal min-h-[44px] px-4 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                            >
+                              <RefreshCw className={`w-4 h-4 ${statusChecking ? 'animate-spin' : ''}`} />
+                              আবার যাচাই করুন
+                            </button>
+                          )}
+                        </div>
+                        <div className="pt-3 border-t border-[#EFE7DB] dark:!border-[#24544B] flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <button
+                            type="button"
+                            onClick={onNavigateClaim}
+                            className="font-semibold brand-text dark:!text-[#2FBF9B] hover:underline cursor-pointer"
+                          >
+                            টাকা কেটে গেলে অর্ডার পুনরুদ্ধার করুন →
+                          </button>
+                          <button
+                            type="button"
+                            onClick={onNavigateHome}
+                            className="font-semibold text-[#5C6B66] dark:!text-[#B9CFC8] hover:underline cursor-pointer"
+                          >
+                            হোমে ফিরুন
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* State: payment_pending */}
-                  {statusOrder === 'payment_pending' && (
-                    <div className="card-surface overflow-hidden">
+                  {!showCancelledResult && statusOrder === 'payment_pending' && (
+                    <div className="card-surface overflow-hidden" data-testid="checkout-return-pending">
                       <div className="card-header-marigold px-6 py-4 flex items-center justify-between gap-3">
                         <div className="flex items-center gap-2.5">
-                          <RefreshCw
-                            className={`w-5 h-5 text-[#8A5600] dark:!text-[#F6C453] ${
-                              !pollTimedOut ? 'animate-spin' : ''
-                            }`}
-                          />
+                          {!pollTimedOut ? (
+                            <Loader2 className="w-5 h-5 text-[#0E6B5C] dark:!text-[#2FBF9B] animate-spin shrink-0" />
+                          ) : (
+                            <Clock className="w-5 h-5 text-[#8A5600] dark:!text-[#F6C453] shrink-0" />
+                          )}
                           <h1 className="text-lg font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
-                            {pollTimedOut ? 'পেমেন্ট নিশ্চিতকরণ অপেক্ষমাণ' : 'যাচাই চলছে…'}
+                            {pollTimedOut ? 'পেমেন্ট এখনো যাচাই হয়নি' : 'পেমেন্ট যাচাই করা হচ্ছে…'}
                           </h1>
                         </div>
                         <span className="status-pill-warning tabular-nums">
@@ -924,9 +1086,36 @@ export function PublicPlanCheckoutPage({
                       <div className="p-6 space-y-4">
                         <p className="text-sm text-[#3B4B46] dark:!text-[#D2E2DD]">
                           {pollTimedOut
-                            ? '৩ মিনিটেও PayVerify থেকে নিশ্চিতকরণ আসেনি। পেমেন্ট সম্পন্ন হয়ে থাকলে নিচের বাটনে চাপ দিয়ে আবার যাচাই করুন।'
+                            ? '৯০ সেকেন্ডেও PayVerify থেকে স্বয়ংক্রিয় নিশ্চিতকরণ আসেনি। পেমেন্ট সম্পন্ন হয়ে থাকলে নিচের বাটনে চাপ দিয়ে আবার যাচাই করুন অথবা সাপোর্টে যোগাযোগ করুন।'
                             : 'PayVerify থেকে পেমেন্ট নিশ্চিতকরণ অপেক্ষা করা হচ্ছে। প্রতি ৫ সেকেন্ডে স্বয়ংক্রিয়ভাবে যাচাই হচ্ছে।'}
                         </p>
+
+                        {pollTimedOut && (
+                          <div
+                            data-testid="checkout-return-support-note"
+                            className="rounded-xl bg-[#FEF5E3] dark:!bg-[#362B14] border border-[#ECCB82] dark:!border-[#7C5C1E] p-4 space-y-2 text-xs sm:text-sm text-[#7A4B00] dark:!text-[#FCD34D]"
+                          >
+                            <div className="flex items-center gap-2 font-bold">
+                              <Headphones className="w-4 h-4 shrink-0" />
+                              <span>সাপোর্ট নোট</span>
+                            </div>
+                            <p>
+                              টাকা কেটে নেওয়া হয়ে থাকলে আপনার অর্ডার রেফারেন্স{' '}
+                              {activeReference ? (
+                                <span className="font-mono font-bold underline">{activeReference}</span>
+                              ) : (
+                                'সহ'
+                              )}{' '}
+                              সাপোর্টে যোগাযোগ করুন।
+                            </p>
+                            {(validSupportPhone || validSupportEmail) && (
+                              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs font-semibold pt-0.5">
+                                {validSupportPhone && <span>ফোন: {validSupportPhone}</span>}
+                                {validSupportEmail && <span>ইমেইল: {validSupportEmail}</span>}
+                              </div>
+                            )}
+                          </div>
+                        )}
 
                         <div className="flex flex-wrap items-center gap-3">
                           <button
@@ -943,6 +1132,16 @@ export function PublicPlanCheckoutPage({
                                 ? 'যাচাই হচ্ছে...'
                                 : 'এখনই যাচাই করুন'}
                           </button>
+
+                          {pollTimedOut && (
+                            <button
+                              type="button"
+                              onClick={handleBackToPlansOrCheckout}
+                              className="btn-secondary-teal min-h-[44px] px-4 py-2.5 rounded-xl text-sm font-semibold cursor-pointer"
+                            >
+                              আবার চেষ্টা করুন
+                            </button>
+                          )}
 
                           {activeOrder?.checkoutUrl && (
                             <a
@@ -965,7 +1164,7 @@ export function PublicPlanCheckoutPage({
                           </button>
                           <button
                             type="button"
-                            onClick={handleRestartCheckout}
+                            onClick={handleBackToPlansOrCheckout}
                             className="font-semibold text-[#5C6B66] dark:!text-[#B9CFC8] hover:underline cursor-pointer"
                           >
                             নতুন অর্ডার করুন
@@ -1133,18 +1332,35 @@ export function PublicPlanCheckoutPage({
                     </div>
                   )}
 
-                  {/* State: paid (already claimed/active) */}
+                  {/* State: paid (credited & active) */}
                   {statusOrder === 'paid' && (
-                    <div className="card-surface overflow-hidden">
+                    <div className="card-surface overflow-hidden" data-testid="checkout-return-paid">
                       <div className="card-header-teal px-6 py-4 flex items-center gap-2.5">
                         <CheckCircle2 className="w-5 h-5 text-[#0E6B5C] dark:!text-[#2FBF9B]" />
                         <h1 className="text-lg font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
-                          এই পেমেন্টটি ইতিমধ্যেই সক্রিয় হয়েছে
+                          পেমেন্ট সফল
                         </h1>
                       </div>
                       <div className="p-6 space-y-4">
+                        <div className="rounded-xl bg-[#EAF6F3] dark:!bg-[#153D31] border border-[#B8E3CD] dark:!border-[#2A7861] p-4 space-y-1.5">
+                          <div className="text-sm font-bold text-[#0B564A] dark:!text-[#5EE6B4]">
+                            {activePlanName}
+                          </div>
+                          {activeSmsCount > 0 && (
+                            <div className="text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] tabular-nums">
+                              +{formatNumber(activeSmsCount)} SMS ক্রেডিট অ্যাকাউন্টে যুক্ত হয়েছে
+                            </div>
+                          )}
+                          {activePriceBdt > 0 && (
+                            <div className="text-xs text-[#3B4B46] dark:!text-[#D2E2DD] tabular-nums">
+                              পরিশোধিত পরিমাণ: ৳{formatBdtAmount(activePriceBdt)}
+                            </div>
+                          )}
+                        </div>
                         <p className="text-sm text-[#3B4B46] dark:!text-[#D2E2DD]">
-                          আপনার প্ল্যান ও SMS ব্যালেন্স অ্যাকাউন্টে যুক্ত রয়েছে। ড্যাশবোর্ডে প্রবেশ করে ব্যবহার শুরু করুন।
+                          {resolvedPurchaseType === 'topup' || resolvedPurchaseType === 'package'
+                            ? 'আপনার SMS ব্যালেন্স অ্যাকাউন্টে যুক্ত রয়েছে। ড্যাশবোর্ডে প্রবেশ করে ব্যবহার শুরু করুন।'
+                            : 'আপনার প্ল্যান ও SMS ব্যালেন্স অ্যাকাউন্টে যুক্ত রয়েছে। ড্যাশবোর্ডে প্রবেশ করে ব্যবহার শুরু করুন।'}
                         </p>
                         <button
                           type="button"
@@ -1152,9 +1368,13 @@ export function PublicPlanCheckoutPage({
                             clearStoredCheckoutSession();
                             onOpenLogin();
                           }}
-                          className="min-h-[46px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer"
+                          data-testid="checkout-paid-dashboard-btn"
+                          className="min-h-[46px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
                         >
-                          ড্যাশবোর্ডে লগইন করুন
+                          <span>
+                            {isMerchantSignedIn ? 'ড্যাশবোর্ডে যান' : 'ড্যাশবোর্ডে লগইন করুন'}
+                          </span>
+                          <ArrowRight className="w-4 h-4" />
                         </button>
                       </div>
                     </div>
@@ -1164,12 +1384,12 @@ export function PublicPlanCheckoutPage({
                   {(statusOrder === 'expired' ||
                     statusOrder === 'amount_mismatch' ||
                     statusOrder === 'refunded') && (
-                    <div className="card-surface overflow-hidden">
+                    <div className="card-surface overflow-hidden" data-testid="checkout-return-expired">
                       <div className="px-6 py-4 bg-[#FCEAEA] dark:!bg-[#3D1F1F] border-b border-[#F2BDBD] dark:!border-[#863838] flex items-center gap-2.5">
                         <AlertTriangle className="w-5 h-5 text-[#9B1C1C] dark:!text-[#FCA5A5] shrink-0" />
                         <h1 className="text-lg font-bold text-[#9B1C1C] dark:!text-[#FCA5A5]">
                           {statusOrder === 'expired'
-                            ? 'অর্ডারের সময়সীমা শেষ হয়েছে'
+                            ? 'সময় শেষ হয়ে গেছে'
                             : statusOrder === 'amount_mismatch'
                               ? 'পেমেন্টের পরিমাণ মেলেনি'
                               : 'পেমেন্টটি রিফান্ড করা হয়েছে'}
@@ -1178,7 +1398,7 @@ export function PublicPlanCheckoutPage({
                       <div className="p-6 space-y-4">
                         <p className="text-sm text-[#3B4B46] dark:!text-[#D2E2DD]">
                           {statusOrder === 'expired'
-                            ? 'নির্ধারিত সময়ের মধ্যে পেমেন্ট সম্পন্ন না হওয়ায় অর্ডারটি বাতিল হয়েছে এবং কোনো প্ল্যান চালু হয়নি।'
+                            ? 'নির্ধারিত সময়ের মধ্যে পেমেন্ট সম্পন্ন না হওয়ায় অর্ডারটি মেয়াদোত্তীর্ণ হয়েছে এবং কোনো প্ল্যান বা ব্যালেন্স চালু হয়নি।'
                             : statusOrder === 'amount_mismatch'
                               ? 'পরিশোধিত টাকার পরিমাণ নির্বাচিত প্ল্যানের মূল্যের সাথে মেলেনি — তাই কোনো প্ল্যান সক্রিয় হয়নি। সহায়তার জন্য সাপোর্টে যোগাযোগ করুন।'
                               : 'এই পেমেন্টটি রিফান্ড করা হয়েছে — এটি থেকে কোনো প্ল্যান সক্রিয় হবে না।'}
@@ -1186,10 +1406,11 @@ export function PublicPlanCheckoutPage({
                         <div className="flex flex-wrap items-center gap-3">
                           <button
                             type="button"
-                            onClick={handleRestartCheckout}
-                            className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer"
+                            onClick={handleBackToPlansOrCheckout}
+                            className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
                           >
-                            নতুন অর্ডার করুন
+                            <RefreshCw className="w-4 h-4" />
+                            আবার চেষ্টা করুন
                           </button>
                           <button
                             type="button"

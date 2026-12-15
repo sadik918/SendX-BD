@@ -9,7 +9,7 @@ import {
   updatePassword,
   verifyBeforeUpdateEmail,
 } from 'firebase/auth';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
 import QRCode from 'qrcode';
 import {
   getActiveAuthPortal,
@@ -37,11 +37,18 @@ import type {
 } from '../types/models';
 import {
   DEFAULT_MAINTENANCE_SETTINGS,
+  DEFAULT_SECURITY_SETTINGS,
   normalizePublicStatusPayload,
+  sanitizeSecuritySettings,
   type BackupCollectionName,
   type RestoreCollectionPreview,
 } from '../utils/prompt11Rules';
-import { apiFetch, getActiveUiLanguage } from '../config/apiConfig';
+import {
+  apiFetch,
+  ApiUnavailableError,
+  getActiveUiLanguage,
+  isTestStaticHostingWithoutApi,
+} from '../config/apiConfig';
 import { getTenantRequestHeaders } from './prompt13Service';
 
 export class LoginLockoutError extends Error {
@@ -935,45 +942,91 @@ export async function fetchAdminSecuritySettingsApi(): Promise<{
   twoFaUserIds: string[];
   staffList: Array<{ uid: string; name: string; maskedEmail: string; totpEnabled: boolean }>;
 }> {
-  const headers = await getAuthHeaders(false);
-  const res = await apiFetch('/api/admin/security/settings', { method: 'GET', headers });
-  const data = (await res.json()) as {
-    ok?: boolean;
-    settings?: SecuritySettings;
-    lockedAccounts?: LockedAccountEntry[];
-    twoFaUserIds?: string[];
-    staffList?: Array<{ uid: string; name: string; maskedEmail: string; totpEnabled: boolean }>;
-    message?: string;
-  };
-  if (!res.ok || !data.ok || !data.settings) {
-    throw new Error(data.message || 'নিরাপত্তা সেটিংস লোড করা যায়নি।');
+  if (!isTestStaticHostingWithoutApi()) {
+    try {
+      const headers = await getAuthHeaders(false);
+      const res = await apiFetch('/api/admin/security/settings', { method: 'GET', headers });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        settings?: SecuritySettings;
+        lockedAccounts?: LockedAccountEntry[];
+        twoFaUserIds?: string[];
+        staffList?: Array<{ uid: string; name: string; maskedEmail: string; totpEnabled: boolean }>;
+        message?: string;
+      };
+      if (!res.ok || !data.ok || !data.settings) {
+        throw new Error(data.message || 'নিরাপত্তা সেটিংস লোড করা যায়নি।');
+      }
+      return {
+        settings: data.settings,
+        lockedAccounts: data.lockedAccounts ?? [],
+        twoFaUserIds: data.twoFaUserIds ?? [],
+        staffList: data.staffList ?? [],
+      };
+    } catch (err) {
+      if (!(err instanceof ApiUnavailableError) || !isTestStaticHostingWithoutApi()) {
+        throw err;
+      }
+    }
   }
+
+  const snap = await getDoc(doc(getPortalDb(), 'settings', 'security'));
+  const settings = sanitizeSecuritySettings(
+    snap.exists() ? (snap.data() as Partial<SecuritySettings>) : DEFAULT_SECURITY_SETTINGS
+  );
   return {
-    settings: data.settings,
-    lockedAccounts: data.lockedAccounts ?? [],
-    twoFaUserIds: data.twoFaUserIds ?? [],
-    staffList: data.staffList ?? [],
+    settings,
+    lockedAccounts: [],
+    twoFaUserIds: [],
+    staffList: [],
   };
 }
 
 export async function saveAdminSecuritySettingsApi(
   payload: Record<string, unknown>
 ): Promise<{ settings: SecuritySettings; message: string }> {
-  const headers = await getAuthHeaders(true);
-  const res = await apiFetch('/api/admin/security/settings', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as {
-    ok?: boolean;
-    settings?: SecuritySettings;
-    message?: string;
-  };
-  if (!res.ok || !data.ok || !data.settings) {
-    throw new Error(data.message || 'সেটিংস সংরক্ষণ করা যায়নি।');
+  if (!isTestStaticHostingWithoutApi()) {
+    try {
+      const headers = await getAuthHeaders(true);
+      const res = await apiFetch('/api/admin/security/settings', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        settings?: SecuritySettings;
+        message?: string;
+      };
+      if (!res.ok || !data.ok || !data.settings) {
+        throw new Error(data.message || 'সেটিংস সংরক্ষণ করা যায়নি।');
+      }
+      return { settings: data.settings, message: data.message || 'সংরক্ষিত হয়েছে।' };
+    } catch (err) {
+      if (!(err instanceof ApiUnavailableError) || !isTestStaticHostingWithoutApi()) {
+        throw err;
+      }
+    }
   }
-  return { settings: data.settings, message: data.message || 'সংরক্ষিত হয়েছে।' };
+
+  const settingsRef = doc(getPortalDb(), 'settings', 'security');
+  const existingSnap = await getDoc(settingsRef).catch(() => null);
+  const existing = existingSnap?.exists()
+    ? (existingSnap.data() as Partial<SecuritySettings>)
+    : DEFAULT_SECURITY_SETTINGS;
+  const merged = sanitizeSecuritySettings({
+    ...existing,
+    ...(payload as Partial<SecuritySettings>),
+  });
+  await setDoc(
+    settingsRef,
+    {
+      ...merged,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+  return { settings: merged, message: 'নিরাপত্তা সেটিংস সংরক্ষিত হয়েছে।' };
 }
 
 export async function unlockLoginGuardApi(guardId: string): Promise<string> {

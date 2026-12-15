@@ -161,7 +161,7 @@ service cloud.firestore {
 
     function isValidPlan(data, planId) {
       return data.keys().hasAll(['id', 'name', 'smsCount', 'priceBdt', 'isPopular', 'sortOrder', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'name', 'smsCount', 'priceBdt', 'isPopular', 'isActive', 'sortOrder', 'tenantId', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'smsCount', 'priceBdt', 'isPopular', 'isActive', 'sortOrder', 'tenantId', 'isTestSeed', 'environment', 'updatedAt']) &&
         data.id is string && data.id == planId && isValidId(data.id) && data.id.size() <= 64 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
         data.smsCount is int && data.smsCount > 0 && data.smsCount <= 10000000 &&
@@ -169,6 +169,8 @@ service cloud.firestore {
         data.isPopular is bool &&
         (!('isActive' in data) || data.isActive is bool) &&
         data.sortOrder is int && data.sortOrder >= 1 && data.sortOrder <= 100 &&
+        (!('isTestSeed' in data) || data.isTestSeed is bool) &&
+        (!('environment' in data) || data.environment == 'test' || data.environment == 'production') &&
         isValidOptionalTenantId(data) &&
         data.updatedAt is timestamp;
     }
@@ -177,7 +179,8 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'name', 'smsCount', 'priceBdt', 'isActive', 'sortOrder', 'updatedAt']) &&
         data.keys().hasOnly([
           'id', 'name', 'smsCount', 'priceBdt', 'offerLabel', 'validityLabel',
-          'isPopular', 'isActive', 'sortOrder', 'tenantId', 'createdAt', 'updatedAt'
+          'isPopular', 'isActive', 'sortOrder', 'tenantId', 'isTestSeed', 'environment',
+          'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == packageId && isValidId(data.id) && data.id.size() <= 64 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
@@ -188,6 +191,8 @@ service cloud.firestore {
         (!('isPopular' in data) || data.isPopular is bool) &&
         data.isActive is bool &&
         data.sortOrder is int && data.sortOrder >= 1 && data.sortOrder <= 1000 &&
+        (!('isTestSeed' in data) || data.isTestSeed is bool) &&
+        (!('environment' in data) || data.environment == 'test' || data.environment == 'production') &&
         isValidOptionalTenantId(data) &&
         (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
         data.updatedAt is timestamp;
@@ -1289,7 +1294,7 @@ service cloud.firestore {
     match /settings/paymentPublic {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isBackendService();
+      allow create, update: if isBackendService() || isAdmin();
       allow delete: if false;
     }
 
@@ -1329,14 +1334,14 @@ service cloud.firestore {
     match /settings/branding {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isBackendService();
+      allow create, update: if isBackendService() || isAdmin();
       allow delete: if false;
     }
 
     match /settings/edition {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isBackendService();
+      allow create, update: if isBackendService() || isAdmin();
       allow delete: if false;
     }
 
@@ -1598,7 +1603,7 @@ service cloud.firestore {
     match /settings/publicSite {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isBackendService();
+      allow create, update: if isBackendService() || isAdmin();
       allow delete: if false;
     }
 
@@ -1798,7 +1803,7 @@ service cloud.firestore {
     match /settings/security {
       allow get: if isAdmin() || isBackendService();
       allow list: if false;
-      allow create, update: if isBackendService();
+      allow create, update: if isBackendService() || isAdmin();
       allow delete: if false;
     }
 
@@ -1809,7 +1814,7 @@ service cloud.firestore {
     match /settings/maintenance {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isBackendService();
+      allow create, update: if isBackendService() || isAdmin();
       allow delete: if false;
     }
 

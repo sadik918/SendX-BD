@@ -85,6 +85,7 @@ export interface ResolvedPortalRoute {
   checkoutPlanId: string | null;
   authMode: 'login' | 'register' | 'reset';
   paymentReturnRef: string | null;
+  paymentReturnStatus: 'success' | 'fail' | 'cancelled' | null;
 }
 
 export function normalizePathname(pathname: string): string {
@@ -256,7 +257,34 @@ export function resolvePortalFromLocation(
 
   const lower = norm.toLowerCase();
   const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
-  const rawRefParam = (params.get('reference') || params.get('ref') || '').trim();
+  const rawRefParam = (
+    params.get('reference') ||
+    params.get('ref') ||
+    params.get('order_id') ||
+    params.get('merchant_order_id') ||
+    ''
+  ).trim();
+  const rawPayStatus = (
+    params.get('payment') ||
+    params.get('status') ||
+    params.get('payment_status') ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  const parsedReturnStatus: 'success' | 'fail' | 'cancelled' | null =
+    rawPayStatus === 'fail' || rawPayStatus === 'failed' || rawPayStatus === 'error'
+      ? 'fail'
+      : rawPayStatus === 'cancel' ||
+          rawPayStatus === 'cancelled' ||
+          rawPayStatus === 'canceled'
+        ? 'cancelled'
+        : rawPayStatus === 'success' ||
+            rawPayStatus === 'paid' ||
+            rawPayStatus === 'completed' ||
+            rawPayStatus === 'verified'
+          ? 'success'
+          : null;
   const paymentReturnRef =
     params.get('payment') === 'return' && rawRefParam ? rawRefParam : null;
   const checkoutReturnRef = rawRefParam || null;
@@ -279,6 +307,7 @@ export function resolvePortalFromLocation(
       checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef: null,
+      paymentReturnStatus: null,
     };
   }
 
@@ -296,6 +325,7 @@ export function resolvePortalFromLocation(
       checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef: checkoutReturnRef,
+      paymentReturnStatus: parsedReturnStatus,
     };
   }
 
@@ -314,6 +344,7 @@ export function resolvePortalFromLocation(
       checkoutPlanId: decodeURIComponent(checkoutMatch[1]),
       authMode: 'login',
       paymentReturnRef: checkoutReturnRef,
+      paymentReturnStatus: checkoutReturnRef ? parsedReturnStatus : null,
     };
   }
 
@@ -331,6 +362,7 @@ export function resolvePortalFromLocation(
       checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef,
+      paymentReturnStatus: paymentReturnRef ? parsedReturnStatus : null,
     };
   }
 
@@ -349,6 +381,7 @@ export function resolvePortalFromLocation(
       checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef,
+      paymentReturnStatus: paymentReturnRef ? parsedReturnStatus : null,
     };
   }
 
@@ -366,6 +399,7 @@ export function resolvePortalFromLocation(
       checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef: null,
+      paymentReturnStatus: null,
     };
   }
 
@@ -383,6 +417,7 @@ export function resolvePortalFromLocation(
       checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef: null,
+      paymentReturnStatus: null,
     };
   }
 
@@ -401,6 +436,7 @@ export function resolvePortalFromLocation(
       checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef: null,
+      paymentReturnStatus: null,
     };
   }
 
@@ -418,6 +454,7 @@ export function resolvePortalFromLocation(
       checkoutPlanId: null,
       authMode: authMode === 'reset' ? 'reset' : 'login',
       paymentReturnRef: null,
+      paymentReturnStatus: null,
     };
   }
 
@@ -439,6 +476,7 @@ export function resolvePortalFromLocation(
       checkoutPlanId: null,
       authMode,
       paymentReturnRef,
+      paymentReturnStatus: paymentReturnRef ? parsedReturnStatus : null,
     };
   }
 
@@ -457,6 +495,7 @@ export function resolvePortalFromLocation(
       checkoutPlanId: null,
       authMode: 'login',
       paymentReturnRef,
+      paymentReturnStatus: parsedReturnStatus,
     };
   }
 
@@ -484,6 +523,7 @@ export function resolvePortalFromLocation(
     checkoutPlanId: null,
     authMode: 'login',
     paymentReturnRef: null,
+    paymentReturnStatus: null,
   };
 }
 

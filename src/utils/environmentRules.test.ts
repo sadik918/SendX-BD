@@ -3,22 +3,28 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  buildCheckoutReturnUrls,
   canAutoSeedTestData,
+  DEFAULT_PRODUCTION_FRONTEND_URL,
   DEFAULT_PRODUCTION_WORKER_URL,
+  DEFAULT_TEST_FRONTEND_URL,
   formatEnvironmentDocumentTitle,
   getEnvironmentPortalAppName,
   isEnvironmentHeaderMismatch,
   isLocalOrPreviewHostname,
   isPurchaseEnvironmentMismatch,
+  isWorkersDevHostname,
   normalizeHostname,
   parseExtraProductionHostnames,
   resolveEnvironmentApiBaseUrls,
   resolveEnvironmentFromHostname,
+  resolveFrontendOriginForCheckout,
   resolveServerEnvironment,
   selectDualFirebaseConfig,
   shouldAttachEnvHeader,
   TEST_SEED_PLANS,
   TEST_SEED_RECHARGE_PACKAGES,
+  TEST_SEED_SETTINGS,
   validateFirebaseWebConfig,
   type AppFirebaseWebConfig,
 } from './environmentRules';
@@ -246,19 +252,39 @@ test('cross-environment headers, purchases, portal app names, and test seed fixt
   assert.equal(getEnvironmentPortalAppName('sendx-merchant', 'test'), 'sendx-merchant-test');
   assert.equal(getEnvironmentPortalAppName('sendx-admin', 'test'), 'sendx-admin-test');
 
-  // Test seed fixtures are clearly marked as test data
+  // Test seed fixtures are clearly marked as test data & match production schema
   assert.equal(TEST_SEED_PLANS.length, 3);
+  assert.deepEqual(
+    TEST_SEED_PLANS.map((p) => ({
+      id: p.id,
+      priceBdt: p.priceBdt,
+      smsCount: p.smsCount,
+      isPopular: p.isPopular,
+      isActive: p.isActive,
+    })),
+    [
+      { id: 'starter', priceBdt: 149, smsCount: 500, isPopular: false, isActive: true },
+      { id: 'growth', priceBdt: 499, smsCount: 2000, isPopular: true, isActive: true },
+      { id: 'business', priceBdt: 999, smsCount: 5000, isPopular: false, isActive: true },
+    ]
+  );
   for (const plan of TEST_SEED_PLANS) {
     assert.ok(plan.name.includes('[TEST]'));
+    assert.equal(plan.isActive, true);
     assert.equal(plan.isTestSeed, true);
     assert.equal(plan.environment, 'test');
   }
   assert.ok(TEST_SEED_RECHARGE_PACKAGES.length >= 2);
   for (const pkg of TEST_SEED_RECHARGE_PACKAGES) {
     assert.ok(pkg.name.includes('[TEST]'));
+    assert.equal(pkg.isActive, true);
+    assert.equal(typeof pkg.offerLabel, 'string');
     assert.equal(pkg.isTestSeed, true);
     assert.equal(pkg.environment, 'test');
   }
+  assert.equal(TEST_SEED_SETTINGS.edition.mode, 'provider');
+  assert.equal(TEST_SEED_SETTINGS.branding.brandName, 'SendX BD');
+  assert.ok(TEST_SEED_SETTINGS.public.contactAddress.includes('Test'));
 });
 
 test('shouldAttachEnvHeader skips cross-origin Workers to prevent CORS preflight failures and attaches only same-origin', () => {
@@ -330,4 +356,190 @@ test('GitHub workflows and Firebase CLI config enforce TEST auto-deploy and manu
   assert.equal(firebaseJson.hosting?.target, 'app');
   assert.deepEqual(firebaserc.targets.sendxbd.hosting?.app, ['sendxbd']);
   assert.deepEqual(firebaserc.targets['sendx-bd-test'].hosting?.app, ['sendx-bd-test']);
+
+  // Seed step runs ONLY in TEST deploy workflow, never in PRODUCTION deploy workflow
+  assert.ok(testWorkflow.includes('node scripts/seed-test-firestore.mjs'));
+  assert.equal(prodWorkflow.includes('seed-test-firestore.mjs'), false);
+});
+
+test('TEST Firestore seed script refuses production and builds valid idempotent TEST seed payloads', async () => {
+  const mod = (await import('../../scripts/seed-test-firestore.mjs')) as {
+    EXPECTED_TEST_PROJECT_ID: string;
+    assertValidTestServiceAccount: (sa: unknown) => {
+      projectId: string;
+      clientEmail: string;
+      privateKey: string;
+    };
+    buildTestSeedDocuments: (nowIso?: string) => {
+      plans: Array<{ id: string; name: string; smsCount: number; priceBdt: number; isPopular: boolean; isActive: boolean }>;
+      rechargePackages: Array<{ id: string; name: string; smsCount: number; priceBdt: number; isActive: boolean }>;
+      settings: Record<string, Record<string, unknown>>;
+    };
+    toFirestoreValue: (v: unknown) => Record<string, unknown>;
+  };
+
+  assert.equal(mod.EXPECTED_TEST_PROJECT_ID, 'sendx-bd-test');
+
+  // Strictly refuses production project_id or non-test project_id
+  assert.throws(() =>
+    mod.assertValidTestServiceAccount({
+      project_id: 'sendxbd',
+      client_email: 'x@sendxbd.iam.gserviceaccount.com',
+      private_key: 'pem',
+    })
+  );
+  assert.throws(() =>
+    mod.assertValidTestServiceAccount({
+      project_id: 'other-project',
+      client_email: 'x@other.iam.gserviceaccount.com',
+      private_key: 'pem',
+    })
+  );
+  const accepted = mod.assertValidTestServiceAccount({
+    project_id: 'sendx-bd-test',
+    client_email: 'firebase-adminsdk@sendx-bd-test.iam.gserviceaccount.com',
+    private_key: '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n',
+  });
+  assert.equal(accepted.projectId, 'sendx-bd-test');
+
+  const docs = mod.buildTestSeedDocuments('2026-12-15T12:00:00.000Z');
+  assert.equal(docs.plans.length, 3);
+  assert.equal(docs.plans[0].priceBdt, 149);
+  assert.equal(docs.plans[0].smsCount, 500);
+  assert.equal(docs.plans[1].priceBdt, 499);
+  assert.equal(docs.plans[1].smsCount, 2000);
+  assert.equal(docs.plans[1].isPopular, true);
+  assert.equal(docs.plans[2].priceBdt, 999);
+  assert.equal(docs.plans[2].smsCount, 5000);
+  assert.equal(docs.rechargePackages.length, 2);
+
+  // Settings must include baseline operational defaults and NEVER pre-seed bootstrap
+  for (const key of [
+    'branding',
+    'public',
+    'publicSite',
+    'edition',
+    'security',
+    'maintenance',
+    'simAlerts',
+    'paymentPublic',
+  ]) {
+    assert.ok(docs.settings[key], `Missing seeded setting doc: ${key}`);
+  }
+  assert.equal('bootstrap' in docs.settings, false);
+
+  assert.deepEqual(mod.toFirestoreValue(149), { integerValue: '149' });
+  assert.deepEqual(mod.toFirestoreValue(0.4), { doubleValue: 0.4 });
+  assert.deepEqual(mod.toFirestoreValue(true), { booleanValue: true });
+  assert.deepEqual(mod.toFirestoreValue(null), { nullValue: null });
+  assert.deepEqual(mod.toFirestoreValue({ __timestamp: '2026-12-15T12:00:00.000Z' }), {
+    timestampValue: '2026-12-15T12:00:00.000Z',
+  });
+});
+
+test('checkout return URLs always resolve to shop frontend (never workers.dev) and keep production/test isolated', () => {
+  assert.equal(isWorkersDevHostname('sendxbd.sadikulislam45974.workers.dev'), true);
+  assert.equal(isWorkersDevHostname('https://sendxbd.sadikulislam45974.workers.dev/api/test'), true);
+  assert.equal(isWorkersDevHostname('sendxbd.web.app'), false);
+  assert.equal(isWorkersDevHostname('sendx-bd-test.web.app'), false);
+
+  // Worker host + missing Origin header -> fails safe to production shop frontend, NEVER workers.dev
+  const prodNoHeaders = resolveFrontendOriginForCheckout({
+    env: 'production',
+    requestHost: 'sendxbd.sadikulislam45974.workers.dev',
+    requestProto: 'https',
+    appUrl: 'https://sendxbd.sadikulislam45974.workers.dev',
+    canonicalUrl: 'https://sendxbd.sadikulislam45974.workers.dev',
+  });
+  assert.equal(prodNoHeaders, DEFAULT_PRODUCTION_FRONTEND_URL);
+
+  // Spoofed workers.dev or evil redirect or test URL on production -> rejected cleanly
+  const prodRejectsSpoofAndWorker = resolveFrontendOriginForCheckout({
+    env: 'production',
+    explicitOrigin: 'https://sendx-bd-test.web.app',
+    requestOriginHeader: 'https://evil.example.com',
+    refererHeader: 'https://sendxbd.sadikulislam45974.workers.dev/checkout',
+    requestHost: 'sendxbd.sadikulislam45974.workers.dev',
+    requestProto: 'https',
+  });
+  assert.equal(prodRejectsSpoofAndWorker, DEFAULT_PRODUCTION_FRONTEND_URL);
+
+  // Production site calling Worker -> keeps production origin
+  const prodBrowserCall = resolveFrontendOriginForCheckout({
+    env: 'production',
+    explicitOrigin: 'https://sendxbd.web.app',
+    requestOriginHeader: 'https://sendxbd.web.app',
+    requestHost: 'sendxbd.sadikulislam45974.workers.dev',
+    requestProto: 'https',
+  });
+  assert.equal(prodBrowserCall, 'https://sendxbd.web.app');
+
+  // Test site calling Worker -> resolves to test frontend, NEVER production or workers.dev
+  const testBrowserCall = resolveFrontendOriginForCheckout({
+    env: 'test',
+    explicitOrigin: 'https://sendx-bd-test.web.app',
+    requestOriginHeader: 'https://sendx-bd-test.web.app',
+    requestHost: 'sendxbd.sadikulislam45974.workers.dev',
+    requestProto: 'https',
+  });
+  assert.equal(testBrowserCall, DEFAULT_TEST_FRONTEND_URL);
+
+  // Test environment rejects production origin spoofing
+  const testRejectsProd = resolveFrontendOriginForCheckout({
+    env: 'test',
+    explicitOrigin: 'https://sendxbd.web.app',
+    requestOriginHeader: 'https://sendxbd.web.app',
+    requestHost: 'sendxbd.sadikulislam45974.workers.dev',
+    requestProto: 'https',
+  });
+  assert.equal(testRejectsProd, DEFAULT_TEST_FRONTEND_URL);
+
+  // Local dev preserves localhost origin
+  const localDev = resolveFrontendOriginForCheckout({
+    env: 'test',
+    requestHost: 'localhost:3000',
+    requestProto: 'http',
+  });
+  assert.equal(localDev, 'http://localhost:3000');
+
+  // Tenant custom canonical domain is allowed when trusted
+  const tenantCustom = resolveFrontendOriginForCheckout({
+    env: 'production',
+    explicitOrigin: 'https://sms.bdshop.com',
+    canonicalUrl: 'https://sms.bdshop.com',
+    requestHost: 'sendxbd.sadikulislam45974.workers.dev',
+  });
+  assert.equal(tenantCustom, 'https://sms.bdshop.com');
+
+  // Return URL builder produces distinct frontend /checkout/return URLs
+  const builtProd = buildCheckoutReturnUrls({
+    frontendOrigin: prodBrowserCall,
+    reference: 'SXB-20261215-ABC123',
+  });
+  assert.equal(
+    builtProd.successUrl,
+    'https://sendxbd.web.app/checkout/return?ref=SXB-20261215-ABC123&payment=success'
+  );
+  assert.equal(
+    builtProd.failUrl,
+    'https://sendxbd.web.app/checkout/return?ref=SXB-20261215-ABC123&payment=fail'
+  );
+  assert.equal(
+    builtProd.cancelUrl,
+    'https://sendxbd.web.app/checkout/return?ref=SXB-20261215-ABC123&payment=cancelled'
+  );
+  assert.equal(
+    builtProd.returnUrl,
+    'https://sendxbd.web.app/checkout/return?ref=SXB-20261215-ABC123&payment=return'
+  );
+
+  const builtTenant = buildCheckoutReturnUrls({
+    frontendOrigin: DEFAULT_TEST_FRONTEND_URL,
+    reference: 'SXG-999',
+    tenantSlug: 'bdshop',
+  });
+  assert.equal(
+    builtTenant.failUrl,
+    'https://sendx-bd-test.web.app/t/bdshop/checkout/return?ref=SXG-999&payment=fail'
+  );
 });

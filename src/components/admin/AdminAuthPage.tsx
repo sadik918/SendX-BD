@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Clock, Eye, EyeOff, KeyRound, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { isTestStaticHostingWithoutApi } from '../../config/apiConfig';
 import {
   logAdminPortalAuthAttempt,
   loginGoogleOnly,
@@ -133,12 +134,15 @@ export function AdminAuthPage({
     setSubmitting(true);
 
     try {
+      const skipApiPrecheck = isTestStaticHostingWithoutApi();
       if (mode === 'reset') {
-        await botCheckApi({
-          website: honeypot,
-          formLoadedAtMs: formLoadedAtRef.current,
-          language,
-        });
+        if (!skipApiPrecheck) {
+          await botCheckApi({
+            website: honeypot,
+            formLoadedAtMs: formLoadedAtRef.current,
+            language,
+          });
+        }
         await sendPortalPasswordResetEmail(email, 'admin');
         setResetSentNotice(
           tr(
@@ -147,40 +151,44 @@ export function AdminAuthPage({
           )
         );
       } else {
-        await loginPrecheckApi({
-          email: email.trim(),
-          website: honeypot,
-          formLoadedAtMs: formLoadedAtRef.current,
-          language,
-        });
+        if (!skipApiPrecheck) {
+          await loginPrecheckApi({
+            email: email.trim(),
+            website: honeypot,
+            formLoadedAtMs: formLoadedAtRef.current,
+            language,
+          });
+        }
         setStoredSessionId('', 'admin');
         setLockoutNotice(null);
         try {
           await loginOnlyCredentials(email, password, 'admin');
         } catch (loginErr) {
-          const rec = await recordLoginFailureApi({
-            email: email.trim(),
-            portal: 'admin',
-          });
-          if (rec.locked && (rec.message || rec.messageEn)) {
-            const msgBn =
-              rec.message ||
-              'একাধিকবার ব্যর্থ লগইন চেষ্টার কারণে সাময়িকভাবে বিরতি দেওয়া হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।';
-            const msgEn =
-              rec.messageEn ||
-              'Too many failed sign-in attempts. Please wait a moment and try again.';
-            setLockoutNotice({
-              messageBn: msgBn,
-              messageEn: msgEn,
-              remainingSec: Math.max(0, Number(rec.retryAfterSec || 0)),
-            });
-            setError(null);
-            void logAdminPortalAuthAttempt({
-              outcome: 'failed',
+          if (!skipApiPrecheck) {
+            const rec = await recordLoginFailureApi({
               email: email.trim(),
-              reasonBn: msgBn,
+              portal: 'admin',
             });
-            return;
+            if (rec.locked && (rec.message || rec.messageEn)) {
+              const msgBn =
+                rec.message ||
+                'একাধিকবার ব্যর্থ লগইন চেষ্টার কারণে সাময়িকভাবে বিরতি দেওয়া হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।';
+              const msgEn =
+                rec.messageEn ||
+                'Too many failed sign-in attempts. Please wait a moment and try again.';
+              setLockoutNotice({
+                messageBn: msgBn,
+                messageEn: msgEn,
+                remainingSec: Math.max(0, Number(rec.retryAfterSec || 0)),
+              });
+              setError(null);
+              void logAdminPortalAuthAttempt({
+                outcome: 'failed',
+                email: email.trim(),
+                reasonBn: msgBn,
+              });
+              return;
+            }
           }
           const msg = mapPortalAuthError(loginErr, language);
           setError(msg);

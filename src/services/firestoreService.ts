@@ -36,7 +36,12 @@ import {
   SUPER_ADMIN_EMAILS,
   type BdOperator,
 } from '../config/appConfig';
-import { buildTenantPrefixedPath, isEmailInSuperAdminList } from '../utils/portalRules';
+import {
+  buildTenantPrefixedPath,
+  evaluateServerAdminEligibility,
+  evaluateServerMerchantEligibility,
+  isEmailInSuperAdminList,
+} from '../utils/portalRules';
 import {
   buildFallbackMerchantProfile as buildFallbackMerchantProfileBase,
   normalizeUserProfileData as normalizeUserProfileDataBase,
@@ -57,7 +62,12 @@ import {
   canAutoSeedTestData,
   TEST_SEED_PLANS,
   TEST_SEED_RECHARGE_PACKAGES,
+  TEST_SEED_SETTINGS,
 } from '../utils/environmentRules';
+import {
+  DEFAULT_MAINTENANCE_SETTINGS,
+  DEFAULT_SECURITY_SETTINGS,
+} from '../utils/prompt11Rules';
 import { PORTAL_TAB_STORAGE_KEYS } from '../utils/sessionIsolationRules';
 import { getStoredSessionId } from './prompt11Service';
 import type {
@@ -151,7 +161,13 @@ import {
   validateBdPhone,
 } from '../utils/smsUtils';
 
-import { apiFetch, apiFetchWithOptions, ApiUnavailableError } from '../config/apiConfig';
+import {
+  apiFetch,
+  apiFetchWithOptions,
+  ApiUnavailableError,
+  getFrontendCheckoutReturnPayload,
+  isTestStaticHostingWithoutApi,
+} from '../config/apiConfig';
 import {
   buildManualOrderReference,
   isPurchaseManual,
@@ -695,7 +711,7 @@ export async function seedInitialAdminDataIfEmpty(): Promise<void> {
     const publicSettingsSnap = await getDoc(doc(db, 'settings', 'public'));
     if (!publicSettingsSnap.exists()) {
       await setDoc(doc(db, 'settings', 'public'), {
-        ...DEFAULT_PUBLIC_SETTINGS,
+        ...(IS_TEST_ENVIRONMENT ? TEST_SEED_SETTINGS.public : DEFAULT_PUBLIC_SETTINGS),
         updatedAt: serverTimestamp(),
       });
     }
@@ -703,9 +719,31 @@ export async function seedInitialAdminDataIfEmpty(): Promise<void> {
     const simAlertsSnap = await getDoc(doc(db, 'settings', 'simAlerts'));
     if (!simAlertsSnap.exists()) {
       await setDoc(doc(db, 'settings', 'simAlerts'), {
-        ...DEFAULT_SIM_ALERT_SETTINGS,
+        ...(IS_TEST_ENVIRONMENT ? TEST_SEED_SETTINGS.simAlerts : DEFAULT_SIM_ALERT_SETTINGS),
         updatedAt: serverTimestamp(),
       });
+    }
+
+    if (IS_TEST_ENVIRONMENT) {
+      const testSettingsEntries: Array<[string, Record<string, unknown>]> = [
+        ['branding', { ...TEST_SEED_SETTINGS.branding }],
+        ['edition', { ...TEST_SEED_SETTINGS.edition }],
+        ['publicSite', { ...DEFAULT_PUBLIC_SITE_CONTENT, isTestSeed: true, environment: 'test' }],
+        ['security', { ...DEFAULT_SECURITY_SETTINGS, canonicalUrl: 'https://sendx-bd-test.web.app', isTestSeed: true, environment: 'test' }],
+        ['maintenance', { ...DEFAULT_MAINTENANCE_SETTINGS, isTestSeed: true, environment: 'test' }],
+        ['paymentPublic', { ...TEST_SEED_SETTINGS.paymentPublic }],
+      ];
+      for (const [docId, docData] of testSettingsEntries) {
+        try {
+          const ref = doc(db, 'settings', docId);
+          const snap = await getDoc(ref);
+          if (!snap.exists()) {
+            await setDoc(ref, { ...docData, updatedAt: serverTimestamp() });
+          }
+        } catch {
+          // Non-fatal: e.g. if existing deployed rules restrict a particular setting doc
+        }
+      }
     }
 
     const bootstrapRef = doc(db, 'settings', 'bootstrap');
@@ -722,25 +760,41 @@ export async function seedInitialAdminDataIfEmpty(): Promise<void> {
 // Public & Shared Reads
 // =============================================================================
 
+function mapPlansSnapshot(
+  docs: Array<{ id: string; data: () => unknown }>,
+  tenantId: string | null
+): PlanRecord[] {
+  return docs
+    .map((d) => ({ ...(d.data() as PlanRecord), id: d.id }))
+    .filter((p) => {
+      const pTenant = (p as PlanRecord & { tenantId?: string | null }).tenantId;
+      return tenantId ? pTenant === tenantId : !pTenant;
+    })
+    .sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
+}
+
+export async function fetchPlansOnceFromFirestore(
+  tenantId: string | null = null
+): Promise<PlanRecord[]> {
+  const q = tenantId
+    ? query(collection(getPortalDb(), 'plans'), where('tenantId', '==', tenantId), limit(50))
+    : query(collection(getPortalDb(), 'plans'), limit(50));
+  const snap = await getDocs(q);
+  return mapPlansSnapshot(snap.docs, tenantId);
+}
+
 export function subscribePlans(
   onChange: (plans: PlanRecord[]) => void,
   onError?: (error: unknown) => void,
   tenantId: string | null = null
 ): Unsubscribe {
   const q = tenantId
-    ? query(collection(getPortalDb(), 'plans'), where('tenantId', '==', tenantId), limit(30))
-    : query(collection(getPortalDb(), 'plans'), orderBy('sortOrder', 'asc'), limit(50));
+    ? query(collection(getPortalDb(), 'plans'), where('tenantId', '==', tenantId), limit(50))
+    : query(collection(getPortalDb(), 'plans'), limit(50));
   return onSnapshot(
     q,
     (snap) => {
-      const items = snap.docs
-        .map((d) => ({ ...(d.data() as PlanRecord), id: d.id }))
-        .filter((p) => {
-          const pTenant = (p as PlanRecord & { tenantId?: string | null }).tenantId;
-          return tenantId ? pTenant === tenantId : !pTenant;
-        })
-        .sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
-      onChange(items);
+      onChange(mapPlansSnapshot(snap.docs, tenantId));
     },
     (error) => {
       if (onError) {
@@ -3472,6 +3526,7 @@ export async function createCustomerCheckout(
     | { type: 'package'; packageId: string; idempotencyKey?: string; retryReference?: string }
 ): Promise<CheckoutCreateResult> {
   const token = await getAuthBearerToken();
+  const returnUrls = getFrontendCheckoutReturnPayload(getActiveTenantRequestContext().tenantSlug);
   const res = await tenantFetch(
     '/api/payments/create-checkout',
     {
@@ -3480,7 +3535,10 @@ export async function createCustomerCheckout(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        ...returnUrls,
+      }),
     },
     PAYMENT_CLIENT_TIMEOUT_MS
   );
@@ -3651,12 +3709,16 @@ export async function createPublicRechargeCheckout(
     | { type: 'plan'; planId: string; idempotencyKey?: string; retryReference?: string }
     | { type: 'topup'; smsCount: number; idempotencyKey?: string; retryReference?: string }
 ): Promise<CheckoutCreateResult> {
+  const returnUrls = getFrontendCheckoutReturnPayload(getActiveTenantRequestContext().tenantSlug);
   const res = await tenantFetch(
     `/api/public/recharge/${encodeURIComponent(token)}/checkout`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        ...returnUrls,
+      }),
     },
     PAYMENT_CLIENT_TIMEOUT_MS
   );
@@ -3707,9 +3769,13 @@ export async function createPublicRechargeCheckout(
 
 export interface PublicPurchaseStatus {
   reference: string;
-  status: 'payment_pending' | 'paid' | 'expired' | 'amount_mismatch';
-  type: 'plan' | 'topup';
+  status: 'payment_pending' | 'paid' | 'expired' | 'amount_mismatch' | 'paid_unclaimed' | 'refunded';
+  type: 'plan' | 'topup' | 'package';
+  planId?: string | null;
   planName: string | null;
+  packageId?: string | null;
+  packageName?: string | null;
+  source?: string | null;
   smsCount: number;
   amountBdt: number;
   expiresAtMs: number;
@@ -4079,58 +4145,150 @@ export async function saveAdminBranding(payload: {
   seoDescription?: string;
   ogImageUrl?: string;
 }): Promise<{ message: string }> {
-  const token = await getAuthBearerToken();
-  const res = await tenantFetch('/api/admin/branding', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as { ok?: boolean; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'ব্র্যান্ডিং সংরক্ষণ করা যায়নি।');
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch('/api/admin/branding', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (res.ok && data.ok) {
+      return { message: data.message || 'ব্র্যান্ডিং সংরক্ষিত হয়েছে।' };
+    }
+    if (res.status !== 404 && res.status !== 501) {
+      throw new Error(data.message || 'ব্র্যান্ডিং সংরক্ষণ করা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && !(err instanceof Error && err.message.includes('501'))) {
+      throw err;
+    }
+    if (!isTestStaticHostingWithoutApi()) {
+      throw err;
+    }
   }
-  return { message: data.message || 'ব্র্যান্ডিং সংরক্ষিত হয়েছে।' };
+
+  const preset = resolveAccentPreset(payload.accentColor);
+  const cleanName = (payload.brandName || '').trim().slice(0, 60) || DEFAULT_BRAND_NAME;
+  await setDoc(
+    doc(getPortalDb(), 'settings', 'branding'),
+    {
+      brandName: cleanName,
+      accentColor: preset.primary,
+      accentHover: preset.hover,
+      accentSoft: preset.soft,
+      logoUrl: payload.logoUrl ? payload.logoUrl.trim() : null,
+      logoSavedAt: payload.logoUrl ? serverTimestamp() : null,
+      supportPhone: (payload.supportPhone || '').trim().slice(0, 40),
+      supportEmail: (payload.supportEmail || '').trim().slice(0, 120),
+      minAppVersion: (payload.minAppVersion || '').trim().slice(0, 32),
+      latestVersion: (payload.latestVersion || '').trim().slice(0, 32),
+      seoTitle: payload.seoTitle ? payload.seoTitle.trim().slice(0, 160) : null,
+      seoDescription: payload.seoDescription ? payload.seoDescription.trim().slice(0, 320) : null,
+      ogImageUrl: payload.ogImageUrl ? payload.ogImageUrl.trim().slice(0, 500) : null,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+  return { message: 'ব্র্যান্ডিং সংরক্ষিত হয়েছে।' };
 }
 
 export async function resetAdminBranding(): Promise<{ message: string }> {
-  const token = await getAuthBearerToken();
-  const res = await tenantFetch('/api/admin/branding/reset', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({}),
-  });
-  const data = (await res.json()) as { ok?: boolean; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'আসল ব্র্যান্ডে ফেরা যায়নি।');
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch('/api/admin/branding/reset', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({}),
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (res.ok && data.ok) {
+      return { message: data.message || 'আসল ব্র্যান্ডে ফিরিয়ে আনা হয়েছে।' };
+    }
+    if (res.status !== 404 && res.status !== 501) {
+      throw new Error(data.message || 'আসল ব্র্যান্ডে ফেরা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && !(err instanceof Error && err.message.includes('501'))) {
+      throw err;
+    }
+    if (!isTestStaticHostingWithoutApi()) {
+      throw err;
+    }
   }
-  return { message: data.message || 'আসল ব্র্যান্ডে ফিরিয়ে আনা হয়েছে।' };
+
+  await setDoc(doc(getPortalDb(), 'settings', 'branding'), {
+    brandName: DEFAULT_BRAND_NAME,
+    logoUrl: null,
+    logoSavedAt: null,
+    accentColor: DEFAULT_ACCENT_PRESET.primary,
+    accentHover: DEFAULT_ACCENT_PRESET.hover,
+    accentSoft: DEFAULT_ACCENT_PRESET.soft,
+    supportPhone: '',
+    supportEmail: '',
+    minAppVersion: '',
+    latestVersion: '',
+    seoTitle: null,
+    seoDescription: null,
+    ogImageUrl: null,
+    updatedAt: serverTimestamp(),
+  });
+  return { message: 'আসল ব্র্যান্ডে ফিরিয়ে আনা হয়েছে।' };
 }
 
 export async function setAdminEditionMode(
   mode: EditionMode
 ): Promise<{ mode: EditionMode; message: string }> {
-  const token = await getAuthBearerToken();
-  const res = await tenantFetch('/api/admin/edition', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ mode }),
-  });
-  const data = (await res.json()) as { ok?: boolean; mode?: EditionMode; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'এডিশন মোড পরিবর্তন করা যায়নি।');
+  const safeMode: EditionMode = mode === 'single_user' ? 'single_user' : 'provider';
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch('/api/admin/edition', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ mode: safeMode }),
+    });
+    const data = (await res.json()) as { ok?: boolean; mode?: EditionMode; message?: string };
+    if (res.ok && data.ok) {
+      return {
+        mode: data.mode === 'single_user' ? 'single_user' : 'provider',
+        message: data.message || 'এডিশন মোড আপডেট হয়েছে।',
+      };
+    }
+    if (res.status !== 404 && res.status !== 501) {
+      throw new Error(data.message || 'এডিশন মোড পরিবর্তন করা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && !(err instanceof Error && err.message.includes('501'))) {
+      throw err;
+    }
+    if (!isTestStaticHostingWithoutApi()) {
+      throw err;
+    }
   }
+
+  const currentUser = getPortalAuth().currentUser;
+  await setDoc(
+    doc(getPortalDb(), 'settings', 'edition'),
+    {
+      mode: safeMode,
+      ownerUid: currentUser?.uid ?? null,
+      updatedBy: currentUser?.email ?? 'admin',
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
   return {
-    mode: data.mode === 'single_user' ? 'single_user' : 'provider',
-    message: data.message || 'এডিশন মোড আপডেট হয়েছে।',
+    mode: safeMode,
+    message: 'এডিশন মোড আপডেট হয়েছে।',
   };
 }
 
@@ -4771,20 +4929,44 @@ export async function savePublicSiteContentApi(payload: {
   privacyText: string;
   refundText: string;
 }): Promise<{ message: string }> {
-  const token = await getAuthBearerToken();
-  const res = await tenantFetch('/api/admin/public-site', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as { ok?: boolean; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'পাবলিক কন্টেন্ট সংরক্ষণ করা যায়নি।');
+  try {
+    const token = await getAuthBearerToken();
+    const res = await tenantFetch('/api/admin/public-site', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (res.ok && data.ok) {
+      return { message: data.message || 'পাবলিক কন্টেন্ট সংরক্ষিত হয়েছে।' };
+    }
+    if (res.status !== 404 && res.status !== 501) {
+      throw new Error(data.message || 'পাবলিক কন্টেন্ট সংরক্ষণ করা যায়নি।');
+    }
+  } catch (err) {
+    if (!(err instanceof ApiUnavailableError) && !(err instanceof Error && err.message.includes('501'))) {
+      throw err;
+    }
+    if (!isTestStaticHostingWithoutApi()) {
+      throw err;
+    }
   }
-  return { message: data.message || 'পাবলিক কন্টেন্ট সংরক্ষিত হয়েছে।' };
+
+  await setDoc(
+    doc(getPortalDb(), 'settings', 'publicSite'),
+    {
+      faqs: payload.faqs,
+      termsText: payload.termsText,
+      privacyText: payload.privacyText,
+      refundText: payload.refundText,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+  return { message: 'পাবলিক কন্টেন্ট সংরক্ষিত হয়েছে।' };
 }
 export interface PortalSessionStatus {
   ok: boolean;
@@ -4816,6 +4998,118 @@ export interface PortalSessionStatus {
   editionMode: 'provider' | 'single_user';
 }
 
+async function resolveTestStaticPortalSessionStatus(
+  activePortal: AuthPortalScope
+): Promise<PortalSessionStatus> {
+  const auth = getPortalAuth(activePortal);
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('সেশন পাওয়া যায়নি।');
+  }
+  const db = getPortalDb(activePortal);
+
+  let userData: Record<string, unknown> | null = null;
+  try {
+    const userSnap = await getDoc(doc(db, 'users', user.uid));
+    if (userSnap.exists()) {
+      userData = userSnap.data() as Record<string, unknown>;
+    }
+  } catch {
+    userData = null;
+  }
+
+  let editionMode: 'provider' | 'single_user' = 'provider';
+  let ownerUid: string | null = null;
+  try {
+    const editionSnap = await getDoc(doc(db, 'settings', 'edition'));
+    if (editionSnap.exists()) {
+      const ed = editionSnap.data();
+      editionMode = ed.mode === 'single_user' ? 'single_user' : 'provider';
+      ownerUid = typeof ed.ownerUid === 'string' ? ed.ownerUid : null;
+    }
+  } catch {
+    editionMode = 'provider';
+  }
+
+  let staffData: AdminStaffRecord | null = null;
+  if (activePortal === 'admin') {
+    try {
+      const staffSnap = await getDoc(doc(db, 'adminStaff', user.uid));
+      if (staffSnap.exists()) {
+        staffData = staffSnap.data() as AdminStaffRecord;
+      }
+    } catch {
+      staffData = null;
+    }
+  }
+
+  const storedRole = typeof userData?.role === 'string' ? userData.role : null;
+  const isActive = userData?.isActive !== false;
+  const sessionInvalidBeforeMs =
+    typeof userData?.sessionInvalidBeforeMs === 'number'
+      ? userData.sessionInvalidBeforeMs
+      : null;
+
+  const ownerAdminEval = evaluateServerAdminEligibility({
+    email: user.email,
+    emailVerified: user.emailVerified,
+    storedRole,
+    superAdminEmails: SUPER_ADMIN_EMAILS,
+    verifiedProjectOwnerEmail: PROJECT_OWNER_GOOGLE_EMAIL,
+    sessionInvalidBeforeMs,
+    tokenAuthTimeMs: null,
+  });
+
+  const isActiveStaffMember =
+    !ownerAdminEval.allowed &&
+    staffData !== null &&
+    staffData.status === 'active' &&
+    !staffData.tenantId;
+
+  const isSuperAdmin = ownerAdminEval.allowed;
+  const adminAllowed = isSuperAdmin || isActiveStaffMember;
+
+  const merchantEval = evaluateServerMerchantEligibility({
+    isActive,
+    editionMode,
+    ownerUid,
+    uid: user.uid,
+    isSuperAdmin,
+    sessionInvalidBeforeMs,
+    tokenAuthTimeMs: null,
+  });
+
+  return {
+    ok: true,
+    uid: user.uid,
+    email: (user.email || '').trim().toLowerCase(),
+    isSuperAdmin,
+    isOwner: isSuperAdmin,
+    isTenantOwner: false,
+    tenantId: null,
+    tenantSlug: null,
+    tenantSetupCompleted: false,
+    isStaff: isActiveStaffMember,
+    staffId: isActiveStaffMember ? user.uid : null,
+    staffName: isActiveStaffMember ? staffData?.name ?? user.displayName ?? null : null,
+    staffRole: isActiveStaffMember ? staffData?.rolePreset ?? null : null,
+    staffPermissions: isActiveStaffMember ? staffData?.permissions ?? null : null,
+    isActive,
+    sessionRevoked: ownerAdminEval.sessionRevoked || merchantEval.sessionRevoked,
+    sessionIdleExpired: false,
+    totpEnabled: false,
+    totpRequired: false,
+    adminAllowed,
+    adminRejectedReasonBn: adminAllowed ? null : ownerAdminEval.messageBn,
+    adminRejectedReasonEn: adminAllowed ? null : ownerAdminEval.messageEn,
+    merchantAllowed: merchantEval.allowed,
+    singleUserBlockedForMerchant: merchantEval.singleUserBlocked,
+    merchantRejectedReasonBn: merchantEval.messageBn,
+    merchantRejectedReasonEn: merchantEval.messageEn,
+    editionMode,
+  };
+}
+
 export async function fetchPortalSessionStatus(
   forceRefresh: boolean = false,
   portal?: AuthPortalScope
@@ -4825,16 +5119,27 @@ export async function fetchPortalSessionStatus(
   if (!user) {
     throw new Error('সেশন পাওয়া যায়নি।');
   }
+  if (isTestStaticHostingWithoutApi()) {
+    return resolveTestStaticPortalSessionStatus(activePortal);
+  }
   const token = await user.getIdToken(forceRefresh);
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
   };
   const sid = getStoredSessionId(activePortal);
   if (sid) headers['x-sendx-session'] = sid;
-  const res = await tenantFetch('/api/auth/portal-session', {
-    method: 'GET',
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await tenantFetch('/api/auth/portal-session', {
+      method: 'GET',
+      headers,
+    });
+  } catch (err) {
+    if (err instanceof ApiUnavailableError && isTestStaticHostingWithoutApi()) {
+      return resolveTestStaticPortalSessionStatus(activePortal);
+    }
+    throw err;
+  }
   const data = (await res.json()) as PortalSessionStatus & {
     message?: string;
     messageEn?: string;

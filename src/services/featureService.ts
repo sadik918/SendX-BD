@@ -11,7 +11,12 @@ import {
   setDoc,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
-import { apiFetch, apiFetchWithOptions, getActiveUiLanguage } from '../config/apiConfig';
+import {
+  apiFetch,
+  apiFetchWithOptions,
+  getActiveUiLanguage,
+  getFrontendCheckoutReturnPayload,
+} from '../config/apiConfig';
 import {
   adminAuth,
   adminStorage,
@@ -33,7 +38,7 @@ import {
 } from '../utils/checkoutRecoveryRules';
 import { PAYMENT_CLIENT_TIMEOUT_MS } from '../utils/checkoutSessionRules';
 import { getPortalSessionStorageKey } from '../utils/sessionIsolationRules';
-import { getTenantRequestHeaders } from './prompt13Service';
+import { getActiveTenantRequestContext, getTenantRequestHeaders } from './prompt13Service';
 
 async function getBearerHeaders(
   includeJson: boolean = true,
@@ -654,8 +659,12 @@ export interface PublicPlanCheckoutStatusResponse {
   ok: true;
   reference: string;
   status: PublicPlanCheckoutStatusKind | string;
+  type?: string | null;
   planId: string | null;
   planName: string | null;
+  packageId?: string | null;
+  packageName?: string | null;
+  source?: string | null;
   smsCount: number;
   amountBdt: number;
   buyerName: string;
@@ -683,12 +692,16 @@ export async function createPublicPlanCheckoutApi(payload: {
   idempotencyKey?: string;
   retryReference?: string;
 }): Promise<PublicPlanCheckoutCreateResponse> {
+  const returnUrls = getFrontendCheckoutReturnPayload(getActiveTenantRequestContext().tenantSlug);
   const res = await apiFetchWithOptions(
     '/api/public/plan-checkout',
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        ...returnUrls,
+      }),
     },
     { timeoutMs: PAYMENT_CLIENT_TIMEOUT_MS }
   );
@@ -770,14 +783,63 @@ export async function fetchPublicPlanCheckoutStatusApi(params: {
     message?: string;
   };
   if (!res.ok || !data.ok) {
+    const cleanRef = params.reference?.trim();
+    if (
+      res.status === 404 &&
+      cleanRef &&
+      !params.contact &&
+      !params.trxId &&
+      /^SXB-[A-Z0-9-]{6,40}$/i.test(cleanRef)
+    ) {
+      const fallbackRes = await apiFetch(
+        `/api/public/purchases/${encodeURIComponent(cleanRef)}/status`,
+        {
+          method: 'GET',
+          cache: 'no-store',
+          headers: { ...getTenantRequestHeaders() },
+        }
+      ).catch(() => null);
+      if (fallbackRes && fallbackRes.ok) {
+        const fbData = (await fallbackRes.json().catch(() => ({}))) as Partial<PublicPlanCheckoutStatusResponse> & {
+          ok?: boolean;
+          paidAt?: string | null;
+        };
+        if (fbData.ok && fbData.reference) {
+          return {
+            ok: true,
+            reference: String(fbData.reference || cleanRef),
+            status: String(fbData.status || 'payment_pending'),
+            type: typeof fbData.type === 'string' ? fbData.type : 'plan',
+            planId: fbData.planId ?? null,
+            planName: fbData.planName ?? null,
+            packageId: fbData.packageId ?? null,
+            packageName: fbData.packageName ?? null,
+            source: typeof fbData.source === 'string' ? fbData.source : null,
+            smsCount: Number(fbData.smsCount || 0),
+            amountBdt: Number(fbData.amountBdt || 0),
+            buyerName: '',
+            buyerEmail: '',
+            buyerPhone: '',
+            transactionId: null,
+            claimToken: null,
+            existingAccount: false,
+            paidAtIso: typeof fbData.paidAt === 'string' ? fbData.paidAt : null,
+          };
+        }
+      }
+    }
     throw new Error(data.message || 'অর্ডার তথ্য পাওয়া যায়নি।');
   }
   return {
     ok: true,
     reference: String(data.reference || params.reference || ''),
     status: String(data.status || 'payment_pending'),
+    type: typeof data.type === 'string' ? data.type : 'plan',
     planId: data.planId ?? null,
     planName: data.planName ?? null,
+    packageId: data.packageId ?? null,
+    packageName: data.packageName ?? null,
+    source: typeof data.source === 'string' ? data.source : null,
     smsCount: Number(data.smsCount || 0),
     amountBdt: Number(data.amountBdt || 0),
     buyerName: String(data.buyerName || ''),

@@ -65,6 +65,13 @@ jobs:
             --project sendx-bd-test \
             --non-interactive
 
+      - name: Seed TEST Firestore (idempotent)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOOGLE_APPLICATION_CREDENTIALS="${RUNNER_TEMP}/firebase-sa-test.json"
+          node scripts/seed-test-firestore.mjs
+
       - name: Clean up temporary service account credentials
         if: always()
         shell: bash

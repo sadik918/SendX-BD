@@ -30,16 +30,17 @@ import {
   validateGuestCheckoutInput,
 } from '../utils/checkoutRecoveryRules';
 import { PURCHASE_EXPIRY_MS } from '../utils/paymentApiRules';
-import { buildTenantPrefixedPath } from '../utils/portalRules';
 import { evaluateTenantBoundary, normalizeTenantId } from '../utils/prompt13Rules';
 import {
   buildCheckoutDedupeSignature,
   canReuseFailedCheckoutRecord,
   hasRealPendingCheckoutSession,
 } from '../utils/checkoutSessionRules';
+import { buildCheckoutReturnUrls } from '../utils/environmentRules';
 import {
   createPayVerifyCheckout,
   readSavedPayVerifyConfig,
+  resolveCheckoutFrontendOrigin,
   type BackendServiceContext,
   type ServerFirebaseConfig,
 } from './paymentAndApiRoutes';
@@ -670,13 +671,15 @@ export function registerFeatureRoutes(params: {
       const reference = reusableFailedGuest ? reusableFailedGuest.reference : generateGuestReference();
       const nextAttemptCount = reusableFailedGuest ? reusableFailedGuest.attemptCount + 1 : 1;
       const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
-      const origin = resolveRequestOrigin(req);
+      const backendOrigin = resolveRequestOrigin(req);
       const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
-      const returnBase = slugHdr
-        ? buildTenantPrefixedPath(`/checkout/${encodeURIComponent(planId)}`, slugHdr)
-        : `/checkout/${encodeURIComponent(planId)}`;
-      const returnUrl = `${origin}${returnBase}?ref=${encodeURIComponent(reference)}&payment=return`;
-      const webhookUrl = `${origin}/api/payments/payverify/webhook${
+      const frontendOrigin = resolveCheckoutFrontendOrigin(req);
+      const returnUrls = buildCheckoutReturnUrls({
+        frontendOrigin,
+        reference,
+        tenantSlug: slugHdr || null,
+      });
+      const webhookUrl = `${backendOrigin}/api/payments/payverify/webhook${
         scopedTid ? `?tenant=${encodeURIComponent(scopedTid)}` : ''
       }`;
 
@@ -689,7 +692,10 @@ export function registerFeatureRoutes(params: {
         customerName: buyerName,
         customerEmail: buyerEmail,
         customerPhone: buyerPhone,
-        returnUrl,
+        returnUrl: returnUrls.returnUrl,
+        successUrl: returnUrls.successUrl,
+        failUrl: returnUrls.failUrl,
+        cancelUrl: returnUrls.cancelUrl,
         webhookUrl,
         description: `${planName} (${smsCount} SMS)`,
       });
@@ -1150,13 +1156,15 @@ export function registerFeatureRoutes(params: {
       const reference = reusableFailedDoc ? reusableFailedDoc.reference : generateGuestReference();
       const nextAttemptCount = reusableFailedDoc ? reusableFailedDoc.attemptCount + 1 : 1;
       const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
-      const origin = resolveRequestOrigin(req);
+      const backendOrigin = resolveRequestOrigin(req);
       const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
-      const returnBase = slugHdr
-        ? buildTenantPrefixedPath(`/checkout/${encodeURIComponent(planId)}`, slugHdr)
-        : `/checkout/${encodeURIComponent(planId)}`;
-      const returnUrl = `${origin}${returnBase}?reference=${encodeURIComponent(reference)}&payment=return`;
-      const webhookUrl = `${origin}/api/payments/payverify/webhook${
+      const frontendOrigin = resolveCheckoutFrontendOrigin(req);
+      const returnUrls = buildCheckoutReturnUrls({
+        frontendOrigin,
+        reference,
+        tenantSlug: slugHdr || null,
+      });
+      const webhookUrl = `${backendOrigin}/api/payments/payverify/webhook${
         scopedTid ? `?tenant=${encodeURIComponent(scopedTid)}` : ''
       }`;
 
@@ -1169,7 +1177,10 @@ export function registerFeatureRoutes(params: {
         customerName: buyerName,
         customerEmail: buyerEmail,
         customerPhone: buyerPhone,
-        returnUrl,
+        returnUrl: returnUrls.returnUrl,
+        successUrl: returnUrls.successUrl,
+        failUrl: returnUrls.failUrl,
+        cancelUrl: returnUrls.cancelUrl,
         webhookUrl,
         description: `${planName} (${smsCount} SMS)`,
       });
@@ -1367,8 +1378,12 @@ export function registerFeatureRoutes(params: {
         ok: true,
         reference: String(p.reference || reference),
         status,
+        type: typeof p.type === 'string' ? p.type : 'plan',
         planId: p.planId ?? null,
         planName: p.planName ?? null,
+        packageId: p.packageId ?? null,
+        packageName: p.packageName ?? null,
+        source: typeof p.source === 'string' ? p.source : null,
         smsCount: Number(p.smsCount || 0),
         amountBdt: Number(p.amountBdt || 0),
         buyerName: String(p.buyerName || p.userName || ''),

@@ -19,7 +19,12 @@ import type {
   UserProfile,
   UserSessionRecord,
 } from '../types/models';
-import { computePhoneSyncedBundleSummary, isDeviceOnline } from './gatewayRules';
+import {
+  computePhoneSyncedBundleSummary,
+  extractFlexibleTimestampMs,
+  extractGatewayPhoneInfo,
+  isDeviceOnline,
+} from './gatewayRules';
 import type { AdminTabId } from './portalRules';
 import { isValidPublicContactValue } from './portalRules';
 
@@ -827,6 +832,7 @@ export function computeGatewayHealthMetrics(params: {
       };
     });
 
+    const info = extractGatewayPhoneInfo(dev);
     const totalBundleRemaining =
       sims.length > 0 && sims.some((s) => s.bundleRemaining !== null)
         ? sims.reduce((acc, s) => acc + (s.bundleRemaining ?? 0), 0)
@@ -834,13 +840,13 @@ export function computeGatewayHealthMetrics(params: {
 
     return {
       deviceId: dev.deviceId,
-      deviceName: dev.deviceName || 'গেটওয়ে ফোন',
-      model: '',
+      deviceName: dev.deviceName || info.model || 'গেটওয়ে ফোন',
+      model: info.model || '',
       online,
       paused: Boolean(dev.paused),
-      lastSeenMs,
-      batteryPct: null,
-      networkType: null,
+      lastSeenMs: dev.lastSeenAtMs ?? extractFlexibleTimestampMs(dev.lastSeenAt),
+      batteryPct: info.batteryLevel,
+      networkType: info.networkType,
       sentCount: devSent + devDelivered,
       deliveredCount: devDelivered,
       failedCount: devFailed,

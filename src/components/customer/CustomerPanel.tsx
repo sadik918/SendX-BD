@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -27,6 +27,7 @@ import {
   Settings,
   ShieldAlert,
   Users,
+  Wallet,
   Webhook,
   X,
 } from 'lucide-react';
@@ -50,6 +51,7 @@ import {
   subscribeCustomerWebhookLogs,
   subscribeCustomerWebsites,
   subscribePaymentPublicSettings,
+  subscribeRechargePackages,
   subscribeTemplates,
   subscribeUserCampaigns,
   updateCustomerProfileName,
@@ -79,6 +81,7 @@ import type {
   PlaygroundHistoryRecord,
   PurchaseRecord,
   PurchaseRequest,
+  RechargePackageRecord,
   SandboxKeyRecord,
   SandboxMessageRecord,
   SmsMessageRecord,
@@ -115,6 +118,7 @@ import { CustomerLedger } from './CustomerLedger';
 import { CustomerNotifications } from './CustomerNotifications';
 import { CustomerPlans } from './CustomerPlans';
 import { CustomerPlayground } from './CustomerPlayground';
+import { CustomerRecharge } from './CustomerRecharge';
 import { CustomerSandboxLog } from './CustomerSandboxLog';
 import { CustomerSendSms } from './CustomerSendSms';
 import { CustomerSupport } from './CustomerSupport';
@@ -191,7 +195,13 @@ export function CustomerPanel({
   const isSingleUser = edition.mode === 'single_user';
 
   const sanitizeTab = (candidate: MerchantTabId): MerchantTabId => {
-    if (isSingleUser && (candidate === 'plans' || candidate === 'ledger' || candidate === 'support')) {
+    if (
+      isSingleUser &&
+      (candidate === 'plans' ||
+        candidate === 'recharge' ||
+        candidate === 'ledger' ||
+        candidate === 'support')
+    ) {
       return 'dashboard';
     }
     return candidate;
@@ -200,7 +210,7 @@ export function CustomerPanel({
   const [activeTab, setActiveTab] = useState<MerchantTabId>(() => {
     const params = new URLSearchParams(window.location.search);
     if (!isSingleUser && params.get('payment') === 'return' && params.get('ref')) {
-      return 'plans';
+      return initialTab === 'recharge' ? 'recharge' : 'plans';
     }
     return sanitizeTab(initialTab);
   });
@@ -209,6 +219,7 @@ export function CustomerPanel({
     const params = new URLSearchParams(window.location.search);
     return params.get('payment') === 'return' ? params.get('ref') : null;
   });
+  const autoRoutedReturnRef = useRef<string | null>(null);
   const [preselectedPlanId, setPreselectedPlanId] = useState<string | null>(() => {
     if (initialPlanId && initialPlanId.trim()) return initialPlanId.trim();
     const params = new URLSearchParams(window.location.search);
@@ -260,6 +271,7 @@ export function CustomerPanel({
   const [ledger, setLedger] = useState<LedgerEntry[]>([]);
   const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
   const [purchaseRequests, setPurchaseRequests] = useState<PurchaseRequest[]>([]);
+  const [rechargePackages, setRechargePackages] = useState<RechargePackageRecord[]>([]);
   const [webhookConfig, setWebhookConfig] = useState<CustomerWebhookConfig | null>(null);
   const [webhookLogs, setWebhookLogs] = useState<CustomerWebhookLog[]>([]);
   const [contacts, setContacts] = useState<ContactRecord[]>([]);
@@ -398,6 +410,9 @@ export function CustomerPanel({
       ? () => {}
       : subscribeCustomerSupportTickets(user.uid, setSupportTickets);
     const unsubAnnouncements = subscribeAnnouncements(setAnnouncements, tenantId ?? null);
+    const unsubRechargePackages = isSingleUser
+      ? () => {}
+      : subscribeRechargePackages(setRechargePackages, tenantId ?? null);
 
     if (!isSingleUser) {
       void fetchCustomerAbuseStatusApi()
@@ -429,8 +444,24 @@ export function CustomerPanel({
       unsubNotifs();
       unsubTickets();
       unsubAnnouncements();
+      unsubRechargePackages();
     };
   }, [user.uid, isSingleUser, tenantId, markSynced]);
+
+  useEffect(() => {
+    if (isSingleUser || !returnRef || purchases.length === 0) return;
+    if (autoRoutedReturnRef.current === returnRef) return;
+    const matched = purchases.find((p) => p.reference === returnRef);
+    if (!matched) return;
+    autoRoutedReturnRef.current = returnRef;
+    if ((matched.type === 'topup' || matched.type === 'package') && activeTab === 'plans') {
+      setActiveTab('recharge');
+      onNavigateTab?.('recharge');
+    } else if (matched.type === 'plan' && activeTab === 'recharge') {
+      setActiveTab('plans');
+      onNavigateTab?.('plans');
+    }
+  }, [isSingleUser, returnRef, purchases, activeTab, onNavigateTab]);
 
   useEffect(() => {
     if (reconnectTick === 0 || isSingleUser) return;
@@ -617,7 +648,8 @@ export function CustomerPanel({
       { id: 'campaigns', label: tr('ক্যাম্পেইন', 'Campaigns'), icon: Rocket },
       { id: 'contacts', label: tr('কনট্যাক্ট', 'Contacts'), icon: Users },
       { id: 'templates', label: tr('টেমপ্লেট', 'Templates'), icon: FileText },
-      { id: 'plans', label: tr('প্ল্যান ও রিচার্জ', 'Plans & Recharge'), icon: CreditCard, providerOnly: true },
+      { id: 'plans', label: tr('প্ল্যান', 'Plans'), icon: CreditCard, providerOnly: true },
+      { id: 'recharge', label: tr('রিচার্জ', 'Recharge'), icon: Wallet, providerOnly: true },
       { id: 'apikey', label: tr('API Key', 'API Keys'), icon: KeyRound },
       { id: 'playground', label: tr('API টেস্ট করুন', 'API Playground'), icon: Play },
       { id: 'sandbox', label: tr('স্যান্ডবক্স লগ', 'Sandbox Logs'), icon: FlaskConical },
@@ -655,8 +687,8 @@ export function CustomerPanel({
     return [
       { id: 'dashboard' as const, label: tr('ড্যাশবোর্ড', 'Home'), icon: LayoutDashboard },
       { id: 'send' as const, label: tr('পাঠান', 'Send'), icon: Send },
-      { id: 'campaigns' as const, label: tr('ক্যাম্পেইন', 'Campaigns'), icon: Rocket },
       { id: 'plans' as const, label: tr('প্ল্যান', 'Plans'), icon: CreditCard },
+      { id: 'recharge' as const, label: tr('রিচার্জ', 'Recharge'), icon: Wallet },
     ];
   }, [isSingleUser, tr]);
 
@@ -1445,11 +1477,19 @@ export function CustomerPanel({
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => handleSelectTab('plans')}
+                        onClick={() => handleSelectTab('recharge')}
                         className="min-h-[40px] px-4 py-2 rounded-xl bg-[#E9A426] hover:bg-[#D9951B] text-[#1A2E2A] text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                       >
+                        <Wallet className="w-3.5 h-3.5" />
+                        {tr('রিচার্জ করুন', 'Recharge')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectTab('plans')}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white/14 hover:bg-white/22 border border-white/20 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
                         <CreditCard className="w-3.5 h-3.5" />
-                        {tr('রিচার্জ ও প্ল্যান', 'Recharge & Plans')}
+                        {tr('প্ল্যান', 'Plans')}
                       </button>
                       <button
                         type="button"
@@ -1672,18 +1712,18 @@ export function CustomerPanel({
                 {!isSingleUser ? (
                   <button
                     type="button"
-                    onClick={() => handleSelectTab('plans')}
+                    onClick={() => handleSelectTab('recharge')}
                     className="card-surface p-5 text-left cursor-pointer space-y-3"
                   >
                     <span className="w-10 h-10 rounded-xl icon-tile-marigold flex items-center justify-center">
-                      <CreditCard className="w-5 h-5" />
+                      <Wallet className="w-5 h-5" />
                     </span>
                     <div className="space-y-1">
                       <div className="text-sm font-bold text-[#1A2E2A]">
-                        {tr('প্ল্যান ও রিচার্জ', 'Plans & Recharge')}
+                        {tr('SMS রিচার্জ', 'SMS Recharge')}
                       </div>
                       <div className="text-xs text-[#5C6B66]">
-                        {tr('SMS প্যাকেজ দেখুন ও অনুরোধ করুন', 'Browse SMS packages and recharge')}
+                        {tr('কাস্টম টপ-আপ বা রিচার্জ প্যাকেজ কিনুন', 'Buy custom top-up or recharge packages')}
                       </div>
                     </div>
                   </button>
@@ -1768,6 +1808,7 @@ export function CustomerPanel({
               user={user}
               websites={websites}
               onGoToPlans={() => handleSelectTab(isSingleUser ? 'dashboard' : 'plans')}
+              onGoToRecharge={() => handleSelectTab(isSingleUser ? 'dashboard' : 'recharge')}
               singleUserOwnerMode={isSingleUser}
             />
           )}
@@ -1802,6 +1843,20 @@ export function CustomerPanel({
                     );
                   }
                 }
+              }}
+            />
+          )}
+
+          {activeTab === 'recharge' && !isSingleUser && (
+            <CustomerRecharge
+              user={user}
+              paymentSettings={paymentSettings}
+              packages={rechargePackages}
+              purchases={purchases}
+              returnReference={returnRef}
+              onClearReturnRef={() => {
+                setReturnRef(null);
+                window.history.replaceState({}, '', window.location.pathname);
               }}
             />
           )}
@@ -1901,7 +1956,7 @@ export function CustomerPanel({
               currentBalance={user.smsBalance}
               ledger={ledger}
               purchases={purchases}
-              onGoToPlans={() => handleSelectTab('plans')}
+              onGoToPlans={() => handleSelectTab('recharge')}
             />
           )}
 

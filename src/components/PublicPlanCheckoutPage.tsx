@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -12,16 +13,12 @@ import {
   ShoppingBag,
 } from 'lucide-react';
 import {
-  claimVerifiedPaymentApi,
-  createGuestCheckoutApi,
-  fetchGuestCheckoutStatusApi,
-  submitGuestCheckoutTrxApi,
-  type GuestCheckoutCreateResponse,
+  claimPublicPlanCheckoutApi,
+  createPublicPlanCheckoutApi,
+  fetchPublicPlanCheckoutStatusApi,
+  type PublicPlanCheckoutStatusResponse,
 } from '../services/featureService';
-import {
-  loginAccount,
-  registerAccount,
-} from '../services/firestoreService';
+import { loginAccount, registerAccount } from '../services/firestoreService';
 import type { PlanRecord } from '../types/models';
 import { validateGuestCheckoutInput } from '../utils/checkoutRecoveryRules';
 import { formatBdtAmount } from '../utils/paymentClientUtils';
@@ -32,38 +29,92 @@ import { PaymentMethodBadges } from './PaymentMethodBadges';
 import { QuickThemeLangControls } from './PreferenceControls';
 import { usePreferences } from './PreferencesContext';
 
-interface PublicPlanCheckoutPageProps {
-  planId: string;
+export interface PublicPlanCheckoutPageProps {
+  planId: string | null;
   plans: PlanRecord[];
   plansLoading: boolean;
   initialReturnRef?: string | null;
+  currentUserEmail?: string | null;
+  currentUserName?: string | null;
+  currentUserPhone?: string | null;
+  isMerchantSignedIn?: boolean;
   onNavigateHome: () => void;
   onNavigateClaim: () => void;
   onOpenLogin: () => void;
   onCompleteToDashboard: (toastMessage?: string) => void;
 }
 
-const GUEST_CHECKOUT_STORAGE_KEY = 'sendx_guest_checkout_active_v1';
+export const GUEST_CHECKOUT_SESSION_KEY = 'sendx_guest_plan_checkout_v1';
+const POLL_INTERVAL_MS = 5_000;
+const POLL_MAX_DURATION_MS = 3 * 60 * 1_000;
 
-interface StoredGuestSession {
-  planId: string;
+interface StoredGuestCheckoutSession {
   reference: string;
+  claimToken: string;
+  planId: string;
   buyerName: string;
   buyerPhone: string;
   buyerEmail: string;
-  checkoutUrl: string | null;
-  warningBn: string | null;
-  paymentInstructionsBn: string | null;
   amountBdt: number;
   smsCount: number;
   planName: string;
+  checkoutUrl?: string;
+  existingAccount?: boolean;
 }
+
+function readStoredCheckoutSession(): StoredGuestCheckoutSession | null {
+  try {
+    const raw = sessionStorage.getItem(GUEST_CHECKOUT_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredGuestCheckoutSession>;
+    if (!parsed || typeof parsed.reference !== 'string' || !parsed.reference.trim()) {
+      return null;
+    }
+    return {
+      reference: parsed.reference.trim(),
+      claimToken: typeof parsed.claimToken === 'string' ? parsed.claimToken : '',
+      planId: typeof parsed.planId === 'string' ? parsed.planId : '',
+      buyerName: typeof parsed.buyerName === 'string' ? parsed.buyerName : '',
+      buyerPhone: typeof parsed.buyerPhone === 'string' ? parsed.buyerPhone : '',
+      buyerEmail: typeof parsed.buyerEmail === 'string' ? parsed.buyerEmail : '',
+      amountBdt: Number(parsed.amountBdt || 0),
+      smsCount: Number(parsed.smsCount || 0),
+      planName: typeof parsed.planName === 'string' ? parsed.planName : '',
+      checkoutUrl: typeof parsed.checkoutUrl === 'string' ? parsed.checkoutUrl : undefined,
+      existingAccount: Boolean(parsed.existingAccount),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredCheckoutSession(session: StoredGuestCheckoutSession): void {
+  try {
+    sessionStorage.setItem(GUEST_CHECKOUT_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // ignore sessionStorage write failures
+  }
+}
+
+function clearStoredCheckoutSession(): void {
+  try {
+    sessionStorage.removeItem(GUEST_CHECKOUT_SESSION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+type CheckoutViewMode = 'form' | 'redirecting' | 'return_poll';
 
 export function PublicPlanCheckoutPage({
   planId,
   plans,
   plansLoading,
   initialReturnRef = null,
+  currentUserEmail = null,
+  currentUserName = null,
+  currentUserPhone = null,
+  isMerchantSignedIn = false,
   onNavigateHome,
   onNavigateClaim,
   onOpenLogin,
@@ -71,191 +122,319 @@ export function PublicPlanCheckoutPage({
 }: PublicPlanCheckoutPageProps) {
   const { language, tr } = usePreferences();
 
+  const initialSession = useMemo(() => readStoredCheckoutSession(), []);
+  const isReturnRoute = Boolean(initialReturnRef) || planId === null || planId.toLowerCase() === 'return';
+
+  const effectivePlanId = useMemo(() => {
+    if (planId && planId.toLowerCase() !== 'return') return planId;
+    if (initialSession?.planId) return initialSession.planId;
+    return null;
+  }, [planId, initialSession]);
+
   const selectedPlan = useMemo(
-    () => plans.find((p) => p.id === planId && p.isActive !== false) ?? null,
-    [plans, planId]
+    () =>
+      effectivePlanId
+        ? plans.find((p) => p.id === effectivePlanId && p.isActive !== false) ?? null
+        : null,
+    [plans, effectivePlanId]
   );
 
-  // Step 1: Buyer Info | Step 2: PayVerify Payment + TrxID | Step 3: Create Account / Login & Activate
-  const [step, setStep] = useState<1 | 2 | 3>(1);
+  // Active order & view state
+  const [activeOrder, setActiveOrder] = useState<StoredGuestCheckoutSession | null>(() => {
+    if (initialReturnRef) {
+      if (initialSession && initialSession.reference === initialReturnRef) {
+        return initialSession;
+      }
+      return {
+        reference: initialReturnRef,
+        claimToken: '',
+        planId: effectivePlanId || '',
+        buyerName: '',
+        buyerPhone: '',
+        buyerEmail: '',
+        amountBdt: 0,
+        smsCount: 0,
+        planName: '',
+      };
+    }
+    if (isReturnRoute && initialSession) {
+      return initialSession;
+    }
+    return null;
+  });
 
-  // Step 1 fields
-  const [buyerName, setBuyerName] = useState('');
-  const [buyerPhone, setBuyerPhone] = useState('');
-  const [buyerEmail, setBuyerEmail] = useState('');
-  const [step1Busy, setStep1Busy] = useState(false);
+  const [viewMode, setViewMode] = useState<CheckoutViewMode>(() => {
+    if (initialReturnRef) return 'return_poll';
+    if (isReturnRoute && initialSession) return 'return_poll';
+    return 'form';
+  });
 
-  // Step 2 order & verification state
-  const [order, setOrder] = useState<StoredGuestSession | null>(null);
-  const [trxId, setTrxId] = useState('');
-  const [trxSubmitted, setTrxSubmitted] = useState(false);
-  const [trxBusy, setTrxBusy] = useState(false);
+  // Step 1: Buyer Info form state (NO password field on checkout form)
+  const [buyerName, setBuyerName] = useState(() => currentUserName || '');
+  const [buyerPhone, setBuyerPhone] = useState(() => currentUserPhone || '');
+  const [buyerEmail, setBuyerEmail] = useState(() => currentUserEmail || '');
+  const [formBusy, setFormBusy] = useState(false);
+  const [knownExistingAccount, setKnownExistingAccount] = useState(false);
+
+  // Step 2: Return polling state
+  const [statusData, setStatusData] = useState<PublicPlanCheckoutStatusResponse | null>(null);
+  const [statusOrder, setStatusOrder] = useState<string>('payment_pending');
   const [statusChecking, setStatusChecking] = useState(false);
-  const [orderStatus, setOrderStatus] = useState<string>('payment_pending');
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [pollTimedOut, setPollTimedOut] = useState(false);
+  const [pollStartMs, setPollStartMs] = useState<number>(() => Date.now());
+  const [pollElapsedSec, setPollElapsedSec] = useState(0);
 
-  // Step 3 activation state
-  const [claimToken, setClaimToken] = useState<string | null>(null);
-  const [existingAccount, setExistingAccount] = useState(false);
+  // Step 3: Post-payment account creation / login & claim state
   const [accountMode, setAccountMode] = useState<'register' | 'login'>('register');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [activateBusy, setActivateBusy] = useState(false);
+  const [claimBusy, setClaimBusy] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const lastLoadedRef = useRef<string | null>(null);
 
-  // Restore active checkout session on PayVerify return
+  // Prefill from signed-in merchant profile if fields remain empty
   useEffect(() => {
-    try {
-      const raw = sessionStorage.getItem(GUEST_CHECKOUT_STORAGE_KEY);
-      if (!raw) return;
-      const saved = JSON.parse(raw) as StoredGuestSession;
-      if (saved && saved.reference && (saved.planId === planId || (initialReturnRef && saved.reference === initialReturnRef))) {
-        setOrder(saved);
-        setBuyerName(saved.buyerName || '');
-        setBuyerPhone(saved.buyerPhone || '');
-        setBuyerEmail(saved.buyerEmail || '');
-        setStep(2);
-      }
-    } catch {
-      // ignore storage errors
-    }
-  }, [planId, initialReturnRef]);
+    if (viewMode !== 'form') return;
+    if (!buyerName && currentUserName) setBuyerName(currentUserName);
+    if (!buyerPhone && currentUserPhone) setBuyerPhone(currentUserPhone);
+    if (!buyerEmail && currentUserEmail) setBuyerEmail(currentUserEmail);
+  }, [viewMode, buyerName, buyerPhone, buyerEmail, currentUserName, currentUserPhone, currentUserEmail]);
 
-  const checkOrderStatus = useCallback(
+  // Sync URL return ref changes (e.g. client-side navigation back to ?reference=...)
+  useEffect(() => {
+    if (!initialReturnRef || lastLoadedRef.current === initialReturnRef) return;
+    lastLoadedRef.current = initialReturnRef;
+    const saved = readStoredCheckoutSession();
+    if (saved && saved.reference === initialReturnRef) {
+      setActiveOrder(saved);
+    } else {
+      setActiveOrder({
+        reference: initialReturnRef,
+        claimToken: '',
+        planId: effectivePlanId || '',
+        buyerName: '',
+        buyerPhone: '',
+        buyerEmail: '',
+        amountBdt: 0,
+        smsCount: 0,
+        planName: '',
+      });
+    }
+    setStatusOrder('payment_pending');
+    setStatusData(null);
+    setPollTimedOut(false);
+    setPollStartMs(Date.now());
+    setViewMode('return_poll');
+  }, [initialReturnRef, effectivePlanId]);
+
+  const resumableSavedOrder = useMemo(() => {
+    if (viewMode !== 'form' || !initialSession || !effectivePlanId) return null;
+    if (initialSession.planId === effectivePlanId && initialSession.reference) {
+      return initialSession;
+    }
+    return null;
+  }, [viewMode, initialSession, effectivePlanId]);
+
+  const showExistingAccountHint = useMemo(() => {
+    if (knownExistingAccount) return true;
+    if (
+      isMerchantSignedIn &&
+      currentUserEmail &&
+      buyerEmail.trim().toLowerCase() === currentUserEmail.trim().toLowerCase()
+    ) {
+      return true;
+    }
+    return false;
+  }, [knownExistingAccount, isMerchantSignedIn, currentUserEmail, buyerEmail]);
+
+  const activeReference = activeOrder?.reference || initialReturnRef || '';
+
+  const checkCheckoutStatus = useCallback(
     async (silent = false) => {
-      if (!order) return;
+      if (!activeReference) return;
       if (!silent) setStatusChecking(true);
       try {
-        const res = await fetchGuestCheckoutStatusApi(order.reference, order.buyerEmail || order.buyerPhone);
-        setOrderStatus(res.status);
-        if (res.verified && res.claimToken) {
-          setClaimToken(res.claimToken);
-          setExistingAccount(res.existingAccount);
-          setAccountMode(res.existingAccount ? 'login' : 'register');
-          setStep(3);
-          setStatusNotice(null);
-          setErrorMsg(null);
-        } else if (res.status === 'amount_mismatch') {
-          setErrorMsg(
-            'পেমেন্টের পরিমাণ প্ল্যানের মূল্যের সাথে মেলেনি। সঠিক পরিমাণ যাচাইয়ের জন্য সাপোর্টে যোগাযোগ করুন।'
-          );
-        } else if (res.status === 'paid') {
-          setStatusNotice('এই পেমেন্টটি ইতিমধ্যে সক্রিয় হয়ে গেছে। লগইন করে ড্যাশবোর্ড দেখুন।');
-        } else if (!silent) {
-          setStatusNotice(
-            res.submittedTrxId
-              ? 'যাচাই চলছে — পেমেন্ট নিশ্চিত হলেই পরবর্তী ধাপ চালু হবে।'
-              : 'এখনো পেমেন্ট নিশ্চিত হয়নি। পেমেন্ট সম্পন্ন করে একটু পর আবার যাচাই করুন।'
-          );
+        const res = await fetchPublicPlanCheckoutStatusApi({ reference: activeReference });
+        setStatusData(res);
+        setStatusOrder(res.status);
+        setErrorMsg(null);
+
+        if (res.existingAccount) {
+          setAccountMode('login');
+        } else if (res.status === 'paid_unclaimed') {
+          setAccountMode('register');
         }
+
+        const mergedOrder: StoredGuestCheckoutSession = {
+          reference: res.reference || activeReference,
+          claimToken: res.claimToken || activeOrder?.claimToken || '',
+          planId: res.planId || activeOrder?.planId || effectivePlanId || '',
+          buyerName: res.buyerName || activeOrder?.buyerName || '',
+          buyerPhone: res.buyerPhone || activeOrder?.buyerPhone || '',
+          buyerEmail: res.buyerEmail || activeOrder?.buyerEmail || '',
+          amountBdt: res.amountBdt || activeOrder?.amountBdt || 0,
+          smsCount: res.smsCount || activeOrder?.smsCount || 0,
+          planName: res.planName || activeOrder?.planName || '',
+          checkoutUrl: activeOrder?.checkoutUrl,
+          existingAccount: Boolean(res.existingAccount || activeOrder?.existingAccount),
+        };
+        setActiveOrder(mergedOrder);
+        writeStoredCheckoutSession(mergedOrder);
       } catch (err) {
         if (!silent) {
-          setErrorMsg(err instanceof Error ? err.message : 'স্ট্যাটাস যাচাই করা যায়নি।');
+          setErrorMsg(err instanceof Error ? err.message : 'অর্ডার তথ্য যাচাই করা যায়নি।');
         }
       } finally {
         if (!silent) setStatusChecking(false);
       }
     },
-    [order]
+    [activeReference, activeOrder, effectivePlanId]
   );
 
-  // Auto-poll every 6 seconds while on Step 2 waiting for PayVerify webhook
+  // Poll GET /api/public/plan-checkout/status?reference=... every 5s up to 3 minutes
   useEffect(() => {
-    if (step !== 2 || !order) return;
-    void checkOrderStatus(true);
-    const timer = setInterval(() => {
-      void checkOrderStatus(true);
-    }, 6_000);
-    return () => clearInterval(timer);
-  }, [step, order, checkOrderStatus]);
+    if (viewMode !== 'return_poll' || !activeReference) return;
 
-  const handleStartCheckout = async (e: React.FormEvent) => {
+    const isTerminal =
+      statusOrder === 'paid_unclaimed' ||
+      statusOrder === 'paid' ||
+      statusOrder === 'expired' ||
+      statusOrder === 'amount_mismatch' ||
+      statusOrder === 'refunded';
+
+    if (isTerminal) return;
+
+    const elapsedMs = Date.now() - pollStartMs;
+    if (elapsedMs >= POLL_MAX_DURATION_MS) {
+      setPollTimedOut(true);
+      return;
+    }
+
+    setPollTimedOut(false);
+    void checkCheckoutStatus(false);
+
+    const pollTimer = setInterval(() => {
+      const nowElapsed = Date.now() - pollStartMs;
+      setPollElapsedSec(Math.min(180, Math.floor(nowElapsed / 1000)));
+      if (nowElapsed >= POLL_MAX_DURATION_MS) {
+        setPollTimedOut(true);
+        clearInterval(pollTimer);
+        return;
+      }
+      void checkCheckoutStatus(true);
+    }, POLL_INTERVAL_MS);
+
+    const tickTimer = setInterval(() => {
+      const nowElapsed = Date.now() - pollStartMs;
+      setPollElapsedSec(Math.min(180, Math.floor(nowElapsed / 1000)));
+    }, 1_000);
+
+    return () => {
+      clearInterval(pollTimer);
+      clearInterval(tickTimer);
+    };
+  }, [viewMode, activeReference, statusOrder, pollStartMs, checkCheckoutStatus]);
+
+  const handleStartPayment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (step1Busy || !selectedPlan) return;
+    if (formBusy || !selectedPlan) return;
     setErrorMsg(null);
 
-    const check = validateGuestCheckoutInput({
+    const validation = validateGuestCheckoutInput({
       buyerName,
       buyerPhone,
       buyerEmail,
       planId: selectedPlan.id,
     });
-    if (!check.valid || !check.data) {
-      setErrorMsg(check.errorBn || 'সঠিক তথ্য দিন।');
+    if (!validation.valid || !validation.data) {
+      setErrorMsg(validation.errorBn || 'নাম, সঠিক মোবাইল নম্বর ও ইমেইল দিন।');
       return;
     }
 
-    setStep1Busy(true);
+    setFormBusy(true);
     try {
-      const created: GuestCheckoutCreateResponse = await createGuestCheckoutApi(check.data);
-      const saved: StoredGuestSession = {
-        planId: created.planId,
-        reference: created.reference,
-        buyerName: check.data.buyerName,
-        buyerPhone: check.data.buyerPhone,
-        buyerEmail: check.data.buyerEmail,
-        checkoutUrl: created.checkoutUrl,
-        warningBn: created.warningBn,
-        paymentInstructionsBn: created.paymentInstructionsBn,
-        amountBdt: created.amountBdt,
-        smsCount: created.smsCount,
-        planName: created.planName,
-      };
-      setOrder(saved);
-      setExistingAccount(created.existingAccount);
-      setOrderStatus(created.status);
-      setStep(2);
-      try {
-        sessionStorage.setItem(GUEST_CHECKOUT_STORAGE_KEY, JSON.stringify(saved));
-      } catch {
-        // ignore
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'চেকআউট শুরু করা যায়নি।');
-    } finally {
-      setStep1Busy(false);
-    }
-  };
-
-  const handleSubmitTrx = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (trxBusy || !order) return;
-    setErrorMsg(null);
-    setStatusNotice(null);
-
-    if (trxId.trim().length < 6) {
-      setErrorMsg('সঠিক Transaction ID (TrxID) লিখুন (কমপক্ষে ৬ অক্ষর)।');
-      return;
-    }
-
-    setTrxBusy(true);
-    try {
-      const res = await submitGuestCheckoutTrxApi({
-        reference: order.reference,
-        contact: order.buyerEmail || order.buyerPhone,
-        trxId: trxId.trim(),
+      const created = await createPublicPlanCheckoutApi({
+        planId: selectedPlan.id,
+        buyerName: validation.data.buyerName,
+        buyerPhone: validation.data.buyerPhone,
+        buyerEmail: validation.data.buyerEmail,
       });
-      setTrxSubmitted(true);
-      if (res.verified && res.claimToken) {
-        setClaimToken(res.claimToken);
-        setExistingAccount(Boolean(res.existingAccount));
-        setAccountMode(res.existingAccount ? 'login' : 'register');
-        setStep(3);
+
+      const sessionObj: StoredGuestCheckoutSession = {
+        reference: created.reference,
+        claimToken: created.claimToken,
+        planId: created.planId || selectedPlan.id,
+        buyerName: validation.data.buyerName,
+        buyerPhone: validation.data.buyerPhone,
+        buyerEmail: validation.data.buyerEmail,
+        amountBdt: created.amountBdt || selectedPlan.priceBdt,
+        smsCount: created.smsCount || selectedPlan.smsCount,
+        planName: created.planName || selectedPlan.name,
+        checkoutUrl: created.checkoutUrl,
+        existingAccount: Boolean(created.existingAccount),
+      };
+
+      writeStoredCheckoutSession(sessionObj);
+      setActiveOrder(sessionObj);
+      setKnownExistingAccount(Boolean(created.existingAccount));
+
+      if (created.checkoutUrl && /^https?:\/\//i.test(created.checkoutUrl.trim())) {
+        setViewMode('redirecting');
+        try {
+          window.location.assign(created.checkoutUrl.trim());
+        } catch {
+          // Direct link remains visible on redirecting view
+        }
       } else {
-        setStatusNotice(res.message);
+        setErrorMsg('PayVerify পেমেন্ট লিংক পাওয়া যায়নি। একটু পর আবার চেষ্টা করুন।');
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'TrxID জমা দেওয়া যায়নি।');
+      setErrorMsg(
+        err instanceof Error ? err.message : 'পেমেন্ট শুরু করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'
+      );
     } finally {
-      setTrxBusy(false);
+      setFormBusy(false);
     }
   };
 
-  const handleActivateAccount = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (activateBusy || !order || !claimToken) return;
+  const handleRestartCheckout = () => {
+    clearStoredCheckoutSession();
+    setActiveOrder(null);
+    setStatusData(null);
+    setStatusOrder('payment_pending');
     setErrorMsg(null);
+    setPollTimedOut(false);
+    setPassword('');
+    setConfirmPassword('');
+    setViewMode('form');
+  };
+
+  const handleRetryPolling = () => {
+    setErrorMsg(null);
+    setPollTimedOut(false);
+    setPollElapsedSec(0);
+    setPollStartMs(Date.now());
+    void checkCheckoutStatus(false);
+  };
+
+  const resolvedEmail = (statusData?.buyerEmail || activeOrder?.buyerEmail || '').trim();
+  const resolvedPhone = (statusData?.buyerPhone || activeOrder?.buyerPhone || '').trim();
+  const resolvedName = (statusData?.buyerName || activeOrder?.buyerName || '').trim();
+  const resolvedClaimToken = statusData?.claimToken || activeOrder?.claimToken || '';
+  const resolvedExistingAccount = Boolean(
+    statusData?.existingAccount || activeOrder?.existingAccount
+  );
+
+  const handleActivateVerifiedPurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (claimBusy || !activeReference) return;
+    setErrorMsg(null);
+
+    if (!resolvedEmail) {
+      setErrorMsg('অর্ডারের ইমেইল তথ্য পাওয়া যায়নি। অনুগ্রহ করে পেমেন্ট পুনরুদ্ধার পেজ থেকে চেষ্টা করুন।');
+      return;
+    }
 
     if (password.length < 6) {
       setErrorMsg('কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।');
@@ -266,25 +445,28 @@ export function PublicPlanCheckoutPage({
       return;
     }
 
-    setActivateBusy(true);
+    setClaimBusy(true);
     try {
       if (accountMode === 'register') {
         await registerAccount(
-          order.buyerName,
-          order.buyerEmail,
+          resolvedName || resolvedEmail.split('@')[0],
+          resolvedEmail,
           password,
-          order.buyerPhone
+          resolvedPhone || undefined
         );
       } else {
-        await loginAccount(order.buyerEmail, password, 'merchant');
+        await loginAccount(resolvedEmail, password, 'merchant');
       }
 
-      const claimed = await claimVerifiedPaymentApi(claimToken, 'merchant');
-      try {
-        sessionStorage.removeItem(GUEST_CHECKOUT_STORAGE_KEY);
-      } catch {
-        // ignore
-      }
+      const claimed = await claimPublicPlanCheckoutApi(
+        {
+          reference: activeReference,
+          claimToken: resolvedClaimToken,
+        },
+        'merchant'
+      );
+
+      clearStoredCheckoutSession();
       onCompleteToDashboard(claimed.message);
     } catch (err) {
       const code =
@@ -292,29 +474,57 @@ export function PublicPlanCheckoutPage({
       if (code === 'auth/email-already-in-use') {
         setAccountMode('login');
         setErrorMsg(
-          'এই ইমেইলে ইতিমধ্যে একটি অ্যাকাউন্ট আছে! আপনার পাসওয়ার্ড দিয়ে লগইন করুন — প্ল্যানটি সেই অ্যাকাউন্টেই যুক্ত হবে।'
+          'এই ইমেইলে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে! আপনার পাসওয়ার্ড দিয়ে লগইন করুন — প্ল্যানটি সেই অ্যাকাউন্টেই যুক্ত হবে।'
         );
       } else {
-        setErrorMsg(mapPortalAuthError(err, language));
+        setErrorMsg(
+          err instanceof Error && !code
+            ? err.message
+            : mapPortalAuthError(err, language)
+        );
       }
     } finally {
-      setActivateBusy(false);
+      setClaimBusy(false);
     }
   };
 
-  const activePlanName = order?.planName || selectedPlan?.name || planId;
-  const activeSmsCount = order?.smsCount || selectedPlan?.smsCount || 0;
-  const activePriceBdt = order?.amountBdt || selectedPlan?.priceBdt || 0;
+  const handleClaimWithSignedInMerchant = async () => {
+    if (claimBusy || !activeReference || !isMerchantSignedIn) return;
+    setErrorMsg(null);
+    setClaimBusy(true);
+    try {
+      const claimed = await claimPublicPlanCheckoutApi(
+        {
+          reference: activeReference,
+          claimToken: resolvedClaimToken,
+        },
+        'merchant'
+      );
+      clearStoredCheckoutSession();
+      onCompleteToDashboard(claimed.message);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'প্ল্যান সক্রিয় করা যায়নি।');
+    } finally {
+      setClaimBusy(false);
+    }
+  };
+
+  const activePlanName =
+    statusData?.planName || activeOrder?.planName || selectedPlan?.name || effectivePlanId || 'SMS প্ল্যান';
+  const activeSmsCount =
+    statusData?.smsCount || activeOrder?.smsCount || selectedPlan?.smsCount || 0;
+  const activePriceBdt =
+    statusData?.amountBdt || activeOrder?.amountBdt || selectedPlan?.priceBdt || 0;
 
   return (
-    <div className="min-h-screen bg-[#FAF6F0] text-[#1A2421] flex flex-col">
+    <div className="min-h-screen page-canvas-warm bg-[#FAF6F0] text-[#1A2E2A] dark:!bg-[#0B1F1C] dark:!text-[#F4F7F5] flex flex-col">
       {/* Header */}
-      <header className="sticky top-0 z-20 bg-[#FAF6F0]/95 backdrop-blur-md border-b border-[#E8E2D9]">
+      <header className="sticky top-0 z-20 topbar-warm bg-white/95 dark:!bg-[#0B1F1C]/95 backdrop-blur-md border-b border-[#E6DDD0] dark:!border-[#24544B]">
         <div className="max-w-4xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={onNavigateHome}
-            className="inline-flex items-center gap-2 text-sm font-semibold text-[#3B4B46] hover:text-[#0E6B5C] cursor-pointer"
+            className="inline-flex items-center gap-2 text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] hover:text-[#0E6B5C] dark:hover:!text-[#2FBF9B] cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" />
             <BrandWordmark size="md" />
@@ -324,391 +534,607 @@ export function PublicPlanCheckoutPage({
             <button
               type="button"
               onClick={onOpenLogin}
-              className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-[#D8D1C5] bg-white text-xs sm:text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] cursor-pointer"
+              className="btn-secondary-teal min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-semibold cursor-pointer"
             >
-              {tr('লগইন', 'Login')}
+              {isMerchantSignedIn ? tr('ড্যাশবোর্ড', 'Dashboard') : tr('লগইন', 'Login')}
             </button>
           </div>
         </div>
       </header>
 
-      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-6">
-        {plansLoading && !order ? (
-          <div className="card-surface p-8 border border-[#ECE5DA] text-center text-sm text-[#5A6A65]">
+      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-7 sm:py-11 space-y-6">
+        {plansLoading && !activeOrder && !selectedPlan ? (
+          <div className="card-surface p-8 text-center text-sm text-[#5C6B66] dark:!text-[#B9CFC8]">
             প্ল্যানের তথ্য লোড হচ্ছে...
           </div>
-        ) : !selectedPlan && !order ? (
-          <div className="card-surface p-8 border border-[#ECE5DA] text-center space-y-4">
-            <h1 className="text-xl font-bold text-[#122622]">প্ল্যানটি পাওয়া যায়নি</h1>
-            <p className="text-sm text-[#5A6A65]">
-              অনুগ্রহ করে হোম পেজ থেকে একটি সক্রিয় SMS প্ল্যান নির্বাচন করুন।
+        ) : !selectedPlan && !activeOrder && !initialReturnRef ? (
+          <div className="card-surface p-8 text-center space-y-4">
+            <h1 className="text-xl font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
+              {isReturnRoute ? 'সক্রিয় অর্ডার পাওয়া যায়নি' : 'প্ল্যানটি পাওয়া যায়নি'}
+            </h1>
+            <p className="text-sm text-[#5C6B66] dark:!text-[#B9CFC8]">
+              {isReturnRoute
+                ? 'পেমেন্ট সম্পন্ন হয়ে থাকলে নিচের লিংক থেকে আপনার অর্ডার পুনরুদ্ধার করুন।'
+                : 'অনুগ্রহ করে হোম পেজ থেকে একটি সক্রিয় SMS প্ল্যান নির্বাচন করুন।'}
             </p>
-            <button
-              type="button"
-              onClick={onNavigateHome}
-              className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer"
-            >
-              প্ল্যান তালিকা দেখুন
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={onNavigateHome}
+                className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer"
+              >
+                প্ল্যান তালিকা দেখুন
+              </button>
+              <button
+                type="button"
+                onClick={onNavigateClaim}
+                className="btn-secondary-teal min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold cursor-pointer"
+              >
+                পেমেন্ট করেছেন কিন্তু অ্যাকাউন্ট খোলা হয়নি?
+              </button>
+            </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Left: Checkout Step Flow */}
-            <div className="lg:col-span-7 space-y-5">
-              {/* Stepper */}
-              <div className="grid grid-cols-3 gap-2">
-                {[
-                  { n: 1 as const, label: '১. ক্রেতার তথ্য' },
-                  { n: 2 as const, label: '২. অনলাইন পেমেন্ট' },
-                  { n: 3 as const, label: '৩. অ্যাকাউন্ট সক্রিয়' },
-                ].map((s) => {
-                  const done = step > s.n;
-                  const active = step === s.n;
-                  return (
-                    <div
-                      key={s.n}
-                      className={`rounded-xl px-3 py-2.5 text-xs font-bold border text-center ${
-                        active
-                          ? 'bg-[#0E6B5C] text-white border-[#0E6B5C]'
-                          : done
-                            ? 'bg-[#EAF4F2] text-[#0E6B5C] border-[#C6E2DC]'
-                            : 'bg-white text-[#6B7A75] border-[#ECE5DA]'
-                      }`}
-                    >
-                      {s.label}
-                    </div>
-                  );
-                })}
+            {/* Order Summary Card — above form on mobile, beside form on desktop */}
+            <aside className="order-first lg:order-last lg:col-span-5 card-surface overflow-hidden">
+              <div className="card-header-marigold px-5 py-3.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
+                  <ShoppingBag className="w-4 h-4 text-[#0E6B5C] dark:!text-[#2FBF9B]" />
+                  <span>অর্ডার সারাংশ</span>
+                </div>
+                {activeReference && (
+                  <span className="font-mono text-xs font-semibold text-[#8A5600] dark:!text-[#F6C453]">
+                    {activeReference}
+                  </span>
+                )}
               </div>
 
+              <div className="p-5 space-y-4">
+                <div className="rounded-xl bg-[#FAF6F0] dark:!bg-[#0E2723] border border-[#E6DDD0] dark:!border-[#24544B] p-4 space-y-1.5">
+                  <div className="text-lg font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]" data-no-translate="true">
+                    {activePlanName}
+                  </div>
+                  <div className="text-3xl font-bold brand-text dark:!text-[#2FBF9B] tabular-nums">
+                    ৳{formatBdtAmount(activePriceBdt)}
+                  </div>
+                  <div className="text-sm font-semibold text-[#5C6B66] dark:!text-[#B9CFC8] tabular-nums">
+                    {formatNumber(activeSmsCount)} SMS ক্রেডিট
+                  </div>
+                </div>
+
+                <ul className="space-y-2 text-xs sm:text-sm text-[#3B4B46] dark:!text-[#D2E2DD]">
+                  <li className="flex items-center gap-2">
+                    <Check className="w-4 h-4 text-[#0E6B5C] dark:!text-[#2FBF9B] shrink-0" />
+                    <span>আগে অ্যাকাউন্ট খোলা ছাড়া সরাসরি পেমেন্ট</span>
+                  </li>
+                  <li className="flex items-center gap-2">
+                    <Check className="w-4 h-4 text-[#0E6B5C] dark:!text-[#2FBF9B] shrink-0" />
+                    <span>পেমেন্ট নিশ্চিত হলেই সাথে সাথে প্ল্যান সক্রিয়</span>
+                  </li>
+                </ul>
+
+                <div className="pt-3 border-t border-[#EFE7DB] dark:!border-[#24544B]">
+                  <button
+                    type="button"
+                    onClick={onNavigateClaim}
+                    data-testid="checkout-claim-link"
+                    className="text-xs sm:text-sm font-semibold brand-text dark:!text-[#2FBF9B] hover:underline cursor-pointer text-left"
+                  >
+                    পেমেন্ট করেছেন কিন্তু অ্যাকাউন্ট খোলা হয়নি? →
+                  </button>
+                </div>
+              </div>
+            </aside>
+
+            {/* Primary Checkout / Polling / Account Activation Column */}
+            <div className="order-last lg:order-first lg:col-span-7 space-y-4">
               {errorMsg && (
                 <div
                   role="alert"
-                  className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] px-4 py-3 text-sm text-[#9B1C1C] font-medium"
+                  data-testid="checkout-error-banner"
+                  className="rounded-xl bg-[#FDF2F2] dark:!bg-[#3D1F1F] border border-[#F2BDBD] dark:!border-[#863838] px-4 py-3 text-sm text-[#9B1C1C] dark:!text-[#FCA5A5] font-medium"
                 >
                   {errorMsg}
                 </div>
               )}
 
-              {/* STEP 1: Buyer Info Only (No password yet) */}
-              {step === 1 && (
-                <form
-                  onSubmit={handleStartCheckout}
-                  data-testid="guest-checkout-step1-form"
-                  className="card-surface p-6 border border-[#ECE5DA] space-y-4"
-                >
-                  <div>
-                    <h1 className="text-xl font-bold text-[#122622]">প্ল্যান অর্ডার করুন</h1>
-                    <p className="text-sm text-[#5A6A65] mt-1">
-                      প্রথমে আপনার নাম, মোবাইল নম্বর ও ইমেইল দিন। পেমেন্ট নিশ্চিত হলেই অ্যাকাউন্টের পাসওয়ার্ড সেট করবেন।
-                    </p>
-                  </div>
+              {/* VIEW 1: Guest Info Form (নাম, মোবাইল, ইমেইল — No password yet) */}
+              {viewMode === 'form' && selectedPlan && (
+                <div className="space-y-4">
+                  {resumableSavedOrder && (
+                    <div className="card-surface p-4 flex flex-wrap items-center justify-between gap-3 border-[#E9A426]/60">
+                      <div className="text-xs sm:text-sm text-[#1A2E2A] dark:!text-[#F4F7F5]">
+                        পূর্বের একটি অর্ডার অপেক্ষমাণ আছে:{' '}
+                        <span className="font-mono font-bold">{resumableSavedOrder.reference}</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveOrder(resumableSavedOrder);
+                            setPollStartMs(Date.now());
+                            setViewMode('return_poll');
+                          }}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg brand-bg text-white text-xs font-semibold cursor-pointer"
+                        >
+                          স্ট্যাটাস দেখুন
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleRestartCheckout}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#DDD2C1] dark:!border-[#24544B] text-xs font-semibold text-[#5C6B66] dark:!text-[#B9CFC8] cursor-pointer"
+                        >
+                          বাতিল
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
-                  <div>
-                    <label htmlFor="checkout-name" className="block text-xs sm:text-sm font-semibold text-[#122622] mb-1">
-                      আপনার নাম <span className="text-[#9B1C1C]">*</span>
-                    </label>
-                    <input
-                      id="checkout-name"
-                      type="text"
-                      required
-                      value={buyerName}
-                      onChange={(e) => setBuyerName(e.target.value)}
-                      placeholder="যেমন: রাকিব হাসান / আপনার প্রতিষ্ঠানের নাম"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] bg-white text-sm"
-                    />
-                  </div>
+                  {showExistingAccountHint && (
+                    <div
+                      data-testid="existing-account-gentle-note"
+                      className="rounded-2xl bg-[#FEF5E3] dark:!bg-[#362B14] border border-[#ECCB82] dark:!border-[#7C5C1E] px-4 py-3 text-xs sm:text-sm text-[#7A4B00] dark:!text-[#FCD34D] flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span>
+                        এই ইমেইলে ইতিমধ্যে একটি অ্যাকাউন্ট আছে — চাইলে এখনই পেমেন্ট করতে পারেন, লগইনের পর প্ল্যানটি অ্যাকাউন্টে যুক্ত হবে।
+                      </span>
+                      <button
+                        type="button"
+                        onClick={onOpenLogin}
+                        className="font-bold underline cursor-pointer shrink-0"
+                      >
+                        লগইন করুন
+                      </button>
+                    </div>
+                  )}
 
-                  <div>
-                    <label htmlFor="checkout-phone" className="block text-xs sm:text-sm font-semibold text-[#122622] mb-1">
-                      মোবাইল নম্বর <span className="text-[#9B1C1C]">*</span>
-                    </label>
-                    <input
-                      id="checkout-phone"
-                      type="tel"
-                      required
-                      value={buyerPhone}
-                      onChange={(e) => setBuyerPhone(e.target.value)}
-                      placeholder="01XXXXXXXXX"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] bg-white text-sm font-mono tabular-nums"
-                    />
-                  </div>
-
-                  <div>
-                    <label htmlFor="checkout-email" className="block text-xs sm:text-sm font-semibold text-[#122622] mb-1">
-                      ইমেইল ঠিকানা <span className="text-[#9B1C1C]">*</span>
-                    </label>
-                    <input
-                      id="checkout-email"
-                      type="email"
-                      required
-                      value={buyerEmail}
-                      onChange={(e) => setBuyerEmail(e.target.value)}
-                      placeholder="you@example.com"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] bg-white text-sm"
-                    />
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={step1Busy}
-                    data-testid="guest-checkout-continue-btn"
-                    className="w-full min-h-[48px] px-5 py-3 rounded-xl brand-bg text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+                  <form
+                    onSubmit={handleStartPayment}
+                    data-testid="guest-checkout-step1-form"
+                    className="card-surface overflow-hidden"
                   >
-                    {step1Busy ? 'পেমেন্ট তৈরি হচ্ছে...' : 'পেমেন্ট করুন'}
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
-                  <div className="flex justify-center pt-1">
-                    <PaymentMethodBadges compact />
-                  </div>
-                </form>
+                    <div className="card-header-teal px-6 py-4">
+                      <h1 className="text-lg sm:text-xl font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
+                        ক্রেতার তথ্য দিন
+                      </h1>
+                    </div>
+
+                    <div className="p-6 space-y-4">
+                      <div>
+                        <label
+                          htmlFor="checkout-name"
+                          className="block text-xs sm:text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1.5"
+                        >
+                          নাম <span className="text-[#B42318]">*</span>
+                        </label>
+                        <input
+                          id="checkout-name"
+                          type="text"
+                          required
+                          autoComplete="name"
+                          value={buyerName}
+                          onChange={(e) => setBuyerName(e.target.value)}
+                          placeholder="আপনার নাম"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border text-sm dark:!bg-[#0E2723] dark:!border-[#24544B] dark:!text-[#F4F7F5]"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="checkout-phone"
+                          className="block text-xs sm:text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1.5"
+                        >
+                          মোবাইল <span className="text-[#B42318]">*</span>
+                        </label>
+                        <input
+                          id="checkout-phone"
+                          type="tel"
+                          required
+                          autoComplete="tel"
+                          value={buyerPhone}
+                          onChange={(e) => setBuyerPhone(e.target.value)}
+                          placeholder="01XXXXXXXXX"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border text-sm font-mono tabular-nums dark:!bg-[#0E2723] dark:!border-[#24544B] dark:!text-[#F4F7F5]"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="checkout-email"
+                          className="block text-xs sm:text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1.5"
+                        >
+                          ইমেইল <span className="text-[#B42318]">*</span>
+                        </label>
+                        <input
+                          id="checkout-email"
+                          type="email"
+                          required
+                          autoComplete="email"
+                          value={buyerEmail}
+                          onChange={(e) => {
+                            setBuyerEmail(e.target.value);
+                            setKnownExistingAccount(false);
+                          }}
+                          placeholder="you@example.com"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border text-sm dark:!bg-[#0E2723] dark:!border-[#24544B] dark:!text-[#F4F7F5]"
+                        />
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={formBusy}
+                        data-testid="guest-checkout-continue-btn"
+                        className="w-full min-h-[48px] px-5 py-3 rounded-xl brand-bg text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+                      >
+                        {formBusy ? 'পেমেন্ট পেজ প্রস্তুত হচ্ছে...' : 'পেমেন্ট করুন'}
+                        <ArrowRight className="w-4 h-4" />
+                      </button>
+
+                      <div className="flex justify-center pt-1">
+                        <PaymentMethodBadges compact />
+                      </div>
+
+                      <div className="pt-2 border-t border-[#EFE7DB] dark:!border-[#24544B] text-center">
+                        <button
+                          type="button"
+                          onClick={onNavigateClaim}
+                          className="text-xs font-semibold brand-text dark:!text-[#2FBF9B] hover:underline cursor-pointer"
+                        >
+                          পেমেন্ট করেছেন কিন্তু অ্যাকাউন্ট খোলা হয়নি?
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                </div>
               )}
 
-              {/* STEP 2: Online Payment & TrxID Verification */}
-              {step === 2 && order && (
-                <div className="card-surface p-6 border border-[#ECE5DA] space-y-5" data-testid="guest-checkout-step2">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <h1 className="text-xl font-bold text-[#122622]">অনলাইন পেমেন্ট সম্পন্ন করুন</h1>
-                      <p className="text-xs sm:text-sm text-[#5A6A65] mt-1">
-                        অর্ডার রেফারেন্স: <span className="font-mono font-bold text-[#122622]">{order.reference}</span>
-                      </p>
-                    </div>
-                    <span className="inline-flex items-center gap-1 text-xs font-bold text-[#A66E0A] shrink-0">
-                      <Clock className="w-3.5 h-3.5" />
-                      {trxSubmitted || orderStatus === 'payment_pending' ? 'যাচাই চলছে' : orderStatus}
-                    </span>
+              {/* VIEW 2: Redirecting to PayVerify */}
+              {viewMode === 'redirecting' && activeOrder && (
+                <div className="card-surface overflow-hidden" data-testid="guest-checkout-redirecting">
+                  <div className="card-header-teal px-6 py-4">
+                    <h1 className="text-lg font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
+                      PayVerify পেমেন্ট পেজে নিয়ে যাওয়া হচ্ছে...
+                    </h1>
                   </div>
-
-                  {order.checkoutUrl ? (
-                    <div className="rounded-xl bg-[#EAF4F2] border border-[#C6E2DC] p-4 space-y-3">
-                      <p className="text-sm font-semibold text-[#0E564A]">
-                        নিচের বাটনে ক্লিক করে ৳{formatBdtAmount(order.amountBdt)} পরিশোধ করুন।
-                      </p>
-                      <PaymentMethodBadges compact />
+                  <div className="p-6 space-y-4">
+                    <p className="text-sm text-[#5C6B66] dark:!text-[#B9CFC8]">
+                      অর্ডার রেফারেন্স:{' '}
+                      <span className="font-mono font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
+                        {activeOrder.reference}
+                      </span>
+                    </p>
+                    {activeOrder.checkoutUrl && (
                       <a
-                        href={order.checkoutUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0A574B] inline-flex items-center justify-center gap-2"
+                        href={activeOrder.checkoutUrl}
+                        className="w-full min-h-[48px] px-5 py-3 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
                       >
                         পেমেন্ট পেজে যান
                         <ExternalLink className="w-4 h-4" />
                       </a>
-                    </div>
-                  ) : (
-                    <div className="rounded-xl bg-[#FFF8EB] border border-[#F0D399] p-4 text-xs sm:text-sm text-[#7A4F00] space-y-1.5">
-                      <p className="font-semibold">
-                        {order.paymentInstructionsBn ||
-                          order.warningBn ||
-                          'অনলাইন পেমেন্টের মাধ্যমে নির্ধারিত পরিমাণ পরিশোধ করে নিচে আপনার Transaction ID (TrxID) জমা দিন।'}
-                      </p>
-                    </div>
-                  )}
-
-                  {statusNotice && (
-                    <div className="rounded-xl bg-[#EAF4F2] border border-[#C6E2DC] px-4 py-3 text-xs sm:text-sm text-[#0E564A] font-medium">
-                      {statusNotice}
-                    </div>
-                  )}
-
-                  {/* TrxID Submit Form (never activates on submit alone) */}
-                  <form onSubmit={handleSubmitTrx} className="space-y-3 pt-2 border-t border-[#F0EAE1]">
-                    <label htmlFor="guest-trx-input" className="block text-xs sm:text-sm font-semibold text-[#122622]">
-                      পেমেন্ট সম্পন্ন হলে Transaction ID (TrxID) দিন
-                    </label>
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        id="guest-trx-input"
-                        type="text"
-                        value={trxId}
-                        onChange={(e) => setTrxId(e.target.value)}
-                        placeholder="যেমন: BKA9X2M4P1"
-                        className="flex-1 min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D8D1C5] bg-white text-sm font-mono uppercase"
-                      />
-                      <button
-                        type="submit"
-                        disabled={trxBusy}
-                        className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E6B5C] text-white text-sm font-semibold hover:bg-[#0A574B] disabled:opacity-60 cursor-pointer shrink-0"
-                      >
-                        {trxBusy ? 'জমা হচ্ছে...' : 'TrxID জমা দিন'}
-                      </button>
-                    </div>
-                    <p className="text-xs text-[#5A6A65]">
-                      নিরাপত্তার জন্য শুধুমাত্র TrxID জমা দিলেই প্ল্যান চালু হবে না — সঠিক পরিমাণ পেমেন্ট নিশ্চিত হলেই স্বয়ংক্রিয়ভাবে পরবর্তী ধাপ খুলবে।
-                    </p>
-                  </form>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F0EAE1]">
+                    )}
                     <button
                       type="button"
-                      onClick={() => void checkOrderStatus(false)}
-                      disabled={statusChecking}
-                      className="min-h-[40px] px-4 py-2 rounded-xl border border-[#D8D1C5] bg-white text-xs sm:text-sm font-semibold text-[#122622] hover:bg-[#FAF6F0] inline-flex items-center gap-1.5 cursor-pointer"
+                      onClick={() => {
+                        setPollStartMs(Date.now());
+                        setViewMode('return_poll');
+                      }}
+                      className="btn-secondary-teal w-full min-h-[44px] px-4 py-2.5 rounded-xl text-sm font-semibold cursor-pointer"
                     >
-                      <RefreshCw className={`w-4 h-4 ${statusChecking ? 'animate-spin' : ''}`} />
-                      {statusChecking ? 'যাচাই হচ্ছে...' : 'স্ট্যাটাস যাচাই করুন'}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={onNavigateClaim}
-                      className="text-xs font-semibold text-[#0E6B5C] hover:underline cursor-pointer"
-                    >
-                      পরে ফিরলে &quot;পেমেন্ট করেছি, অ্যাকাউন্ট পাইনি&quot; থেকে ক্লেইম করুন →
+                      পেমেন্ট সম্পন্ন হলে স্ট্যাটাস যাচাই করুন
                     </button>
                   </div>
                 </div>
               )}
 
-              {/* STEP 3: Payment Verified -> Create Account or Login Existing Account */}
-              {step === 3 && order && claimToken && (
-                <form
-                  onSubmit={handleActivateAccount}
-                  data-testid="guest-checkout-step3-form"
-                  className="card-surface p-6 border border-[#ECE5DA] space-y-5"
-                >
-                  <div className="rounded-xl bg-[#EAF4F2] border border-[#B8E2D7] p-4 flex items-start gap-3">
-                    <CheckCircle2 className="w-5 h-5 text-[#0E6B5C] shrink-0 mt-0.5" />
-                    <div className="text-sm text-[#0A5247]">
-                      <div className="font-bold">পেমেন্ট সফলভাবে যাচাই হয়েছে!</div>
-                      <p className="text-xs mt-0.5">
-                        {existingAccount
-                          ? 'এই ইমেইলে ইতিমধ্যে অ্যাকাউন্ট আছে — পাসওয়ার্ড দিয়ে লগইন করলেই প্ল্যানটি যুক্ত হবে।'
-                          : 'এখন একটি পাসওয়ার্ড সেট করে আপনার অ্যাকাউন্ট খুলুন — সাথে সাথেই প্ল্যান ও SMS ব্যালেন্স সক্রিয় হয়ে যাবে।'}
-                      </p>
-                    </div>
-                  </div>
+              {/* VIEW 3: PayVerify Return / Status Polling + Verified Account Creation */}
+              {viewMode === 'return_poll' && (
+                <div className="space-y-4" data-testid="guest-checkout-return-poll">
+                  {/* State: payment_pending */}
+                  {statusOrder === 'payment_pending' && (
+                    <div className="card-surface overflow-hidden">
+                      <div className="card-header-marigold px-6 py-4 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <RefreshCw
+                            className={`w-5 h-5 text-[#8A5600] dark:!text-[#F6C453] ${
+                              !pollTimedOut ? 'animate-spin' : ''
+                            }`}
+                          />
+                          <h1 className="text-lg font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
+                            {pollTimedOut ? 'পেমেন্ট নিশ্চিতকরণ অপেক্ষমাণ' : 'যাচাই চলছে…'}
+                          </h1>
+                        </div>
+                        <span className="status-pill-warning tabular-nums">
+                          <Clock className="w-3.5 h-3.5" />
+                          {Math.floor(pollElapsedSec / 60)}:
+                          {String(pollElapsedSec % 60).padStart(2, '0')}
+                        </span>
+                      </div>
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setAccountMode('register')}
-                      className={`min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold border cursor-pointer ${
-                        accountMode === 'register'
-                          ? 'bg-[#0E6B5C] text-white border-[#0E6B5C]'
-                          : 'bg-white text-[#4E5E59] border-[#D8D1C5]'
-                      }`}
-                    >
-                      নতুন অ্যাকাউন্ট খুলুন
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAccountMode('login')}
-                      className={`min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold border cursor-pointer ${
-                        accountMode === 'login'
-                          ? 'bg-[#0E6B5C] text-white border-[#0E6B5C]'
-                          : 'bg-white text-[#4E5E59] border-[#D8D1C5]'
-                      }`}
-                    >
-                      বিদ্যমান অ্যাকাউন্টে লগইন
-                    </button>
-                  </div>
+                      <div className="p-6 space-y-4">
+                        <p className="text-sm text-[#3B4B46] dark:!text-[#D2E2DD]">
+                          {pollTimedOut
+                            ? '৩ মিনিটেও PayVerify থেকে নিশ্চিতকরণ আসেনি। পেমেন্ট সম্পন্ন হয়ে থাকলে নিচের বাটনে চাপ দিয়ে আবার যাচাই করুন।'
+                            : 'PayVerify থেকে পেমেন্ট নিশ্চিতকরণ অপেক্ষা করা হচ্ছে। প্রতি ৫ সেকেন্ডে স্বয়ংক্রিয়ভাবে যাচাই হচ্ছে।'}
+                        </p>
 
-                  <div className="rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] p-3.5 text-xs space-y-1">
-                    <div>
-                      <span className="text-[#5A6A65]">ইমেইল:</span>{' '}
-                      <span className="font-semibold text-[#122622]">{order.buyerEmail}</span>
-                    </div>
-                    <div>
-                      <span className="text-[#5A6A65]">মোবাইল:</span>{' '}
-                      <span className="font-mono font-semibold text-[#122622]">{order.buyerPhone}</span>
-                    </div>
-                  </div>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={pollTimedOut ? handleRetryPolling : () => void checkCheckoutStatus(false)}
+                            disabled={statusChecking}
+                            data-testid="checkout-recheck-status-btn"
+                            className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
+                          >
+                            <RefreshCw className={`w-4 h-4 ${statusChecking ? 'animate-spin' : ''}`} />
+                            {pollTimedOut
+                              ? 'আবার যাচাই করুন'
+                              : statusChecking
+                                ? 'যাচাই হচ্ছে...'
+                                : 'এখনই যাচাই করুন'}
+                          </button>
 
-                  <div>
-                    <label htmlFor="activate-password" className="block text-xs sm:text-sm font-semibold text-[#122622] mb-1">
-                      {accountMode === 'register' ? 'নতুন পাসওয়ার্ড সেট করুন' : 'আপনার পাসওয়ার্ড দিন'}{' '}
-                      <span className="text-[#9B1C1C]">*</span>
-                    </label>
-                    <input
-                      id="activate-password"
-                      type="password"
-                      required
-                      minLength={6}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="কমপক্ষে ৬ অক্ষর"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] bg-white text-sm"
-                    />
-                  </div>
+                          {activeOrder?.checkoutUrl && (
+                            <a
+                              href={activeOrder.checkoutUrl}
+                              className="btn-secondary-teal min-h-[44px] px-4 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5"
+                            >
+                              পেমেন্ট পেজ খুলুন
+                              <ExternalLink className="w-4 h-4" />
+                            </a>
+                          )}
+                        </div>
 
-                  {accountMode === 'register' && (
-                    <div>
-                      <label htmlFor="activate-confirm-password" className="block text-xs sm:text-sm font-semibold text-[#122622] mb-1">
-                        পাসওয়ার্ড নিশ্চিত করুন <span className="text-[#9B1C1C]">*</span>
-                      </label>
-                      <input
-                        id="activate-confirm-password"
-                        type="password"
-                        required
-                        minLength={6}
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="আবার পাসওয়ার্ড দিন"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-[#D8D1C5] bg-white text-sm"
-                      />
+                        <div className="pt-3 border-t border-[#EFE7DB] dark:!border-[#24544B] flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <button
+                            type="button"
+                            onClick={onNavigateClaim}
+                            className="font-semibold brand-text dark:!text-[#2FBF9B] hover:underline cursor-pointer"
+                          >
+                            পেমেন্ট করেছেন কিন্তু অ্যাকাউন্ট খোলা হয়নি?
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleRestartCheckout}
+                            className="font-semibold text-[#5C6B66] dark:!text-[#B9CFC8] hover:underline cursor-pointer"
+                          >
+                            নতুন অর্ডার করুন
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   )}
 
-                  <button
-                    type="submit"
-                    disabled={activateBusy}
-                    className="w-full min-h-[48px] px-5 py-3 rounded-xl brand-bg text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
-                  >
-                    <Lock className="w-4 h-4" />
-                    {activateBusy
-                      ? 'সক্রিয় হচ্ছে...'
-                      : accountMode === 'register'
-                        ? 'অ্যাকাউন্ট খুলুন ও প্ল্যান সক্রিয় করুন'
-                        : 'লগইন করে প্ল্যান যুক্ত করুন'}
-                  </button>
-                </form>
+                  {/* State: paid_unclaimed -> Create Account / Login on Same Page */}
+                  {statusOrder === 'paid_unclaimed' && (
+                    <div className="card-surface overflow-hidden" data-testid="guest-checkout-create-account">
+                      <div className="card-header-teal px-6 py-4 flex items-center gap-2.5">
+                        <CheckCircle2 className="w-5 h-5 text-[#0E6B5C] dark:!text-[#2FBF9B] shrink-0" />
+                        <h1 className="text-lg font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
+                          পেমেন্ট সফল! অ্যাকাউন্ট সক্রিয় করুন
+                        </h1>
+                      </div>
+
+                      <div className="p-6 space-y-5">
+                        {isMerchantSignedIn && currentUserEmail && (
+                          <div className="rounded-xl bg-[#EAF6F3] dark:!bg-[#153D31] border border-[#B8E3CD] dark:!border-[#2A7861] p-4 space-y-3">
+                            <div className="text-xs sm:text-sm font-semibold text-[#0B564A] dark:!text-[#5EE6B4]">
+                              আপনি ইতিমধ্যে {currentUserEmail} অ্যাকাউন্টে লগইন আছেন।
+                            </div>
+                            <button
+                              type="button"
+                              disabled={claimBusy}
+                              onClick={() => void handleClaimWithSignedInMerchant()}
+                              className="w-full min-h-[44px] px-4 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                            >
+                              {claimBusy ? 'সক্রিয় হচ্ছে...' : 'এই অ্যাকাউন্টেই প্ল্যান সক্রিয় করুন'}
+                            </button>
+                          </div>
+                        )}
+
+                        {resolvedExistingAccount && (
+                          <div className="rounded-xl bg-[#FEF5E3] dark:!bg-[#362B14] border border-[#ECCB82] dark:!border-[#7C5C1E] px-4 py-3 text-xs sm:text-sm text-[#7A4B00] dark:!text-[#FCD34D]">
+                            এই ইমেইলে ইতিমধ্যে একটি অ্যাকাউন্ট রয়েছে — পাসওয়ার্ড দিয়ে লগইন করলেই প্ল্যানটি সেই অ্যাকাউন্টে যুক্ত হবে।
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setAccountMode('register')}
+                            className={`min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold border cursor-pointer ${
+                              accountMode === 'register'
+                                ? 'bg-[#0E6B5C] text-white border-[#0E6B5C]'
+                                : 'bg-white dark:!bg-[#1A3B35] text-[#4E5E59] dark:!text-[#B9CFC8] border-[#DDD2C1] dark:!border-[#24544B]'
+                            }`}
+                          >
+                            নতুন অ্যাকাউন্ট খুলুন
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setAccountMode('login')}
+                            className={`min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold border cursor-pointer ${
+                              accountMode === 'login'
+                                ? 'bg-[#0E6B5C] text-white border-[#0E6B5C]'
+                                : 'bg-white dark:!bg-[#1A3B35] text-[#4E5E59] dark:!text-[#B9CFC8] border-[#DDD2C1] dark:!border-[#24544B]'
+                            }`}
+                          >
+                            বিদ্যমান অ্যাকাউন্টে লগইন
+                          </button>
+                        </div>
+
+                        <form onSubmit={handleActivateVerifiedPurchase} className="space-y-4">
+                          {/* Locked Email & Mobile */}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label
+                                htmlFor="claim-locked-email"
+                                className="flex items-center gap-1.5 text-xs font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1"
+                              >
+                                <Lock className="w-3.5 h-3.5 text-[#0E6B5C] dark:!text-[#2FBF9B]" />
+                                ইমেইল
+                              </label>
+                              <input
+                                id="claim-locked-email"
+                                type="email"
+                                readOnly
+                                aria-readonly="true"
+                                value={resolvedEmail}
+                                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border bg-[#F3EFE7] dark:!bg-[#0E2723] border-[#DDD2C1] dark:!border-[#24544B] text-sm text-[#1A2E2A] dark:!text-[#F4F7F5] opacity-90 cursor-not-allowed"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                htmlFor="claim-locked-phone"
+                                className="flex items-center gap-1.5 text-xs font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1"
+                              >
+                                <Lock className="w-3.5 h-3.5 text-[#0E6B5C] dark:!text-[#2FBF9B]" />
+                                মোবাইল
+                              </label>
+                              <input
+                                id="claim-locked-phone"
+                                type="tel"
+                                readOnly
+                                aria-readonly="true"
+                                value={resolvedPhone}
+                                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border bg-[#F3EFE7] dark:!bg-[#0E2723] border-[#DDD2C1] dark:!border-[#24544B] text-sm font-mono text-[#1A2E2A] dark:!text-[#F4F7F5] opacity-90 cursor-not-allowed"
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="activate-password"
+                              className="block text-xs sm:text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1"
+                            >
+                              {accountMode === 'register' ? 'পাসওয়ার্ড সেট করুন' : 'পাসওয়ার্ড'}{' '}
+                              <span className="text-[#B42318]">*</span>
+                            </label>
+                            <input
+                              id="activate-password"
+                              type="password"
+                              required
+                              minLength={6}
+                              autoComplete={accountMode === 'register' ? 'new-password' : 'current-password'}
+                              value={password}
+                              onChange={(e) => setPassword(e.target.value)}
+                              placeholder="কমপক্ষে ৬ অক্ষর"
+                              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border text-sm dark:!bg-[#0E2723] dark:!border-[#24544B] dark:!text-[#F4F7F5]"
+                            />
+                          </div>
+
+                          {accountMode === 'register' && (
+                            <div>
+                              <label
+                                htmlFor="activate-confirm-password"
+                                className="block text-xs sm:text-sm font-semibold text-[#1A2E2A] dark:!text-[#F4F7F5] mb-1"
+                              >
+                                পাসওয়ার্ড নিশ্চিত করুন <span className="text-[#B42318]">*</span>
+                              </label>
+                              <input
+                                id="activate-confirm-password"
+                                type="password"
+                                required
+                                minLength={6}
+                                autoComplete="new-password"
+                                value={confirmPassword}
+                                onChange={(e) => setConfirmPassword(e.target.value)}
+                                placeholder="আবার পাসওয়ার্ড দিন"
+                                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border text-sm dark:!bg-[#0E2723] dark:!border-[#24544B] dark:!text-[#F4F7F5]"
+                              />
+                            </div>
+                          )}
+
+                          <button
+                            type="submit"
+                            disabled={claimBusy}
+                            data-testid="guest-checkout-activate-btn"
+                            className="w-full min-h-[48px] px-5 py-3 rounded-xl brand-bg text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+                          >
+                            <ShieldCheck className="w-4 h-4" />
+                            {claimBusy
+                              ? 'সক্রিয় হচ্ছে...'
+                              : accountMode === 'register'
+                                ? 'অ্যাকাউন্ট খুলুন ও প্ল্যান সক্রিয় করুন'
+                                : 'লগইন করে প্ল্যান যুক্ত করুন'}
+                          </button>
+                        </form>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* State: paid (already claimed/active) */}
+                  {statusOrder === 'paid' && (
+                    <div className="card-surface overflow-hidden">
+                      <div className="card-header-teal px-6 py-4 flex items-center gap-2.5">
+                        <CheckCircle2 className="w-5 h-5 text-[#0E6B5C] dark:!text-[#2FBF9B]" />
+                        <h1 className="text-lg font-bold text-[#1A2E2A] dark:!text-[#F4F7F5]">
+                          এই পেমেন্টটি ইতিমধ্যেই সক্রিয় হয়েছে
+                        </h1>
+                      </div>
+                      <div className="p-6 space-y-4">
+                        <p className="text-sm text-[#3B4B46] dark:!text-[#D2E2DD]">
+                          আপনার প্ল্যান ও SMS ব্যালেন্স অ্যাকাউন্টে যুক্ত রয়েছে। ড্যাশবোর্ডে প্রবেশ করে ব্যবহার শুরু করুন।
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearStoredCheckoutSession();
+                            onOpenLogin();
+                          }}
+                          className="min-h-[46px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer"
+                        >
+                          ড্যাশবোর্ডে লগইন করুন
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* State: expired / amount_mismatch / refunded */}
+                  {(statusOrder === 'expired' ||
+                    statusOrder === 'amount_mismatch' ||
+                    statusOrder === 'refunded') && (
+                    <div className="card-surface overflow-hidden">
+                      <div className="px-6 py-4 bg-[#FCEAEA] dark:!bg-[#3D1F1F] border-b border-[#F2BDBD] dark:!border-[#863838] flex items-center gap-2.5">
+                        <AlertTriangle className="w-5 h-5 text-[#9B1C1C] dark:!text-[#FCA5A5] shrink-0" />
+                        <h1 className="text-lg font-bold text-[#9B1C1C] dark:!text-[#FCA5A5]">
+                          {statusOrder === 'expired'
+                            ? 'অর্ডারের সময়সীমা শেষ হয়েছে'
+                            : statusOrder === 'amount_mismatch'
+                              ? 'পেমেন্টের পরিমাণ মেলেনি'
+                              : 'পেমেন্টটি রিফান্ড করা হয়েছে'}
+                        </h1>
+                      </div>
+                      <div className="p-6 space-y-4">
+                        <p className="text-sm text-[#3B4B46] dark:!text-[#D2E2DD]">
+                          {statusOrder === 'expired'
+                            ? 'নির্ধারিত সময়ের মধ্যে পেমেন্ট সম্পন্ন না হওয়ায় অর্ডারটি বাতিল হয়েছে এবং কোনো প্ল্যান চালু হয়নি।'
+                            : statusOrder === 'amount_mismatch'
+                              ? 'পরিশোধিত টাকার পরিমাণ নির্বাচিত প্ল্যানের মূল্যের সাথে মেলেনি — তাই কোনো প্ল্যান সক্রিয় হয়নি। সহায়তার জন্য সাপোর্টে যোগাযোগ করুন।'
+                              : 'এই পেমেন্টটি রিফান্ড করা হয়েছে — এটি থেকে কোনো প্ল্যান সক্রিয় হবে না।'}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={handleRestartCheckout}
+                            className="min-h-[44px] px-5 py-2.5 rounded-xl brand-bg text-white text-sm font-semibold cursor-pointer"
+                          >
+                            নতুন অর্ডার করুন
+                          </button>
+                          <button
+                            type="button"
+                            onClick={onNavigateClaim}
+                            className="btn-secondary-teal min-h-[44px] px-4 py-2.5 rounded-xl text-sm font-semibold cursor-pointer"
+                          >
+                            পেমেন্ট করেছেন কিন্তু অ্যাকাউন্ট খোলা হয়নি?
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
-
-            {/* Right: Selected Plan Summary Card */}
-            <aside className="lg:col-span-5 card-surface p-6 border border-[#ECE5DA] space-y-4">
-              <div className="flex items-center gap-2.5 text-sm font-bold text-[#122622]">
-                <ShoppingBag className="w-4 h-4 text-[#0E6B5C]" />
-                <span>নির্বাচিত প্ল্যান সারাংশ</span>
-              </div>
-
-              <div className="rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] p-4 space-y-2">
-                <div className="text-lg font-bold text-[#122622]">{activePlanName}</div>
-                <div className="text-3xl font-bold brand-text tabular-nums">
-                  ৳{formatBdtAmount(activePriceBdt)}
-                </div>
-                <div className="text-sm font-medium text-[#4E5E59] tabular-nums">
-                  {formatNumber(activeSmsCount)} SMS ক্রেডিট
-                </div>
-              </div>
-
-              <ul className="space-y-2 text-xs sm:text-sm text-[#3B4B46]">
-                <li className="flex items-center gap-2">
-                  <Check className="w-4 h-4 text-[#0E6B5C] shrink-0" />
-                  <span>পেমেন্ট যাচাইয়ের সাথে সাথেই প্ল্যান সক্রিয়</span>
-                </li>
-                <li className="flex items-center gap-2">
-                  <Check className="w-4 h-4 text-[#0E6B5C] shrink-0" />
-                  <span>পেমেন্টের পর পেজ বন্ধ হয়ে গেলে ৩০ দিন পর্যন্ত ক্লেইম সুবিধা</span>
-                </li>
-                <li className="flex items-center gap-2">
-                  <ShieldCheck className="w-4 h-4 text-[#0E6B5C] shrink-0" />
-                  <span>একই ইমেইল বা মোবাইলে সাইনআপ করলেও অটো-যুক্ত হবে</span>
-                </li>
-              </ul>
-
-              <div className="pt-3 border-t border-[#F0EAE1]">
-                <button
-                  type="button"
-                  onClick={onNavigateClaim}
-                  className="text-xs font-semibold text-[#0E6B5C] hover:underline cursor-pointer"
-                >
-                  আগে পেমেন্ট করেছেন কিন্তু অ্যাকাউন্ট পাননি? এখান থেকে ক্লেইম করুন →
-                </button>
-              </div>
-            </aside>
           </div>
         )}
       </main>

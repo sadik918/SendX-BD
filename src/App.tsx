@@ -17,6 +17,7 @@ import { NotFoundPage } from './components/NotFoundPage';
 import { OfflineProvider } from './components/OfflineContext';
 import { PreferencesProvider, usePreferences } from './components/PreferencesContext';
 import { PublicClaimPaymentPage } from './components/PublicClaimPaymentPage';
+import { PublicPlanCheckoutPage } from './components/PublicPlanCheckoutPage';
 import { PublicRechargePage } from './components/PublicRechargePage';
 import { PublicStatusPage } from './components/PublicStatusPage';
 import { TenantSetupWizardPage } from './components/TenantSetupWizardPage';
@@ -513,29 +514,7 @@ function SendXApp({
     navigateTo,
   ]);
 
-  // Route legacy /checkout/:planId links straight into authenticated /login/plans?plan=... flow
-  useEffect(() => {
-    if (!authReady || tenantCtxLoading || tenantCtx?.notFoundSlug) return;
-    if (resolved.portal !== 'checkout' || !resolved.checkoutPlanId) return;
-    const planQuery = `?plan=${encodeURIComponent(resolved.checkoutPlanId)}`;
-    const plansTarget = buildTenantPrefixedPath(`/login/plans${planQuery}`, urlTenantSlug);
-    if (firebaseUser && userProfile) {
-      navigateTo(plansTarget, true);
-    } else {
-      sessionStorage.setItem(MERCHANT_NEXT_KEY, plansTarget);
-      navigateTo(buildTenantPrefixedPath(`/login${planQuery}`, urlTenantSlug), true);
-    }
-  }, [
-    authReady,
-    tenantCtxLoading,
-    tenantCtx?.notFoundSlug,
-    resolved.portal,
-    resolved.checkoutPlanId,
-    urlTenantSlug,
-    firebaseUser,
-    userProfile,
-    navigateTo,
-  ]);
+  // (Guest plan checkout routes /checkout/:planId render PublicPlanCheckoutPage directly — no login redirect)
 
   // Authenticated profile subscription (never clobber an already-bootstrapped profile with transient null)
   useEffect(() => {
@@ -1106,15 +1085,26 @@ function SendXApp({
       return <PublicRechargePage token={resolved.rechargeToken} maintenance={maintenance} />;
     }
 
-    // 1a-ii. Legacy Checkout Route (/checkout/:planId) -> redirects cleanly into /login/plans?plan=<id>
-    if (resolved.portal === 'checkout' && resolved.checkoutPlanId) {
+    // 1a-ii. Public Guest Plan Checkout (/checkout/:planId or /checkout/return)
+    if (resolved.portal === 'checkout') {
       return (
-        <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-[#FAF6F0] text-[#5A6A65]">
-          <BrandWordmark size="lg" />
-          <p className="text-sm font-medium">
-            {tr('পেমেন্ট পেজে নিয়ে যাওয়া হচ্ছে...', 'Taking you to checkout...')}
-          </p>
-        </div>
+        <PublicPlanCheckoutPage
+          planId={resolved.checkoutPlanId}
+          plans={plans}
+          plansLoading={plansLoading}
+          initialReturnRef={resolved.paymentReturnRef}
+          currentUserEmail={firebaseUser?.email ?? userProfile?.email ?? null}
+          currentUserName={userProfile?.name ?? firebaseUser?.displayName ?? null}
+          currentUserPhone={userProfile?.phone ?? null}
+          isMerchantSignedIn={Boolean(firebaseUser && userProfile?.role === 'customer')}
+          onNavigateHome={() => navigateTo(buildTenantPrefixedPath('/', urlTenantSlug))}
+          onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}
+          onOpenLogin={() => navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug))}
+          onCompleteToDashboard={(toastMsg) => {
+            if (toastMsg) showAuthToast('success', toastMsg);
+            navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug), true);
+          }}
+        />
       );
     }
 
@@ -1419,14 +1409,7 @@ function SendXApp({
           }
         }}
         onSelectPlan={(planId) => {
-          const planQuery = `?plan=${encodeURIComponent(planId)}`;
-          const plansTarget = buildTenantPrefixedPath(`/login/plans${planQuery}`, urlTenantSlug);
-          if (firebaseUser && userProfile) {
-            navigateTo(plansTarget);
-          } else {
-            sessionStorage.setItem(MERCHANT_NEXT_KEY, plansTarget);
-            navigateTo(buildTenantPrefixedPath(`/login${planQuery}`, urlTenantSlug));
-          }
+          navigateTo(buildTenantPrefixedPath(`/checkout/${encodeURIComponent(planId)}`, urlTenantSlug));
         }}
         onNavigateClaim={() => navigateTo(buildTenantPrefixedPath('/claim', urlTenantSlug))}
         onEnterPanel={() => navigateTo(buildTenantPrefixedPath('/login', urlTenantSlug))}

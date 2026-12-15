@@ -1,11 +1,14 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertTriangle,
   Ban,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
+  History,
   KeyRound,
   Lock,
   Pause,
@@ -46,13 +49,22 @@ import type {
   GatewayDeviceRecord,
   GatewayRemoteCommandRecord,
   SimAlertSettings,
+  SmsMessageRecord,
 } from '../../types/models';
 import {
+  buildEffectiveConnectionLogWithOfflineDetection,
+  dedupeGatewayDevices,
+  extractFlexibleTimestampMs,
+  formatGatewayDateTimeBn,
   getGatewayDisplayStatusLabelBn,
   getTodayDateKey,
   isGatewayDeviceBlocked,
   maskSimPhoneNumber,
+  mergeGatewayConnectionLogs,
   resolveGatewayDisplayStatus,
+  sanitizeGatewayConnectionLog,
+  type GatewayConnectionEventType,
+  type GatewayConnectionLogEntry,
   type GatewayDisplayStatus,
 } from '../../utils/gatewayRules';
 import {
@@ -75,6 +87,7 @@ interface AdminGatewayPhoneProps {
   adminUid: string;
   actorSession?: AdminActorSession;
   devices: GatewayDeviceRecord[];
+  messages?: SmsMessageRecord[];
   alerts: GatewayAlertRecord[];
   alertSettings: SimAlertSettings;
   commands: GatewayRemoteCommandRecord[];
@@ -87,11 +100,56 @@ interface PairingBaselineEntry {
   pairedAtMs: number;
 }
 
-function getTimestampMs(ts: GatewayDeviceRecord['pairedAt'] | undefined): number {
-  if (ts && typeof ts.toMillis === 'function') {
-    return ts.toMillis();
+const OFFLINE_LOG_STORAGE_KEY = 'sendx_gateway_offline_events_v1';
+
+function loadOfflineLogCache(): Record<string, GatewayConnectionLogEntry[]> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_LOG_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, GatewayConnectionLogEntry[]> = {};
+    for (const [uid, val] of Object.entries(parsed)) {
+      const cleaned = sanitizeGatewayConnectionLog(val);
+      if (cleaned.length > 0) {
+        out[uid] = cleaned;
+      }
+    }
+    return out;
+  } catch {
+    return {};
   }
-  return 0;
+}
+
+function saveOfflineLogCache(cache: Record<string, GatewayConnectionLogEntry[]>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(OFFLINE_LOG_STORAGE_KEY, JSON.stringify(cache));
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
+
+function getConnectionEventDotClass(event: GatewayConnectionEventType): string {
+  switch (event) {
+    case 'paired':
+    case 'reconnected':
+    case 'resumed':
+    case 'unblocked':
+      return 'bg-[#0E6B5C]';
+    case 'paused':
+      return 'bg-[#E9A426]';
+    case 'offline':
+      return 'bg-[#8C9A95]';
+    case 'disconnected':
+    case 'blocked':
+      return 'bg-[#9B1C1C]';
+  }
+}
+
+function getTimestampMs(ts: GatewayDeviceRecord['pairedAt'] | undefined): number {
+  return extractFlexibleTimestampMs(ts) ?? 0;
 }
 
 function formatCountdown(remainingMs: number): string {
@@ -151,6 +209,7 @@ export function AdminGatewayPhone({
   adminUid,
   actorSession = createOwnerActorSession(),
   devices,
+  messages = [],
   alerts,
   alertSettings,
   commands,
@@ -180,6 +239,13 @@ export function AdminGatewayPhone({
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
+  // Closed-by-default connection log expansion & exact last-connection timestamp tap toggle per card
+  const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
+  const [expandedExactSeen, setExpandedExactSeen] = useState<Record<string, boolean>>({});
+  const [offlineLogCache, setOfflineLogCache] = useState<
+    Record<string, GatewayConnectionLogEntry[]>
+  >(() => loadOfflineLogCache());
+
   // Snapshot of known devices when QR pairing modal opens, for instant auto-hide on connect
   const pairingBaselineRef = useRef<Map<string, PairingBaselineEntry>>(new Map());
   const autoHideHandledTokenRef = useRef<string | null>(null);
@@ -192,6 +258,67 @@ export function AdminGatewayPhone({
   const [testSmsPhone, setTestSmsPhone] = useState('');
   const [testSmsError, setTestSmsError] = useState<string | null>(null);
   const [testSmsSubmitting, setTestSmsSubmitting] = useState(false);
+
+  const todayKey = getTodayDateKey();
+  const dedupedDevices = useMemo(
+    () => dedupeGatewayDevices(devices, todayKey),
+    [devices, todayKey]
+  );
+
+  // Build effective connection log per physical phone (combines Firestore/Worker log + client offline-gap cache)
+  const effectiveLogsResult = useMemo(() => {
+    const byUid = new Map<string, GatewayConnectionLogEntry[]>();
+    const newOfflineByUid: Record<string, GatewayConnectionLogEntry> = {};
+
+    for (const dev of dedupedDevices) {
+      const uidKeys = [dev.uid, ...(dev.mergedUids ?? [])];
+      const cachedEntries = uidKeys.flatMap((k) => offlineLogCache[k] ?? []);
+      const lastSeenMs = dev.lastSeenAtMs ?? extractFlexibleTimestampMs(dev.lastSeenAt);
+      const firstPairedMs =
+        dev.firstPairedAtMs ??
+        dev.pairedAtMs ??
+        extractFlexibleTimestampMs(dev.firstPairedAt ?? dev.pairedAt);
+      const blockedAtMs = dev.blockedAtMs ?? extractFlexibleTimestampMs(dev.blockedAt);
+
+      const { log, newlyDetectedOfflineEvent } = buildEffectiveConnectionLogWithOfflineDetection({
+        existingLog: mergeGatewayConnectionLogs(dev.connectionLog, cachedEntries),
+        pairedAtMs: firstPairedMs,
+        lastSeenMs,
+        blockedAtMs,
+        status: dev.status,
+        paused: dev.paused,
+        blocked: isGatewayDeviceBlocked(dev),
+        nowMs,
+      });
+
+      byUid.set(dev.uid, log);
+      if (newlyDetectedOfflineEvent) {
+        newOfflineByUid[dev.uid] = newlyDetectedOfflineEvent;
+      }
+    }
+
+    return { byUid, newOfflineByUid };
+  }, [dedupedDevices, offlineLogCache, nowMs]);
+
+  useEffect(() => {
+    const pendingEntries = Object.entries(effectiveLogsResult.newOfflineByUid);
+    if (pendingEntries.length === 0) return;
+
+    setOfflineLogCache((prev) => {
+      let changed = false;
+      const next: Record<string, GatewayConnectionLogEntry[]> = { ...prev };
+      for (const [uid, ev] of pendingEntries) {
+        const merged = mergeGatewayConnectionLogs([ev], prev[uid]);
+        if (JSON.stringify(merged) !== JSON.stringify(prev[uid] ?? [])) {
+          next[uid] = merged;
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      saveOfflineLogCache(next);
+      return next;
+    });
+  }, [effectiveLogsResult.newOfflineByUid]);
 
   // Render QR in the browser whenever qrPayload updates
   useEffect(() => {
@@ -547,16 +674,15 @@ export function AdminGatewayPhone({
   const remainingMs = pairingData ? Math.max(0, pairingData.expiresAtMs - nowMs) : 0;
   const isCodeExpired = pairingData !== null && remainingMs <= 0;
 
-  const deviceGroups: Record<GatewayDisplayStatus, GatewayDeviceRecord[]> = {
+  const deviceGroups: Record<GatewayDisplayStatus, typeof dedupedDevices> = {
     online: [],
     paused: [],
     offline: [],
     disconnected: [],
     blocked: [],
   };
-  for (const d of devices) {
-    const lsMs =
-      d.lastSeenAt && typeof d.lastSeenAt.toMillis === 'function' ? d.lastSeenAt.toMillis() : null;
+  for (const d of dedupedDevices) {
+    const lsMs = d.lastSeenAtMs ?? extractFlexibleTimestampMs(d.lastSeenAt);
     const status = resolveGatewayDisplayStatus(d, lsMs, nowMs);
     deviceGroups[status].push(d);
   }
@@ -568,7 +694,6 @@ export function AdminGatewayPhone({
   ];
   const blockedDevices = deviceGroups.blocked;
   const activeDevices = [...deviceGroups.online, ...deviceGroups.paused, ...deviceGroups.offline];
-  const todayKey = getTodayDateKey();
 
   const lowBundleDevices = activeDevices.filter(
     (d) => d.lastAlertLevel && d.lastAlertLevel !== 'ok'
@@ -609,7 +734,8 @@ export function AdminGatewayPhone({
                 const rem = (dev.sims ?? []).reduce((s, sim) => s + (sim.bundleRemaining || 0), 0);
                 return (
                   <p key={dev.uid} className="tabular-nums">
-                    <strong>{dev.deviceName}</strong>: অবশিষ্ট <strong>{formatNumber(rem)} SMS</strong>
+                    <strong>{dev.model || dev.deviceName}</strong>: অবশিষ্ট{' '}
+                    <strong>{formatNumber(rem)} SMS</strong>
                     {rem <= 0 && alertSettings.hardStopOnEmptyStock
                       ? ' — হার্ড-স্টপ চালু থাকায় নতুন কাজ দেওয়া বন্ধ আছে।'
                       : ''}
@@ -662,7 +788,7 @@ export function AdminGatewayPhone({
       </div>
 
       {/* Empty State Honesty: show ONLY when zero devices exist at all */}
-      {devices.length === 0 ? (
+      {dedupedDevices.length === 0 ? (
         <div
           data-testid="gateway-empty-state"
           className="card-surface p-8 sm:p-10 border border-[#ECE5DA] text-center space-y-3"
@@ -724,12 +850,15 @@ export function AdminGatewayPhone({
                     {formatNumber(groupDevices.length)}টি ফোন
                   </span>
                 </div>
+
                 <div className="space-y-4">
                   {groupDevices.map((device) => {
                     const lastSeenMs =
-                      device.lastSeenAt && typeof device.lastSeenAt.toMillis === 'function'
-                        ? device.lastSeenAt.toMillis()
-                        : null;
+                      device.lastSeenAtMs ?? extractFlexibleTimestampMs(device.lastSeenAt);
+                    const firstPairedMs =
+                      device.firstPairedAtMs ??
+                      device.pairedAtMs ??
+                      extractFlexibleTimestampMs(device.firstPairedAt ?? device.pairedAt);
                     const displayStatus = resolveGatewayDisplayStatus(device, lastSeenMs, nowMs);
                     const statusStyle = getDisplayStatusBadgeStyle(displayStatus);
                     const statusLabel = getGatewayDisplayStatusLabelBn(displayStatus);
@@ -738,18 +867,57 @@ export function AdminGatewayPhone({
                       device.paused || device.status === 'disconnected';
                     const isDisconnected = device.status === 'disconnected';
                     const todaySent = device.todayDate === todayKey ? device.todaySentCount || 0 : 0;
+
+                    const deviceIdSet = new Set<string>(
+                      [device.uid, device.deviceId, ...(device.mergedUids ?? [])].filter(Boolean)
+                    );
+                    const sentFromMessages = messages.reduce((cnt, msg) => {
+                      if (
+                        (msg.status === 'sent' || msg.status === 'delivered') &&
+                        msg.claimedByDeviceId &&
+                        deviceIdSet.has(msg.claimedByDeviceId)
+                      ) {
+                        return cnt + 1;
+                      }
+                      return cnt;
+                    }, 0);
+                    const totalSentValue =
+                      typeof device.totalSentCount === 'number'
+                        ? Math.max(device.totalSentCount, sentFromMessages, todaySent)
+                        : sentFromMessages > 0
+                          ? Math.max(sentFromMessages, todaySent)
+                          : todaySent > 0
+                            ? todaySent
+                            : null;
+
                     const totalBundle = (device.sims ?? []).reduce(
                       (sum, s) => sum + (s.bundleRemaining || 0),
                       0
                     );
                     const totalBundleCapacity = (device.sims ?? []).reduce(
-                      (sum, s) => sum + (typeof s.bundleTotal === 'number' && s.bundleTotal > 0 ? s.bundleTotal : 0),
+                      (sum, s) =>
+                        sum + (typeof s.bundleTotal === 'number' && s.bundleTotal > 0 ? s.bundleTotal : 0),
                       0
                     );
+
+                    const primaryTitle = device.model || device.deviceName;
+                    const secondaryAlias =
+                      device.model &&
+                      device.deviceName &&
+                      device.deviceName.trim().toLowerCase() !== device.model.trim().toLowerCase()
+                        ? device.deviceName.trim()
+                        : null;
+
                     const isBusy = busyDeviceId === device.uid;
                     const deviceCommands = commands
-                      .filter((c) => c.deviceUid === device.uid)
+                      .filter((c) => deviceIdSet.has(c.deviceUid))
                       .slice(0, 8);
+                    const connectionLog = effectiveLogsResult.byUid.get(device.uid) ?? [];
+                    const isLogExpanded = Boolean(expandedLogs[device.uid]);
+                    const isExactSeenOpen = Boolean(expandedExactSeen[device.uid]);
+                    const exactLastSeenText = lastSeenMs
+                      ? formatGatewayDateTimeBn(lastSeenMs)
+                      : null;
 
                     return (
                       <div
@@ -759,378 +927,490 @@ export function AdminGatewayPhone({
                           isDisconnected ? 'border-[#F0D4D4] bg-[#FFFCFC]' : 'border-[#ECE5DA]'
                         }`}
                       >
-                    {/* Top Device Summary Row */}
-                    <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
-                      <div className="space-y-2 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2.5">
-                          <span
-                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${statusStyle.dotClass}`}
-                            aria-hidden="true"
-                          />
-                          <h2 className="text-lg font-bold text-[#122622] truncate">
-                            {device.deviceName}
-                          </h2>
-                          <span
-                            data-testid={`gateway-status-badge-${device.deviceId}`}
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-xs font-bold ${statusStyle.badgeClass}`}
-                          >
-                            {displayStatus === 'online' ? (
-                              <Wifi className="w-3.5 h-3.5" />
-                            ) : displayStatus === 'paused' ? (
-                              <Pause className="w-3.5 h-3.5" />
-                            ) : displayStatus === 'disconnected' ? (
-                              <Unplug className="w-3.5 h-3.5" />
-                            ) : (
-                              <WifiOff className="w-3.5 h-3.5" />
-                            )}
-                            {statusLabel}
-                          </span>
-                          {displayStatus === 'offline' && (
-                            <span className="text-xs font-medium text-[#5A6A65]">
-                              শেষ সংযোগ: {formatRelativeLastSeenBn(lastSeenMs, nowMs)}
-                            </span>
-                          )}
-                          {device.queuePaused && device.status === 'active' && (
-                            <span
-                              data-testid="badge-phone-paused"
-                              className="text-xs font-bold text-[#9B1C1C]"
-                            >
-                              · ফোন থেকে বিরতি
-                              {device.pauseReason ? ` (${device.pauseReason})` : ''}
-                            </span>
-                          )}
-                        </div>
-
-                        {/* Contextual Status Note for Paused / Disconnected */}
-                        {displayStatus === 'paused' && (
-                          <p className="text-xs text-[#8A5A00] leading-relaxed">
-                            ফোনটি সংযুক্ত আছে কিন্তু SMS পাঠানো সাময়িকভাবে বন্ধ রাখা হয়েছে। যেকোনো সময় &ldquo;আবার চালু করুন&rdquo; চাপলে নতুন QR ছাড়াই আবার কাজ শুরু করবে।
-                          </p>
-                        )}
-                        {isDisconnected && (
-                          <p className="text-xs text-[#7F1D1D] leading-relaxed">
-                            ফোনটি বর্তমানে বিচ্ছিন্ন অবস্থায় আছে। একই ফোন পুনরায় সক্রিয় করতে &ldquo;আবার চালু করুন&rdquo; চাপুন অথবা নতুন QR দিয়ে পেয়ার করুন।
-                          </p>
-                        )}
-
-                        {/* Masked Device Key + Bound Licence Status */}
-                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#4E5E59]">
-                          <span className="inline-flex items-center gap-1.5 font-mono text-[#122622]">
-                            <Lock className="w-3.5 h-3.5 brand-text" />
-                            <span data-testid="masked-device-key">{device.maskedKey}</span>
-                            <span className="font-sans font-semibold brand-text">সংরক্ষিত</span>
-                          </span>
-                          {device.licenceId && (
-                            <span className="inline-flex items-center gap-1 font-medium text-[#3B4B46]">
-                              <KeyRound className="w-3.5 h-3.5 text-[#E9A426]" />
-                              লাইসেন্স:{' '}
-                              <strong
-                                className={
-                                  device.licenceStatus === 'revoked' ||
-                                  device.licenceStatus === 'expired'
-                                    ? 'text-[#9B1C1C]'
-                                    : 'brand-text'
-                                }
-                              >
-                                {getLicenceStatusLabelBn(device.licenceStatus || 'active')}
-                              </strong>
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Device Actions Row: Pause/Resume, Test Connection, Permanent Disconnect, Block */}
-                      {(canRemoteControl || canPairDisconnect) && (
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          {canRemoteControl && (
-                            <button
-                              type="button"
-                              data-testid={`gateway-pause-toggle-${device.deviceId}`}
-                              disabled={isBusy}
-                              onClick={() => void handleTogglePause(device)}
-                              className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
-                                isPausedOrDisconnected
-                                  ? 'brand-bg text-white hover:opacity-95'
-                                  : 'border border-[#E9A426] bg-[#FFFDF7] text-[#8A5A00] hover:bg-[#FEF7E6]'
-                              }`}
-                            >
-                              {isPausedOrDisconnected ? (
-                                <>
-                                  <Play className="w-4 h-4" />
-                                  {isBusy ? 'চালু হচ্ছে...' : 'আবার চালু করুন'}
-                                </>
-                              ) : (
-                                <>
-                                  <Pause className="w-4 h-4" />
-                                  {isBusy ? 'বন্ধ হচ্ছে...' : 'সাময়িক বন্ধ করুন'}
-                                </>
-                              )}
-                            </button>
-                          )}
-
-                          {canRemoteControl && !isDisconnected && (
-                            <button
-                              type="button"
-                              data-testid={`gateway-test-conn-${device.deviceId}`}
-                              disabled={busyRemoteKey !== null || isBusy}
-                              onClick={() => void handleSendRemoteCommand(device, 'sync_now')}
-                              className="btn-secondary-teal min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
-                            >
-                              <RefreshCw className="w-4 h-4" />
-                              সংযোগ পরীক্ষা
-                            </button>
-                          )}
-
-                          {canPairDisconnect && !isDisconnected && (
-                            <button
-                              type="button"
-                              data-testid={`gateway-disconnect-btn-${device.deviceId}`}
-                              disabled={isBusy}
-                              onClick={() => setDisconnectTarget(device)}
-                              className="min-h-[42px] px-3 py-2 rounded-xl text-sm font-semibold text-[#9B1C1C] hover:bg-[#FDF2F2] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
-                            >
-                              <Unplug className="w-4 h-4" />
-                              স্থায়ীভাবে বিচ্ছিন্ন করুন
-                            </button>
-                          )}
-
-                          {canPairDisconnect && (
-                            <button
-                              type="button"
-                              data-testid={`gateway-block-btn-${device.deviceId}`}
-                              disabled={isBusy}
-                              onClick={() => setBlockTarget({ device, blocked: true })}
-                              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#F0C8C8] bg-[#FDF2F2] text-sm font-semibold text-[#9B1C1C] hover:bg-[#FBE2E2] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
-                            >
-                              <Ban className="w-4 h-4" />
-                              ব্লক করুন
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Metadata Grid */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
-                      <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
-                        <div className="text-[11px] font-medium text-[#5A6A65]">যুক্ত হওয়ার তারিখ</div>
-                        <div className="text-xs sm:text-sm font-semibold text-[#122622] tabular-nums mt-0.5">
-                          {formatDateTime(device.pairedAt)}
-                        </div>
-                      </div>
-                      <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
-                        <div className="text-[11px] font-medium text-[#5A6A65]">শেষ সংযোগ</div>
-                        <div
-                          data-testid="device-last-seen-relative"
-                          className={`text-xs sm:text-sm font-semibold mt-0.5 ${
-                            isOnlineNow ? 'brand-text' : 'text-[#122622]'
-                          }`}
-                        >
-                          {formatRelativeLastSeenBn(lastSeenMs, nowMs)}
-                        </div>
-                        {lastSeenMs && (
-                          <div className="text-[11px] text-[#6B7A75] tabular-nums mt-0.5">
-                            {formatDateTime(device.lastSeenAt)}
-                          </div>
-                        )}
-                      </div>
-                      <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
-                        <div className="text-[11px] font-medium text-[#5A6A65]">আজ পাঠানো হয়েছে</div>
-                        <div
-                          data-testid="device-today-sent"
-                          className="text-base font-bold brand-text tabular-nums mt-0.5"
-                        >
-                          {formatNumber(todaySent)} SMS
-                        </div>
-                      </div>
-                      <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
-                        <div className="text-[11px] font-medium text-[#5A6A65]">ফোন SIM বান্ডেল বাকি</div>
-                        <div
-                          className={`text-base font-bold tabular-nums mt-0.5 ${
-                            device.lastAlertLevel !== 'ok' ? 'text-[#9B1C1C]' : 'text-[#122622]'
-                          }`}
-                        >
-                          {device.sims && device.sims.length > 0
-                            ? `${formatNumber(totalBundle)}${totalBundleCapacity > 0 ? ` / ${formatNumber(totalBundleCapacity)}` : ''} SMS`
-                            : 'রিপোর্ট নেই'}
-                        </div>
-                        {device.sims && device.sims.length > 0 && (
-                          <div className="text-[11px] text-[#5A6A65] tabular-nums mt-0.5 truncate">
-                            {isOnlineNow
-                              ? 'ফোন থেকে sync করা'
-                              : `শেষ sync: ${formatRelativeLastSeenBn(lastSeenMs, nowMs)}, ফোন অফলাইন`}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Remote Tools (for active devices) */}
-                    {!isDisconnected && (
-                      <div className="space-y-3 pt-2 border-t border-[#F0EAE1]">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="text-xs font-semibold text-[#4E5E59] inline-flex items-center gap-1.5">
-                            <Radio className="w-3.5 h-3.5 brand-text" />
-                            রিমোট টুলস (পরবর্তী হার্টবিটে ফোনে পৌঁছাবে)
-                          </div>
-                        </div>
-                        {canRemoteControl ? (
-                          <div className="flex flex-wrap gap-2.5">
-                            <button
-                              type="button"
-                              data-testid={`remote-sync-${device.deviceId}`}
-                              disabled={busyRemoteKey !== null}
-                              onClick={() => void handleSendRemoteCommand(device, 'sync_now')}
-                              className="btn-secondary-teal min-h-[42px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
-                            >
-                              <RefreshCw className="w-4 h-4" />
-                              এখনই সিঙ্ক করুন
-                            </button>
-                            <button
-                              type="button"
-                              data-testid={`remote-test-sms-${device.deviceId}`}
-                              disabled={busyRemoteKey !== null}
-                              onClick={() => {
-                                setTestSmsTarget({ device });
-                                setTestSmsPhone('');
-                                setTestSmsError(null);
-                              }}
-                              className="min-h-[42px] px-4 py-2 rounded-xl brand-soft-bg hover:opacity-90 text-xs sm:text-sm font-semibold brand-text inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
-                            >
-                              <Send className="w-4 h-4" />
-                              টেস্ট SMS পাঠান
-                            </button>
-                          </div>
-                        ) : (
-                          <p className="text-xs text-[#6B7A75]">
-                            রিমোট কমান্ড পাঠানোর অনুমতি আপনার অ্যাকাউন্টে নেই (শুধুমাত্র দেখার অনুমতি)।
-                          </p>
-                        )}
-
-                        {/* Per-Phone Remote Command History */}
-                        {deviceCommands.length > 0 && (
-                          <div
-                            data-testid={`remote-command-history-${device.deviceId}`}
-                            className="rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] p-3.5 space-y-2.5"
-                          >
-                            <div className="text-xs font-semibold text-[#4E5E59] flex items-center gap-1.5">
-                              <Clock className="w-3.5 h-3.5" />
-                              সাম্প্রতিক রিমোট কমান্ড
-                            </div>
-                            <div className="divide-y divide-[#EAE2D6]">
-                              {deviceCommands.map((cmd) => {
-                                const createdMs =
-                                  cmd.createdAt && typeof cmd.createdAt.toMillis === 'function'
-                                    ? cmd.createdAt.toMillis()
-                                    : null;
-                                const sentMs =
-                                  cmd.sentAt && typeof cmd.sentAt.toMillis === 'function'
-                                    ? cmd.sentAt.toMillis()
-                                    : null;
-                                const effectiveStatus = getEffectiveRemoteCommandStatus({
-                                  status: cmd.status,
-                                  createdAtMs: createdMs,
-                                  sentAtMs: sentMs,
-                                  nowMs,
-                                });
-                                return (
-                                  <div
-                                    key={cmd.id}
-                                    className="py-2 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-2 text-xs"
-                                  >
-                                    <div className="min-w-0 space-y-0.5">
-                                      <div className="font-semibold text-[#122622] flex flex-wrap items-center gap-x-2">
-                                        <span>{getRemoteCommandTypeLabelBn(cmd.command)}</span>
-                                        {cmd.testNumberMasked && (
-                                          <span className="font-mono text-[#4E5E59]">
-                                            ({cmd.testNumberMasked})
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="text-[11px] text-[#5A6A65] tabular-nums">
-                                        {formatDateTime(cmd.createdAt)}
-                                        {cmd.resultNote ? ` · ${cmd.resultNote}` : ''}
-                                      </div>
-                                    </div>
-                                    <div className="flex items-center gap-2 shrink-0">
-                                      <span className={statusColorClass(effectiveStatus)}>
-                                        {getRemoteCommandStatusLabelBn(effectiveStatus)}
-                                      </span>
-                                      {effectiveStatus === 'timed_out' && canRemoteControl && (
-                                        <button
-                                          type="button"
-                                          disabled={busyRemoteKey !== null}
-                                          onClick={() => void handleResendCommand(device, cmd)}
-                                          className="btn-secondary-teal min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-60"
-                                        >
-                                          <RotateCcw className="w-3 h-3" />
-                                          পুনরায় পাঠান
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Reported SIMs */}
-                    <div className="space-y-2 pt-2 border-t border-[#F0EAE1]">
-                      <div className="text-xs font-semibold text-[#4E5E59]">ফোন থেকে প্রাপ্ত SIM তথ্য</div>
-                      {!device.sims || device.sims.length === 0 ? (
-                        <p className="text-xs text-[#6B7A75]">
-                          এই ফোন থেকে এখনও কোনো SIM তথ্য পাঠানো হয়নি।
-                        </p>
-                      ) : (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          {device.sims.map((sim, idx) => (
-                            <div
-                              key={`${sim.slot}-${idx}`}
-                              className="rounded-xl border border-[#ECE5DA] px-4 py-3 flex items-center justify-between gap-3 bg-white"
-                            >
-                              <div className="min-w-0">
-                                <div className="text-sm font-bold text-[#122622]">
-                                  SIM {sim.slot} · {sim.operator}
-                                </div>
-                                <div className="font-mono text-xs text-[#4E5E59] tabular-nums truncate">
-                                  {sim.number || 'নম্বর অজানা'}
-                                </div>
-                                {sim.bundleExpiry && (
-                                  <div className="text-[11px] text-[#6B7A75] tabular-nums mt-0.5">
-                                    মেয়াদ: {sim.bundleExpiry}
-                                  </div>
-                                )}
+                        {/* Card Header: Phone Model + Status Badge + Always-Visible Last Connection */}
+                        <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+                          <div className="space-y-2.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2.5">
+                              <div className="w-9 h-9 rounded-xl brand-soft-bg brand-text flex items-center justify-center shrink-0">
+                                <Smartphone className="w-4 h-4" />
                               </div>
-                              <div className="text-right shrink-0">
-                                <div
-                                  className={`text-base font-bold tabular-nums ${
-                                    sim.bundleRemaining <= alertSettings.thresholdLow
-                                      ? 'text-[#9B1C1C]'
-                                      : sim.bundleRemaining <= alertSettings.thresholdHigh
-                                        ? 'text-[#A66E0A]'
+                              <h2 className="text-lg font-bold text-[#122622] truncate">
+                                {primaryTitle}
+                              </h2>
+                              <span
+                                data-testid={`gateway-status-badge-${device.deviceId}`}
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-xs font-bold ${statusStyle.badgeClass}`}
+                              >
+                                {displayStatus === 'online' ? (
+                                  <Wifi className="w-3.5 h-3.5" />
+                                ) : displayStatus === 'paused' ? (
+                                  <Pause className="w-3.5 h-3.5" />
+                                ) : displayStatus === 'disconnected' ? (
+                                  <Unplug className="w-3.5 h-3.5" />
+                                ) : (
+                                  <WifiOff className="w-3.5 h-3.5" />
+                                )}
+                                {statusLabel}
+                              </span>
+                            </div>
+
+                            {/* Always-Visible Last Connection (Tap/Hover for exact date-time) */}
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  lastSeenMs &&
+                                  setExpandedExactSeen((prev) => ({
+                                    ...prev,
+                                    [device.uid]: !prev[device.uid],
+                                  }))
+                                }
+                                title={exactLastSeenText ?? 'এখনো কোনো সংযোগ নেই'}
+                                className={`inline-flex items-center gap-1.5 text-xs font-semibold rounded-lg px-2.5 py-1 bg-[#FAF6F0] border border-[#ECE5DA] ${
+                                  lastSeenMs ? 'cursor-pointer hover:border-[#0E6B5C]/40' : 'cursor-default'
+                                } ${isOnlineNow ? 'brand-text' : 'text-[#3B4B46]'}`}
+                              >
+                                <Clock className="w-3.5 h-3.5 shrink-0" />
+                                <span>শেষ সংযোগ:</span>
+                                <span data-testid="device-last-seen-relative">
+                                  {formatRelativeLastSeenBn(lastSeenMs, nowMs)}
+                                </span>
+                                {isExactSeenOpen && exactLastSeenText && (
+                                  <span className="text-[11px] font-medium text-[#5A6A65] tabular-nums ml-1">
+                                    ({exactLastSeenText})
+                                  </span>
+                                )}
+                              </button>
+
+                              {device.queuePaused && device.status === 'active' && (
+                                <span
+                                  data-testid="badge-phone-paused"
+                                  className="text-xs font-bold text-[#9B1C1C]"
+                                >
+                                  ফোন থেকে বিরতি
+                                  {device.pauseReason ? ` (${device.pauseReason})` : ''}
+                                </span>
+                              )}
+                            </div>
+
+                            {/* Contextual Status Note for Paused / Disconnected */}
+                            {displayStatus === 'paused' && (
+                              <p className="text-xs text-[#8A5A00] leading-relaxed">
+                                ফোনটি সংযুক্ত আছে কিন্তু SMS পাঠানো সাময়িকভাবে বন্ধ রাখা হয়েছে। যেকোনো সময় &ldquo;আবার চালু করুন&rdquo; চাপলে নতুন QR ছাড়াই আবার কাজ শুরু করবে।
+                              </p>
+                            )}
+                            {isDisconnected && (
+                              <p className="text-xs text-[#7F1D1D] leading-relaxed">
+                                ফোনটি বর্তমানে বিচ্ছিন্ন অবস্থায় আছে। একই ফোন পুনরায় সক্রিয় করতে &ldquo;আবার চালু করুন&rdquo; চাপুন অথবা নতুন QR দিয়ে পেয়ার করুন।
+                              </p>
+                            )}
+
+                            {/* Device Alias (if custom), Masked Device Key & Licence */}
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#4E5E59]">
+                              {secondaryAlias && (
+                                <span className="font-semibold text-[#122622]">
+                                  নাম: {secondaryAlias}
+                                </span>
+                              )}
+                              <span className="inline-flex items-center gap-1.5 font-mono text-[#122622]">
+                                <Lock className="w-3.5 h-3.5 brand-text" />
+                                <span data-testid="masked-device-key">{device.maskedKey}</span>
+                                <span className="font-sans font-semibold brand-text">সংরক্ষিত</span>
+                              </span>
+                              {device.licenceId && (
+                                <span className="inline-flex items-center gap-1 font-medium text-[#3B4B46]">
+                                  <KeyRound className="w-3.5 h-3.5 text-[#E9A426]" />
+                                  লাইসেন্স:{' '}
+                                  <strong
+                                    className={
+                                      device.licenceStatus === 'revoked' ||
+                                      device.licenceStatus === 'expired'
+                                        ? 'text-[#9B1C1C]'
                                         : 'brand-text'
+                                    }
+                                  >
+                                    {getLicenceStatusLabelBn(device.licenceStatus || 'active')}
+                                  </strong>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Tidy Action Buttons */}
+                          {(canRemoteControl || canPairDisconnect) && (
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              {canRemoteControl && (
+                                <button
+                                  type="button"
+                                  data-testid={`gateway-pause-toggle-${device.deviceId}`}
+                                  disabled={isBusy}
+                                  onClick={() => void handleTogglePause(device)}
+                                  className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
+                                    isPausedOrDisconnected
+                                      ? 'brand-bg text-white hover:opacity-95'
+                                      : 'border border-[#E9A426] bg-[#FFFDF7] text-[#8A5A00] hover:bg-[#FEF7E6]'
                                   }`}
                                 >
-                                  {formatNumber(sim.bundleRemaining)}
-                                  {typeof sim.bundleTotal === 'number' && sim.bundleTotal > 0 ? (
-                                    <span className="text-xs font-medium text-[#6B7A75]">
-                                      {' '}
-                                      / {formatNumber(sim.bundleTotal)}
-                                    </span>
-                                  ) : null}
+                                  {isPausedOrDisconnected ? (
+                                    <>
+                                      <Play className="w-4 h-4" />
+                                      {isBusy ? 'চালু হচ্ছে...' : 'আবার চালু করুন'}
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Pause className="w-4 h-4" />
+                                      {isBusy ? 'বন্ধ হচ্ছে...' : 'সাময়িক বন্ধ করুন'}
+                                    </>
+                                  )}
+                                </button>
+                              )}
+
+                              {canRemoteControl && !isDisconnected && (
+                                <button
+                                  type="button"
+                                  data-testid={`gateway-test-conn-${device.deviceId}`}
+                                  disabled={busyRemoteKey !== null || isBusy}
+                                  onClick={() => void handleSendRemoteCommand(device, 'sync_now')}
+                                  className="btn-secondary-teal min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+                                >
+                                  <RefreshCw className="w-4 h-4" />
+                                  সংযোগ পরীক্ষা
+                                </button>
+                              )}
+
+                              {canPairDisconnect && !isDisconnected && (
+                                <button
+                                  type="button"
+                                  data-testid={`gateway-disconnect-btn-${device.deviceId}`}
+                                  disabled={isBusy}
+                                  onClick={() => setDisconnectTarget(device)}
+                                  className="min-h-[42px] px-3 py-2 rounded-xl text-sm font-semibold text-[#9B1C1C] hover:bg-[#FDF2F2] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                                >
+                                  <Unplug className="w-4 h-4" />
+                                  স্থায়ীভাবে বিচ্ছিন্ন করুন
+                                </button>
+                              )}
+
+                              {canPairDisconnect && (
+                                <button
+                                  type="button"
+                                  data-testid={`gateway-block-btn-${device.deviceId}`}
+                                  disabled={isBusy}
+                                  onClick={() => setBlockTarget({ device, blocked: true })}
+                                  className="min-h-[42px] px-3.5 py-2 rounded-xl border border-[#F0C8C8] bg-[#FDF2F2] text-sm font-semibold text-[#9B1C1C] hover:bg-[#FBE2E2] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                                >
+                                  <Ban className="w-4 h-4" />
+                                  ব্লক করুন
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Clean Phone Info Grid (Label + Value only, honest "—" when not reported) */}
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+                          <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
+                            <div className="text-[11px] font-medium text-[#5A6A65]">Android ভার্সন</div>
+                            <div className="text-xs sm:text-sm font-semibold text-[#122622] mt-0.5 truncate">
+                              {device.androidVersion || '—'}
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
+                            <div className="text-[11px] font-medium text-[#5A6A65]">অ্যাপ ভার্সন</div>
+                            <div className="text-xs sm:text-sm font-semibold text-[#122622] tabular-nums mt-0.5 truncate">
+                              {device.appVersion || '—'}
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
+                            <div className="text-[11px] font-medium text-[#5A6A65]">ব্যাটারি</div>
+                            <div
+                              className={`text-xs sm:text-sm font-semibold tabular-nums mt-0.5 truncate ${
+                                typeof device.batteryLevel === 'number' && device.batteryLevel <= 20
+                                  ? 'text-[#9B1C1C]'
+                                  : 'text-[#122622]'
+                              }`}
+                            >
+                              {typeof device.batteryLevel === 'number'
+                                ? `${formatNumber(device.batteryLevel)}%${device.batteryCharging ? ' (চার্জ হচ্ছে)' : ''}`
+                                : '—'}
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
+                            <div className="text-[11px] font-medium text-[#5A6A65]">নেটওয়ার্ক</div>
+                            <div className="text-xs sm:text-sm font-semibold text-[#122622] mt-0.5 truncate">
+                              {device.networkType || '—'}
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
+                            <div className="text-[11px] font-medium text-[#5A6A65]">প্রথম যুক্ত হয়েছে</div>
+                            <div className="text-xs sm:text-sm font-semibold text-[#122622] tabular-nums mt-0.5 truncate">
+                              {firstPairedMs ? formatGatewayDateTimeBn(firstPairedMs) : '—'}
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
+                            <div className="text-[11px] font-medium text-[#5A6A65]">আজ পাঠানো</div>
+                            <div
+                              data-testid="device-today-sent"
+                              className="text-sm sm:text-base font-bold brand-text tabular-nums mt-0.5"
+                            >
+                              {formatNumber(todaySent)} SMS
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
+                            <div className="text-[11px] font-medium text-[#5A6A65]">মোট পাঠানো SMS</div>
+                            <div className="text-sm sm:text-base font-bold text-[#122622] tabular-nums mt-0.5">
+                              {totalSentValue !== null ? `${formatNumber(totalSentValue)} SMS` : '—'}
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl bg-[#FAF6F0] px-3.5 py-2.5">
+                            <div className="text-[11px] font-medium text-[#5A6A65]">ফোন SIM বান্ডেল বাকি</div>
+                            <div
+                              className={`text-sm sm:text-base font-bold tabular-nums mt-0.5 ${
+                                device.lastAlertLevel !== 'ok' ? 'text-[#9B1C1C]' : 'text-[#122622]'
+                              }`}
+                            >
+                              {device.sims && device.sims.length > 0
+                                ? `${formatNumber(totalBundle)}${totalBundleCapacity > 0 ? ` / ${formatNumber(totalBundleCapacity)}` : ''} SMS`
+                                : '—'}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Reported SIMs (SIM 1 & SIM 2 number + bundle remaining) */}
+                        <div className="space-y-2.5 pt-2 border-t border-[#F0EAE1]">
+                          <div className="text-xs font-semibold text-[#4E5E59]">SIM ও বান্ডেল তথ্য</div>
+                          {!device.sims || device.sims.length === 0 ? (
+                            <p className="text-xs text-[#6B7A75]">
+                              এই ফোন থেকে এখনও কোনো SIM তথ্য পাঠানো হয়নি।
+                            </p>
+                          ) : (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              {device.sims.map((sim, idx) => (
+                                <div
+                                  key={`${sim.slot}-${idx}`}
+                                  className="rounded-xl border border-[#ECE5DA] px-4 py-3 flex items-center justify-between gap-3 bg-white"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="text-sm font-bold text-[#122622]">
+                                      SIM {formatNumber(sim.slot)} · {sim.operator || '—'}
+                                    </div>
+                                    <div className="font-mono text-xs text-[#4E5E59] tabular-nums truncate mt-0.5">
+                                      {sim.number ? sim.number : '—'}
+                                    </div>
+                                    {sim.bundleExpiry && (
+                                      <div className="text-[11px] text-[#6B7A75] tabular-nums mt-0.5">
+                                        মেয়াদ: {sim.bundleExpiry}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div className="text-right shrink-0">
+                                    <div
+                                      className={`text-base font-bold tabular-nums ${
+                                        sim.bundleRemaining <= alertSettings.thresholdLow
+                                          ? 'text-[#9B1C1C]'
+                                          : sim.bundleRemaining <= alertSettings.thresholdHigh
+                                            ? 'text-[#A66E0A]'
+                                            : 'brand-text'
+                                      }`}
+                                    >
+                                      {formatNumber(sim.bundleRemaining)}
+                                      {typeof sim.bundleTotal === 'number' && sim.bundleTotal > 0 ? (
+                                        <span className="text-xs font-medium text-[#6B7A75]">
+                                          {' '}
+                                          / {formatNumber(sim.bundleTotal)}
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <div className="text-[11px] text-[#5A6A65]">SMS বাকি</div>
+                                  </div>
                                 </div>
-                                <div className="text-[11px] text-[#5A6A65]">
-                                  SMS বাকি · {isOnlineNow ? 'ফোন থেকে sync করা' : 'অফলাইন'}
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Remote Tools (for non-disconnected devices) */}
+                        {!isDisconnected && (
+                          <div className="space-y-3 pt-2 border-t border-[#F0EAE1]">
+                            <div className="text-xs font-semibold text-[#4E5E59] inline-flex items-center gap-1.5">
+                              <Radio className="w-3.5 h-3.5 brand-text" />
+                              রিমোট টুলস (পরবর্তী হার্টবিটে ফোনে পৌঁছাবে)
+                            </div>
+                            {canRemoteControl ? (
+                              <div className="flex flex-wrap gap-2.5">
+                                <button
+                                  type="button"
+                                  data-testid={`remote-sync-${device.deviceId}`}
+                                  disabled={busyRemoteKey !== null}
+                                  onClick={() => void handleSendRemoteCommand(device, 'sync_now')}
+                                  className="btn-secondary-teal min-h-[42px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                                >
+                                  <RefreshCw className="w-4 h-4" />
+                                  এখনই সিঙ্ক করুন
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`remote-test-sms-${device.deviceId}`}
+                                  disabled={busyRemoteKey !== null}
+                                  onClick={() => {
+                                    setTestSmsTarget({ device });
+                                    setTestSmsPhone('');
+                                    setTestSmsError(null);
+                                  }}
+                                  className="min-h-[42px] px-4 py-2 rounded-xl brand-soft-bg hover:opacity-90 text-xs sm:text-sm font-semibold brand-text inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                                >
+                                  <Send className="w-4 h-4" />
+                                  টেস্ট SMS পাঠান
+                                </button>
+                              </div>
+                            ) : (
+                              <p className="text-xs text-[#6B7A75]">
+                                রিমোট কমান্ড পাঠানোর অনুমতি আপনার অ্যাকাউন্টে নেই (শুধুমাত্র দেখার অনুমতি)।
+                              </p>
+                            )}
+
+                            {/* Per-Phone Remote Command History */}
+                            {deviceCommands.length > 0 && (
+                              <div
+                                data-testid={`remote-command-history-${device.deviceId}`}
+                                className="rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] p-3.5 space-y-2.5"
+                              >
+                                <div className="text-xs font-semibold text-[#4E5E59] flex items-center gap-1.5">
+                                  <Clock className="w-3.5 h-3.5" />
+                                  সাম্প্রতিক রিমোট কমান্ড
+                                </div>
+                                <div className="divide-y divide-[#EAE2D6]">
+                                  {deviceCommands.map((cmd) => {
+                                    const createdMs = extractFlexibleTimestampMs(cmd.createdAt);
+                                    const sentMs = extractFlexibleTimestampMs(cmd.sentAt);
+                                    const effectiveStatus = getEffectiveRemoteCommandStatus({
+                                      status: cmd.status,
+                                      createdAtMs: createdMs,
+                                      sentAtMs: sentMs,
+                                      nowMs,
+                                    });
+                                    return (
+                                      <div
+                                        key={cmd.id}
+                                        className="py-2 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-2 text-xs"
+                                      >
+                                        <div className="min-w-0 space-y-0.5">
+                                          <div className="font-semibold text-[#122622] flex flex-wrap items-center gap-x-2">
+                                            <span>{getRemoteCommandTypeLabelBn(cmd.command)}</span>
+                                            {cmd.testNumberMasked && (
+                                              <span className="font-mono text-[#4E5E59]">
+                                                ({cmd.testNumberMasked})
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="text-[11px] text-[#5A6A65] tabular-nums">
+                                            {formatGatewayDateTimeBn(cmd.createdAt)}
+                                            {cmd.resultNote ? ` · ${cmd.resultNote}` : ''}
+                                          </div>
+                                        </div>
+                                        <div className="flex items-center gap-2 shrink-0">
+                                          <span className={statusColorClass(effectiveStatus)}>
+                                            {getRemoteCommandStatusLabelBn(effectiveStatus)}
+                                          </span>
+                                          {effectiveStatus === 'timed_out' && canRemoteControl && (
+                                            <button
+                                              type="button"
+                                              disabled={busyRemoteKey !== null}
+                                              onClick={() => void handleResendCommand(device, cmd)}
+                                              className="btn-secondary-teal min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-60"
+                                            >
+                                              <RotateCcw className="w-3 h-3" />
+                                              পুনরায় পাঠান
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Collapsible Per-Phone Connection Log (Closed by default, max 20 events) */}
+                        <div className="pt-2 border-t border-[#F0EAE1]">
+                          <button
+                            type="button"
+                            data-testid={`connection-log-toggle-${device.deviceId}`}
+                            aria-expanded={isLogExpanded}
+                            onClick={() =>
+                              setExpandedLogs((prev) => ({
+                                ...prev,
+                                [device.uid]: !prev[device.uid],
+                              }))
+                            }
+                            className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] hover:border-[#0E6B5C]/40 flex items-center justify-between gap-2 text-xs font-semibold text-[#122622] transition-colors cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <History className="w-3.5 h-3.5 brand-text shrink-0" />
+                              <span>সংযোগের লগ</span>
+                              <span className="px-2 py-0.5 rounded-md bg-white border border-[#ECE5DA] text-[11px] font-bold text-[#4E5E59] tabular-nums">
+                                {formatNumber(connectionLog.length)}
+                              </span>
+                            </span>
+                            {isLogExpanded ? (
+                              <ChevronUp className="w-4 h-4 text-[#5A6A65] shrink-0" />
+                            ) : (
+                              <ChevronDown className="w-4 h-4 text-[#5A6A65] shrink-0" />
+                            )}
+                          </button>
+
+                          {isLogExpanded && (
+                            <div
+                              data-testid={`connection-log-panel-${device.deviceId}`}
+                              className="mt-2.5 rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] p-3.5"
+                            >
+                              {connectionLog.length === 0 ? (
+                                <p className="text-xs text-[#6B7A75]">
+                                  এখনো কোনো সংযোগের পরিবর্তন রেকর্ড হয়নি।
+                                </p>
+                              ) : (
+                                <ul className="divide-y divide-[#EAE2D6]">
+                                  {connectionLog.map((ev) => (
+                                    <li
+                                      key={ev.id}
+                                      className="py-2 first:pt-0 last:pb-0 flex items-start justify-between gap-3 text-xs"
+                                    >
+                                      <div className="flex items-start gap-2 min-w-0">
+                                        <span
+                                          className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${getConnectionEventDotClass(ev.event)}`}
+                                          aria-hidden="true"
+                                        />
+                                        <div className="min-w-0">
+                                          <div className="font-semibold text-[#122622]">
+                                            {ev.labelBn}
+                                          </div>
+                                          {ev.noteBn && (
+                                            <div className="text-[11px] text-[#5A6A65] break-words">
+                                              {ev.noteBn}
+                                            </div>
+                                          )}
+                                        </div>
+                                      </div>
+                                      <span className="text-[11px] text-[#5A6A65] tabular-nums shrink-0 text-right">
+                                        {formatGatewayDateTimeBn(ev.timestampMs)}
+                                      </span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
                             </div>
-                          ))}
+                          )}
                         </div>
-                      )}
-                    </div>
-                  </div>
+                      </div>
                     );
                   })}
                 </div>
@@ -1157,67 +1437,125 @@ export function AdminGatewayPhone({
                 data-testid="blocked-gateway-devices-section"
                 className="card-surface p-5 sm:p-6 border border-[#E6C7C7] bg-[#FFFDFD] space-y-4"
               >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Ban className="w-5 h-5 text-[#9B1C1C]" />
-                  <h2 className="text-base font-bold text-[#122622]">ব্লক করা ডিভাইসসমূহ</h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Ban className="w-5 h-5 text-[#9B1C1C]" />
+                    <h2 className="text-base font-bold text-[#122622]">ব্লক করা ডিভাইসসমূহ</h2>
+                  </div>
+                  <span className="text-xs font-semibold text-[#5A6A65] tabular-nums">
+                    {formatNumber(blockedDevices.length)}টি ডিভাইস
+                  </span>
                 </div>
-                <span className="text-xs font-semibold text-[#5A6A65] tabular-nums">
-                  {blockedDevices.length}টি ডিভাইস
-                </span>
-              </div>
-              <p className="text-xs text-[#5A6A65] leading-relaxed">
-                ব্লক করা ফোনগুলো সার্ভারে সংযোগ বা নতুন QR পেয়ার করতে পারবে না। পুনরায় ব্যবহারের অনুমতি দিতে আনব্লক করুন।
-              </p>
-              <div className="divide-y divide-[#F0E3E3]">
-                {blockedDevices.map((dev) => {
-                  const isBusy = busyDeviceId === dev.uid;
-                  const maskedSims = (dev.sims ?? []).map(
-                    (s) => `SIM ${s.slot}${s.operator ? ` (${s.operator})` : ''}: ${maskSimPhoneNumber(s.number)}`
-                  );
-                  const blockedStyle = getDisplayStatusBadgeStyle('blocked');
-                  return (
-                    <div
-                      key={dev.uid}
-                      data-testid={`blocked-device-row-${dev.deviceId}`}
-                      className="py-3.5 first:pt-1 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-bold text-[#122622] truncate">
-                            {dev.deviceName}
-                          </span>
-                          <span
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold ${blockedStyle.badgeClass}`}
-                          >
-                            <Ban className="w-3 h-3" />
-                            ব্লক করা
-                          </span>
+                <p className="text-xs text-[#5A6A65] leading-relaxed">
+                  ব্লক করা ফোনগুলো সার্ভারে সংযোগ বা নতুন QR পেয়ার করতে পারবে না। পুনরায় ব্যবহারের অনুমতি দিতে আনব্লক করুন।
+                </p>
+                <div className="divide-y divide-[#F0E3E3]">
+                  {blockedDevices.map((dev) => {
+                    const isBusy = busyDeviceId === dev.uid;
+                    const lastSeenMs =
+                      dev.lastSeenAtMs ?? extractFlexibleTimestampMs(dev.lastSeenAt);
+                    const maskedSims = (dev.sims ?? []).map(
+                      (s) =>
+                        `SIM ${s.slot}${s.operator ? ` (${s.operator})` : ''}: ${maskSimPhoneNumber(s.number)}`
+                    );
+                    const blockedStyle = getDisplayStatusBadgeStyle('blocked');
+                    const blockedLog = effectiveLogsResult.byUid.get(dev.uid) ?? [];
+                    const isBlockedLogExpanded = Boolean(expandedLogs[dev.uid]);
+
+                    return (
+                      <div
+                        key={dev.uid}
+                        data-testid={`blocked-device-row-${dev.deviceId}`}
+                        className="py-3.5 first:pt-1 last:pb-0 space-y-2.5"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-bold text-[#122622] truncate">
+                                {dev.model || dev.deviceName}
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold ${blockedStyle.badgeClass}`}
+                              >
+                                <Ban className="w-3 h-3" />
+                                ব্লক করা
+                              </span>
+                            </div>
+                            <div className="text-xs text-[#4E5E59] font-mono break-all">
+                              {maskedSims.length > 0
+                                ? maskedSims.join(' · ')
+                                : `ডিভাইস কী: ${dev.maskedKey}`}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#6B7A75] tabular-nums">
+                              <span>
+                                শেষ সংযোগ: {formatRelativeLastSeenBn(lastSeenMs, nowMs)}
+                              </span>
+                              <span>
+                                ব্লক করার তারিখ: {formatGatewayDateTimeBn(dev.blockedAt ?? dev.updatedAt)}
+                              </span>
+                            </div>
+                          </div>
+                          {canPairDisconnect && (
+                            <button
+                              type="button"
+                              data-testid={`gateway-unblock-btn-${dev.deviceId}`}
+                              disabled={isBusy}
+                              onClick={() => setBlockTarget({ device: dev, blocked: false })}
+                              className="min-h-[40px] px-4 py-2 rounded-xl border border-[#0E6B5C] bg-white text-sm font-semibold text-[#0E6B5C] hover:bg-[#E6F4F1] inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
+                            >
+                              <ShieldCheck className="w-4 h-4" />
+                              {isBusy ? 'আনব্লক হচ্ছে...' : 'আনব্লক করুন'}
+                            </button>
+                          )}
                         </div>
-                        <div className="text-xs text-[#4E5E59] font-mono break-all">
-                          {maskedSims.length > 0 ? maskedSims.join(' · ') : `ডিভাইস কী: ${dev.maskedKey}`}
-                        </div>
-                        <div className="text-[11px] text-[#6B7A75] tabular-nums">
-                          ব্লক করার তারিখ: {formatDateTime(dev.blockedAt ?? dev.updatedAt)}
-                        </div>
+
+                        {blockedLog.length > 0 && (
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedLogs((prev) => ({
+                                  ...prev,
+                                  [dev.uid]: !prev[dev.uid],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#4E5E59] hover:text-[#122622] cursor-pointer"
+                            >
+                              <History className="w-3 h-3" />
+                              <span>সংযোগের লগ ({formatNumber(blockedLog.length)})</span>
+                              {isBlockedLogExpanded ? (
+                                <ChevronUp className="w-3 h-3" />
+                              ) : (
+                                <ChevronDown className="w-3 h-3" />
+                              )}
+                            </button>
+                            {isBlockedLogExpanded && (
+                              <ul className="mt-2 rounded-xl bg-[#FAF6F0] border border-[#ECE5DA] p-3 divide-y divide-[#EAE2D6]">
+                                {blockedLog.map((ev) => (
+                                  <li
+                                    key={ev.id}
+                                    className="py-1.5 first:pt-0 last:pb-0 flex items-center justify-between gap-2 text-xs"
+                                  >
+                                    <span className="inline-flex items-center gap-2 font-medium text-[#122622]">
+                                      <span
+                                        className={`w-2 h-2 rounded-full shrink-0 ${getConnectionEventDotClass(ev.event)}`}
+                                      />
+                                      {ev.labelBn}
+                                    </span>
+                                    <span className="text-[11px] text-[#5A6A65] tabular-nums">
+                                      {formatGatewayDateTimeBn(ev.timestampMs)}
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      {canPairDisconnect && (
-                        <button
-                          type="button"
-                          data-testid={`gateway-unblock-btn-${dev.deviceId}`}
-                          disabled={isBusy}
-                          onClick={() => setBlockTarget({ device: dev, blocked: false })}
-                          className="min-h-[40px] px-4 py-2 rounded-xl border border-[#0E6B5C] bg-white text-sm font-semibold text-[#0E6B5C] hover:bg-[#E6F4F1] inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
-                        >
-                          <ShieldCheck className="w-4 h-4" />
-                          {isBusy ? 'আনব্লক হচ্ছে...' : 'আনব্লক করুন'}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
-            </div>
             </section>
           )}
         </div>

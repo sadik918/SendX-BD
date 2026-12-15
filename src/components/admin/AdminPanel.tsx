@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  Banknote,
   BarChart3,
   Bell,
   BookOpen,
@@ -10,6 +11,7 @@ import {
   CheckCircle2,
   ClipboardList,
   Clock,
+  Coins,
   CreditCard,
   Download,
   HardDriveDownload,
@@ -21,6 +23,7 @@ import {
   LogOut,
   Megaphone,
   MoreHorizontal,
+  Package,
   Palette,
   Radio,
   ReceiptText,
@@ -47,6 +50,7 @@ import {
   fetchAdminMessagesOnce,
   fetchGatewayDevicesOnce,
   fetchPayVerifyStatusSummaryOnce,
+  fetchUnclaimedPurchasesOnceForAdmin,
   logoutAccount,
   logoutAllDevicesApi,
   savePublicContactSettings,
@@ -58,6 +62,7 @@ import {
   subscribeAllMessagesForAdmin,
   subscribeAllPendingMessages,
   subscribeAllPurchasesForAdmin,
+  subscribeAllRechargePackagesForAdmin,
   subscribeAllUsers,
   subscribeAnnouncements,
   subscribeEditionAudits,
@@ -72,6 +77,7 @@ import {
   subscribePaymentPublicSettings,
   subscribeSimAlertSettings,
   subscribeSimStock,
+  subscribeUnclaimedPurchasesForAdmin,
   subscribeWebhookRejections,
   type PayVerifyDashboardSummaryDto,
   type PortalSessionStatus,
@@ -100,6 +106,7 @@ import type {
   PublicSettings,
   PublicSiteContent,
   PurchaseRecord,
+  RechargePackageRecord,
   SimAlertSettings,
   SimStockEntry,
   SmsMessageRecord,
@@ -127,6 +134,12 @@ import {
   hasPlaceholderOrMissingFooterContact,
   validateBdContactPhone,
 } from '../../utils/adminTabHelpers';
+import {
+  formatWaitingDurationBn,
+  isUnclaimedPaymentRecord,
+  mapPurchaseDocToUnclaimedRow,
+  type UnclaimedPaymentRow,
+} from '../../utils/checkoutRecoveryRules';
 import { formatDateTime, formatNumber } from '../../utils/smsUtils';
 import { AccountSecurityPanel } from '../AccountSecurityPanel';
 import { useBrand } from '../BrandContext';
@@ -151,9 +164,12 @@ import { AdminHealthStatus } from './AdminHealthStatus';
 import { AdminLaunchChecklist } from './AdminLaunchChecklist';
 import { AdminLicences } from './AdminLicences';
 import { AdminPayments } from './AdminPayments';
+import { AdminPlanPayments } from './AdminPlanPayments';
 import { AdminPlansEditor } from './AdminPlansEditor';
 import { AdminProfit } from './AdminProfit';
 import { AdminProviders } from './AdminProviders';
+import { AdminRechargePackages } from './AdminRechargePackages';
+import { AdminRechargePayments } from './AdminRechargePayments';
 import { AdminReports } from './AdminReports';
 import { AdminSecuritySettings } from './AdminSecuritySettings';
 import { AdminAppUpdate } from './AdminAppUpdate';
@@ -232,8 +248,11 @@ export function AdminPanel({
       isSingleUser &&
       (candidate === 'customers' ||
         candidate === 'plans' ||
+        candidate === 'recharge_packages' ||
         candidate === 'coupons' ||
         candidate === 'payments' ||
+        candidate === 'plan_payments' ||
+        candidate === 'recharge_payments' ||
         candidate === 'unclaimed_payments' ||
         candidate === 'abuse' ||
         candidate === 'support');
@@ -266,6 +285,12 @@ export function AdminPanel({
   const [gatewayAlerts, setGatewayAlerts] = useState<GatewayAlertRecord[]>([]);
   const [gatewayCommands, setGatewayCommands] = useState<GatewayRemoteCommandRecord[]>([]);
   const [allPurchases, setAllPurchases] = useState<PurchaseRecord[]>([]);
+  const [rechargePackages, setRechargePackages] = useState<RechargePackageRecord[]>([]);
+  const [rechargePackagesLoading, setRechargePackagesLoading] = useState<boolean>(true);
+  const [rechargePackagesError, setRechargePackagesError] = useState<string | null>(null);
+  const [unclaimedRows, setUnclaimedRows] = useState<UnclaimedPaymentRow[]>([]);
+  const [unclaimedLoading, setUnclaimedLoading] = useState<boolean>(true);
+  const [unclaimedError, setUnclaimedError] = useState<string | null>(null);
   const [paymentAudits, setPaymentAudits] = useState<PaymentAuditRecord[]>([]);
   const [webhookRejections, setWebhookRejections] = useState<WebhookRejectionRecord[]>([]);
   const [paymentPublic, setPaymentPublic] = useState<PaymentPublicSettings>({
@@ -387,6 +412,22 @@ export function AdminPanel({
     }
   }, [effectiveTenantId, isPlatformOwner, isOnline, markSynced]);
 
+  const handleReloadUnclaimedPayments = useCallback(async () => {
+    setUnclaimedLoading(true);
+    setUnclaimedError(null);
+    try {
+      const fresh = await fetchUnclaimedPurchasesOnceForAdmin(effectiveTenantId);
+      setUnclaimedRows(fresh);
+      markSynced();
+    } catch (err) {
+      setUnclaimedError(
+        err instanceof Error ? err.message : 'অদাবিকৃত পেমেন্ট লোড করা যায়নি।'
+      );
+    } finally {
+      setUnclaimedLoading(false);
+    }
+  }, [effectiveTenantId, markSynced]);
+
   useEffect(() => {
     if (activeTab !== 'queue' || !queueAutoRefresh || !isOnline) return;
     const interval = setInterval(() => {
@@ -476,6 +517,37 @@ export function AdminPanel({
       subscribeAnnouncements(setAnnouncements, effectiveTenantId),
     ];
 
+    if (!isSingleUser) {
+      unsubs.push(
+        subscribeAllRechargePackagesForAdmin(
+          (items) => {
+            setRechargePackages(items);
+            setRechargePackagesLoading(false);
+            setRechargePackagesError(null);
+            markSynced();
+          },
+          effectiveTenantId,
+          (errMsg) => {
+            setRechargePackagesLoading(false);
+            setRechargePackagesError(errMsg);
+          }
+        ),
+        subscribeUnclaimedPurchasesForAdmin(
+          (rows) => {
+            setUnclaimedRows(rows);
+            setUnclaimedLoading(false);
+            setUnclaimedError(null);
+            markSynced();
+          },
+          (errMsg) => {
+            setUnclaimedLoading(false);
+            setUnclaimedError(errMsg);
+          },
+          effectiveTenantId
+        )
+      );
+    }
+
     if (actorSession.isOwner) {
       unsubs.push(
         subscribePaymentAudits(setPaymentAudits, effectiveTenantId),
@@ -501,7 +573,7 @@ export function AdminPanel({
         }
       }
     };
-  }, [adminUser.uid, actorSession.isOwner, effectiveTenantId, isPlatformOwner, markSynced]);
+  }, [adminUser.uid, actorSession.isOwner, effectiveTenantId, isPlatformOwner, isSingleUser, markSynced]);
 
   useEffect(() => {
     if (reconnectTick === 0 || !actorSession.isOwner) return;
@@ -578,7 +650,27 @@ export function AdminPanel({
     (c) => c.status === 'pending_approval' || c.status === 'reduced_pending_confirm'
   ).length;
   const unreadTicketsCount = supportTickets.filter((t) => t.unreadByAdmin).length;
-  const unclaimedPaidCount = allPurchases.filter((p) => p.status === 'paid_unclaimed').length;
+  const mergedUnclaimedRows = useMemo(() => {
+    const byId = new Map<string, UnclaimedPaymentRow>();
+    for (const row of unclaimedRows) {
+      byId.set(row.id, {
+        ...row,
+        waitingDurationBn: formatWaitingDurationBn(row.paidAtMs ?? row.createdAtMs, nowMs),
+      });
+    }
+    for (const p of allPurchases) {
+      if (byId.has(p.id)) continue;
+      const raw = p as unknown as Record<string, unknown>;
+      if (!isUnclaimedPaymentRecord(raw)) continue;
+      const mapped = mapPurchaseDocToUnclaimedRow(p.id, raw, nowMs);
+      if (effectiveTenantId ? mapped.tenantId !== effectiveTenantId : Boolean(mapped.tenantId)) {
+        continue;
+      }
+      byId.set(p.id, mapped);
+    }
+    return Array.from(byId.values()).sort((a, b) => b.sortMs - a.sortMs);
+  }, [unclaimedRows, allPurchases, effectiveTenantId, nowMs]);
+  const unclaimedPaidCount = mergedUnclaimedRows.length;
 
   const queueCounts = useMemo(() => {
     let pending = 0;
@@ -652,6 +744,8 @@ export function AdminPanel({
         { id: 'gateway', label: tr('গেটওয়ে ফোন', 'Gateway Phone'), icon: Radio },
         { id: 'gateway_health', label: tr('গেটওয়ে হেলথ', 'Gateway Health'), icon: HeartPulse },
         { id: 'payments', label: tr('পেমেন্ট সেটিংস', 'Payment Settings'), icon: Wallet },
+        { id: 'plan_payments', label: tr('প্ল্যান পেমেন্ট', 'Plan Payments'), icon: Banknote },
+        { id: 'recharge_payments', label: tr('রিচার্জ পেমেন্ট', 'Recharge Payments'), icon: Coins },
         {
           id: 'unclaimed_payments',
           label: tr('অদাবিকৃত পেমেন্ট', 'Unclaimed Payments'),
@@ -675,6 +769,7 @@ export function AdminPanel({
         },
         { id: 'announcements', label: tr('ঘোষণা ব্যানার', 'Announcements'), icon: Megaphone },
         { id: 'plans', label: tr('প্ল্যান সম্পাদনা', 'Plans'), icon: CreditCard },
+        { id: 'recharge_packages', label: tr('রিচার্জ প্যাকেজ', 'Recharge Packages'), icon: Package },
         { id: 'coupons', label: tr('কুপন', 'Coupons'), icon: Tag },
         { id: 'simstock', label: tr('SIM স্টক', 'SIM Stock'), icon: Smartphone },
         { id: 'queue', label: tr('SMS কিউ', 'SMS Queue'), icon: ListChecks },
@@ -893,7 +988,11 @@ export function AdminPanel({
                 </span>
                 {typeof item.badgeCount === 'number' && item.badgeCount > 0 && (
                   <span
-                    data-testid="sidebar-alerts-unread-badge"
+                    data-testid={
+                      item.id === 'alerts'
+                        ? 'sidebar-alerts-unread-badge'
+                        : `sidebar-badge-${item.id}`
+                    }
                     className="px-2 py-0.5 rounded-full bg-[#E9A426] text-[#1A2E2A] text-[11px] font-bold tabular-nums shrink-0"
                   >
                     {formatNumber(item.badgeCount)}
@@ -1669,6 +1768,7 @@ export function AdminPanel({
               adminUid={adminUser.uid}
               actorSession={actorSession}
               devices={gatewayDevices}
+              messages={allMessages}
               alerts={gatewayAlerts}
               alertSettings={simAlerts}
               commands={gatewayCommands}
@@ -1699,6 +1799,29 @@ export function AdminPanel({
               onPaymentConfigChanged={setPayverifySummary}
             />
           )}
+
+          {activeTab === 'plan_payments' &&
+            !isSingleUser &&
+            canActorAccessTab(actorSession, 'plan_payments') && (
+              <AdminPlanPayments
+                purchases={allPurchases}
+                plans={plans}
+                users={allUsers}
+                nowMs={nowMs}
+                onShowToast={showToast}
+              />
+            )}
+
+          {activeTab === 'recharge_payments' &&
+            !isSingleUser &&
+            canActorAccessTab(actorSession, 'recharge_payments') && (
+              <AdminRechargePayments
+                purchases={allPurchases}
+                users={allUsers}
+                nowMs={nowMs}
+                onShowToast={showToast}
+              />
+            )}
 
           {activeTab === 'profit' && canActorAccessTab(actorSession, 'profit') && (
             <AdminProfit
@@ -1774,6 +1897,18 @@ export function AdminPanel({
             <AdminPlansEditor plans={plans} loading={plansLoading} onShowToast={showToast} />
           )}
 
+          {activeTab === 'recharge_packages' &&
+            !isSingleUser &&
+            canActorAccessTab(actorSession, 'recharge_packages') && (
+              <AdminRechargePackages
+                packages={rechargePackages}
+                loading={rechargePackagesLoading}
+                errorMsg={rechargePackagesError}
+                tenantId={effectiveTenantId}
+                onShowToast={showToast}
+              />
+            )}
+
           {activeTab === 'coupons' && !isSingleUser && canActorAccessTab(actorSession, 'coupons') && (
             <AdminCoupons actorSession={actorSession} onShowToast={showToast} />
           )}
@@ -1821,9 +1956,12 @@ export function AdminPanel({
             !isSingleUser &&
             canActorAccessTab(actorSession, 'unclaimed_payments') && (
               <AdminUnclaimedPayments
-                actorSession={actorSession}
-                customers={customers}
+                items={mergedUnclaimedRows}
+                loading={unclaimedLoading}
+                errorMsg={unclaimedError}
+                onRetry={handleReloadUnclaimedPayments}
                 onShowToast={showToast}
+                nowMs={nowMs}
               />
             )}
 
@@ -1832,7 +1970,11 @@ export function AdminPanel({
           )}
 
           {activeTab === 'app_update' && actorSession.isOwner && !effectiveTenantId && (
-            <AdminAppUpdate onShowToast={showToast} />
+            <AdminAppUpdate
+              onShowToast={showToast}
+              publisherName={adminUser.name}
+              publisherEmail={adminUser.email}
+            />
           )}
 
           {activeTab === 'backup' && actorSession.isOwner && !effectiveTenantId && (
@@ -2115,7 +2257,7 @@ export function AdminPanel({
                     <span>{item.label}</span>
                   </span>
                   {typeof item.badgeCount === 'number' && item.badgeCount > 0 && (
-                    <span className="px-2 py-0.5 rounded-full bg-[#9B1C1C] text-white text-[11px] font-bold tabular-nums">
+                    <span className="px-2 py-0.5 rounded-full bg-[#E9A426] text-[#1A2E2A] text-[11px] font-bold tabular-nums">
                       {formatNumber(item.badgeCount)}
                     </span>
                   )}

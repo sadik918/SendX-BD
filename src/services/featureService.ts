@@ -1,4 +1,15 @@
-import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import {
+  addDoc,
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+} from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import { apiFetch, getActiveUiLanguage } from '../config/apiConfig';
 import {
@@ -9,9 +20,15 @@ import {
   getPortalDb,
   type AuthPortalScope,
 } from '../lib/firebase';
-import type { AppVersionConfigDto, UnclaimedPaymentItem } from '../types/models';
+import type {
+  AppUpdateLogEntry,
+  AppVersionConfigDto,
+  UnclaimedPaymentItem,
+} from '../types/models';
 import {
   buildApkStorageObjectPath,
+  extractFileNameFromApkUrl,
+  inferAppUpdateSourceFields,
   validateApkFileSelection,
 } from '../utils/checkoutRecoveryRules';
 import { getPortalSessionStorageKey } from '../utils/sessionIsolationRules';
@@ -139,273 +156,633 @@ function isEndpointNotImplementedOnWorker(
   return msg.includes('Worker-এ আসেনি') || msg.includes('ওয়ার্কারে আসেনি');
 }
 
+function parseTimestampToIso(value: unknown): string | null {
+  if (!value) return null;
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (typeof value === 'object' && value !== null && 'toDate' in value) {
+    const fn = (value as { toDate?: unknown }).toDate;
+    if (typeof fn === 'function') {
+      const d = (fn as () => Date)();
+      if (d instanceof Date && !Number.isNaN(d.getTime())) return d.toISOString();
+    }
+  }
+  return null;
+}
+
 function normalizeAppVersionDto(raw: Partial<AppVersionConfigDto> & {
   updatedAt?: { toDate?: () => Date } | string | null;
 }): AppVersionConfigDto {
   const latestVersion =
     typeof raw.latestVersion === 'string' ? raw.latestVersion.trim() : '';
   const latestVersionCode = Number(raw.latestVersionCode || 0);
-  const apkUrl = typeof raw.apkUrl === 'string' ? raw.apkUrl.trim() : '';
+  const inferred = inferAppUpdateSourceFields({
+    apkUrl: typeof raw.apkUrl === 'string' ? raw.apkUrl : '',
+    uploadedApkUrl: typeof raw.uploadedApkUrl === 'string' ? raw.uploadedApkUrl : null,
+    backupApkUrl: typeof raw.backupApkUrl === 'string' ? raw.backupApkUrl : null,
+    downloadSource: typeof raw.downloadSource === 'string' ? raw.downloadSource : null,
+  });
   const releaseNotesBn =
     typeof raw.releaseNotesBn === 'string' ? raw.releaseNotesBn : '';
   const mandatory = Boolean(raw.mandatory);
   const configured =
     typeof raw.configured === 'boolean'
-      ? raw.configured
-      : Boolean(latestVersion && latestVersionCode > 0 && apkUrl);
+      ? raw.configured && Boolean(latestVersion && inferred.apkUrl)
+      : Boolean(latestVersion && latestVersionCode > 0 && inferred.apkUrl);
 
-  let updatedAtIso: string | null =
-    typeof raw.updatedAtIso === 'string' && raw.updatedAtIso.trim()
-      ? raw.updatedAtIso
+  const updatedAtIso =
+    parseTimestampToIso(raw.updatedAtIso) || parseTimestampToIso(raw.updatedAt);
+
+  const apkFileName =
+    typeof raw.apkFileName === 'string' && raw.apkFileName.trim()
+      ? raw.apkFileName.trim()
+      : inferred.uploadedApkUrl
+        ? extractFileNameFromApkUrl(inferred.uploadedApkUrl)
+        : null;
+  const apkFileSize =
+    typeof raw.apkFileSize === 'number' && Number.isFinite(raw.apkFileSize) && raw.apkFileSize > 0
+      ? raw.apkFileSize
       : null;
-  if (!updatedAtIso && raw.updatedAt) {
-    if (typeof raw.updatedAt === 'string') {
-      updatedAtIso = raw.updatedAt;
-    } else if (typeof raw.updatedAt.toDate === 'function') {
-      const d = raw.updatedAt.toDate();
-      if (!Number.isNaN(d.getTime())) updatedAtIso = d.toISOString();
-    }
-  }
 
   return {
     configured,
     latestVersion,
     latestVersionCode: Number.isFinite(latestVersionCode) ? latestVersionCode : 0,
-    apkUrl,
+    apkUrl: inferred.apkUrl,
+    uploadedApkUrl: inferred.uploadedApkUrl,
+    backupApkUrl: inferred.backupApkUrl,
+    apkFileName,
+    apkFileSize,
+    downloadSource: inferred.downloadSource,
     releaseNotesBn,
     mandatory,
     updatedAtIso,
     updatedByName: typeof raw.updatedByName === 'string' ? raw.updatedByName : null,
+    updatedByEmail: typeof raw.updatedByEmail === 'string' ? raw.updatedByEmail : null,
   };
 }
 
-async function readAppVersionFromFirestore(): Promise<AppVersionConfigDto | null> {
+function normalizeAppUpdateLogEntry(
+  id: string,
+  raw: Record<string, unknown>
+): AppUpdateLogEntry {
+  const inferred = inferAppUpdateSourceFields({
+    apkUrl: typeof raw.apkUrl === 'string' ? raw.apkUrl : '',
+    uploadedApkUrl: typeof raw.uploadedApkUrl === 'string' ? raw.uploadedApkUrl : null,
+    backupApkUrl: typeof raw.backupApkUrl === 'string' ? raw.backupApkUrl : null,
+    downloadSource: typeof raw.downloadSource === 'string' ? raw.downloadSource : null,
+  });
+
+  const publishedAtIso =
+    parseTimestampToIso(raw.publishedAt) || parseTimestampToIso(raw.publishedAtIso);
+
+  return {
+    id,
+    latestVersion: typeof raw.latestVersion === 'string' ? raw.latestVersion.trim() : '',
+    latestVersionCode: Number(raw.latestVersionCode || 0),
+    apkUrl: inferred.apkUrl,
+    uploadedApkUrl: inferred.uploadedApkUrl,
+    backupApkUrl: inferred.backupApkUrl,
+    apkFileName:
+      typeof raw.apkFileName === 'string' && raw.apkFileName.trim()
+        ? raw.apkFileName.trim()
+        : inferred.uploadedApkUrl
+          ? extractFileNameFromApkUrl(inferred.uploadedApkUrl)
+          : null,
+    apkFileSize:
+      typeof raw.apkFileSize === 'number' && Number.isFinite(raw.apkFileSize) && raw.apkFileSize > 0
+        ? raw.apkFileSize
+        : null,
+    downloadSource: inferred.downloadSource,
+    releaseNotesBn: typeof raw.releaseNotesBn === 'string' ? raw.releaseNotesBn : '',
+    mandatory: Boolean(raw.mandatory),
+    publishedAtIso,
+    publishedByName:
+      typeof raw.publishedByName === 'string' && raw.publishedByName.trim()
+        ? raw.publishedByName.trim()
+        : 'সুপার অ্যাডমিন',
+    publishedByEmail: typeof raw.publishedByEmail === 'string' ? raw.publishedByEmail : null,
+    isRollback: Boolean(raw.isRollback),
+  };
+}
+
+async function readAppVersionFromFirestore(
+  throwOnError: boolean = false
+): Promise<AppVersionConfigDto | null> {
   try {
     const snap = await getDoc(doc(getPortalDb(), 'settings', 'appVersion'));
     if (!snap.exists()) return null;
     return normalizeAppVersionDto(
       snap.data() as Partial<AppVersionConfigDto> & { updatedAt?: { toDate?: () => Date } }
     );
-  } catch {
+  } catch (err) {
+    if (throwOnError) throw err;
     return null;
   }
 }
 
 export async function fetchAdminAppVersionApi(): Promise<AppVersionConfigDto> {
-  const headers = await getBearerHeaders(false, 'admin');
-  const res = await apiFetch('/api/admin/app-version', { method: 'GET', headers });
-  const data = (await res.json()) as Partial<AppVersionConfigDto> & {
-    ok?: boolean;
-    errorCode?: string;
-    message?: string;
-  };
+  let apiDto: AppVersionConfigDto | null = null;
+  let apiErrorMessage: string | null = null;
 
-  if (res.ok && data.ok !== false) {
-    return normalizeAppVersionDto(data);
+  try {
+    const headers = await getBearerHeaders(false, 'admin');
+    const res = await apiFetch('/api/admin/app-version', { method: 'GET', headers });
+    const data = (await res.json().catch(() => ({}))) as Partial<AppVersionConfigDto> & {
+      ok?: boolean;
+      errorCode?: string;
+      message?: string;
+    };
+
+    if (res.ok && data.ok !== false) {
+      apiDto = normalizeAppVersionDto(data);
+    } else if (!isEndpointNotImplementedOnWorker(res.status, data)) {
+      apiErrorMessage = data.message || null;
+    }
+  } catch (err) {
+    apiErrorMessage = err instanceof Error ? err.message : null;
   }
 
-  if (isEndpointNotImplementedOnWorker(res.status, data)) {
+  // Enrich or fall back via Firestore directly so Worker gaps never block the page
+  try {
+    const fsDto = await readAppVersionFromFirestore(true);
+    if (apiDto && apiDto.configured) {
+      if (
+        fsDto &&
+        fsDto.configured &&
+        fsDto.latestVersion === apiDto.latestVersion &&
+        fsDto.latestVersionCode === apiDto.latestVersionCode
+      ) {
+        return {
+          ...apiDto,
+          uploadedApkUrl: apiDto.uploadedApkUrl ?? fsDto.uploadedApkUrl ?? null,
+          backupApkUrl: apiDto.backupApkUrl ?? fsDto.backupApkUrl ?? null,
+          apkFileName: apiDto.apkFileName ?? fsDto.apkFileName ?? null,
+          apkFileSize: apiDto.apkFileSize ?? fsDto.apkFileSize ?? null,
+          downloadSource:
+            apiDto.backupApkUrl || fsDto.backupApkUrl
+              ? 'both'
+              : apiDto.downloadSource || fsDto.downloadSource,
+          updatedByEmail: apiDto.updatedByEmail ?? fsDto.updatedByEmail ?? null,
+        };
+      }
+      return apiDto;
+    }
+    if (fsDto) return fsDto;
+  } catch (fsErr) {
+    if (apiDto) return apiDto;
+    // Also try public endpoint before surfacing a real error
     try {
       const pubRes = await apiFetch('/api/public/app-version', { method: 'GET' });
-      const pubData = (await pubRes.json()) as Partial<AppVersionConfigDto> & {
+      const pubData = (await pubRes.json().catch(() => ({}))) as Partial<AppVersionConfigDto> & {
         ok?: boolean;
       };
       if (pubRes.ok && pubData.ok !== false) {
-        const pubDto = normalizeAppVersionDto(pubData);
-        if (pubDto.configured) return pubDto;
+        return normalizeAppVersionDto(pubData);
       }
     } catch {
-      // Fall through to Firestore settings/appVersion check
+      // ignore and throw honest error below
     }
-
-    const fsDto = await readAppVersionFromFirestore();
-    if (fsDto) return fsDto;
-
-    return {
-      configured: false,
-      latestVersion: '',
-      latestVersionCode: 0,
-      apkUrl: '',
-      releaseNotesBn: '',
-      mandatory: false,
-      updatedAtIso: null,
-      updatedByName: null,
-    };
+    const cleanErr =
+      apiErrorMessage && !apiErrorMessage.includes('Worker-এ আসেনি')
+        ? apiErrorMessage
+        : fsErr instanceof Error && fsErr.message
+          ? 'অ্যাপ আপডেট তথ্য লোড করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ বা অনুমতি যাচাই করে আবার চেষ্টা করুন।'
+          : 'অ্যাপ আপডেট তথ্য লোড করা যায়নি।';
+    throw new Error(cleanErr);
   }
 
-  throw new Error(data.message || 'অ্যাপ আপডেট তথ্য লোড করা যায়নি।');
+  if (apiDto) return apiDto;
+
+  try {
+    const pubRes = await apiFetch('/api/public/app-version', { method: 'GET' });
+    const pubData = (await pubRes.json().catch(() => ({}))) as Partial<AppVersionConfigDto> & {
+      ok?: boolean;
+    };
+    if (pubRes.ok && pubData.ok !== false) {
+      return normalizeAppVersionDto(pubData);
+    }
+  } catch {
+    // Return empty unconfigured state
+  }
+
+  return {
+    configured: false,
+    latestVersion: '',
+    latestVersionCode: 0,
+    apkUrl: '',
+    uploadedApkUrl: null,
+    backupApkUrl: null,
+    apkFileName: null,
+    apkFileSize: null,
+    downloadSource: 'link',
+    releaseNotesBn: '',
+    mandatory: false,
+    updatedAtIso: null,
+    updatedByName: null,
+    updatedByEmail: null,
+  };
 }
 
-export async function saveAdminAppVersionApi(payload: {
+export async function fetchAppUpdateLogsApi(): Promise<AppUpdateLogEntry[]> {
+  const db = getPortalDb();
+  try {
+    const q = query(collection(db, 'appUpdateLogs'), orderBy('publishedAt', 'desc'), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) =>
+      normalizeAppUpdateLogEntry(d.id, d.data() as Record<string, unknown>)
+    );
+  } catch (err) {
+    // Fallback without orderBy in case an unindexed / missing field causes query error
+    try {
+      const snap = await getDocs(collection(db, 'appUpdateLogs'));
+      const rows = snap.docs.map((d) =>
+        normalizeAppUpdateLogEntry(d.id, d.data() as Record<string, unknown>)
+      );
+      rows.sort((a, b) => {
+        const aMs = a.publishedAtIso ? Date.parse(a.publishedAtIso) : 0;
+        const bMs = b.publishedAtIso ? Date.parse(b.publishedAtIso) : 0;
+        return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0);
+      });
+      return rows.slice(0, 50);
+    } catch {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (code === 'permission-denied') {
+        throw new Error(
+          'আপডেট ইতিহাস পড়ার অনুমতি পাওয়া যায়নি। অনুগ্রহ করে অ্যাডমিন অ্যাকাউন্টে পুনরায় লগইন করে আবার চেষ্টা করুন।'
+        );
+      }
+      throw new Error('আপডেট প্রকাশের ইতিহাস লোড করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।');
+    }
+  }
+}
+
+export interface SaveAdminAppVersionPayload {
   latestVersion: string;
   latestVersionCode: number;
   apkUrl: string;
+  manualApkUrl?: string;
+  uploadedApkUrl?: string | null;
+  backupApkUrl?: string | null;
+  apkFileName?: string | null;
+  apkFileSize?: number | null;
+  downloadSource?: 'link' | 'apk' | 'both';
   releaseNotesBn: string;
   mandatory: boolean;
-}): Promise<AppVersionConfigDto & { message: string }> {
-  const headers = await getBearerHeaders(true, 'admin');
-  const res = await apiFetch('/api/admin/app-version', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
+  isRollback?: boolean;
+  publisherName?: string | null;
+  publisherEmail?: string | null;
+}
+
+export async function saveAdminAppVersionApi(
+  payload: SaveAdminAppVersionPayload
+): Promise<AppVersionConfigDto & { message: string; logEntry?: AppUpdateLogEntry | null }> {
+  const nowIso = new Date().toISOString();
+  const currentUser = adminAuth.currentUser;
+  const fallbackActorName =
+    (payload.publisherName && payload.publisherName.trim()) ||
+    currentUser?.displayName ||
+    currentUser?.email ||
+    'সুপার অ্যাডমিন';
+  const fallbackActorEmail =
+    (payload.publisherEmail && payload.publisherEmail.trim()) ||
+    currentUser?.email ||
+    null;
+
+  const inferred = inferAppUpdateSourceFields({
+    apkUrl: payload.apkUrl,
+    uploadedApkUrl: payload.uploadedApkUrl ?? null,
+    backupApkUrl: payload.backupApkUrl ?? null,
+    downloadSource: payload.downloadSource ?? null,
   });
-  const data = (await res.json()) as Partial<AppVersionConfigDto> & {
+
+  const cleanFileName =
+    typeof payload.apkFileName === 'string' && payload.apkFileName.trim()
+      ? payload.apkFileName.trim()
+      : inferred.uploadedApkUrl
+        ? extractFileNameFromApkUrl(inferred.uploadedApkUrl)
+        : null;
+  const cleanFileSize =
+    typeof payload.apkFileSize === 'number' && Number.isFinite(payload.apkFileSize) && payload.apkFileSize > 0
+      ? Math.round(payload.apkFileSize)
+      : null;
+
+  const writeFirestoreAppVersionAndLog = async (writeSettingsDoc: boolean): Promise<AppUpdateLogEntry> => {
+    const db = getPortalDb();
+    if (writeSettingsDoc) {
+      await setDoc(
+        doc(db, 'settings', 'appVersion'),
+        {
+          latestVersion: payload.latestVersion,
+          latestVersionCode: payload.latestVersionCode,
+          apkUrl: inferred.apkUrl,
+          uploadedApkUrl: inferred.uploadedApkUrl,
+          backupApkUrl: inferred.backupApkUrl,
+          apkFileName: cleanFileName,
+          apkFileSize: cleanFileSize,
+          downloadSource: inferred.downloadSource,
+          releaseNotesBn: payload.releaseNotesBn,
+          mandatory: payload.mandatory,
+          updatedByUid: currentUser?.uid || null,
+          updatedByName: fallbackActorName,
+          updatedByEmail: fallbackActorEmail,
+          updatedAtIso: nowIso,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    const logRef = await addDoc(collection(db, 'appUpdateLogs'), {
+      latestVersion: payload.latestVersion,
+      latestVersionCode: payload.latestVersionCode,
+      apkUrl: inferred.apkUrl,
+      uploadedApkUrl: inferred.uploadedApkUrl,
+      backupApkUrl: inferred.backupApkUrl,
+      apkFileName: cleanFileName,
+      apkFileSize: cleanFileSize,
+      downloadSource: inferred.downloadSource,
+      releaseNotesBn: payload.releaseNotesBn,
+      mandatory: payload.mandatory,
+      publishedByUid: currentUser?.uid || null,
+      publishedByName: fallbackActorName,
+      publishedByEmail: fallbackActorEmail,
+      publishedAtIso: nowIso,
+      publishedAt: serverTimestamp(),
+      isRollback: Boolean(payload.isRollback),
+    });
+
+    return {
+      id: logRef.id,
+      latestVersion: payload.latestVersion,
+      latestVersionCode: payload.latestVersionCode,
+      apkUrl: inferred.apkUrl,
+      uploadedApkUrl: inferred.uploadedApkUrl,
+      backupApkUrl: inferred.backupApkUrl,
+      apkFileName: cleanFileName,
+      apkFileSize: cleanFileSize,
+      downloadSource: inferred.downloadSource,
+      releaseNotesBn: payload.releaseNotesBn,
+      mandatory: payload.mandatory,
+      publishedAtIso: nowIso,
+      publishedByName: fallbackActorName,
+      publishedByEmail: fallbackActorEmail,
+      isRollback: Boolean(payload.isRollback),
+    };
+  };
+
+  type SaveAppVersionApiResponse = Partial<AppVersionConfigDto> & {
     ok?: boolean;
     errorCode?: string;
     message?: string;
+    logWritten?: boolean;
+    logEntry?: Record<string, unknown>;
   };
 
-  if (res.ok && data.ok !== false) {
+  let res: Response | null = null;
+  let data: SaveAppVersionApiResponse | null = null;
+
+  try {
+    const headers = await getBearerHeaders(true, 'admin');
+    res = await apiFetch('/api/admin/app-version', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    data = (await res.json().catch(() => ({}))) as SaveAppVersionApiResponse;
+  } catch {
+    res = null;
+    data = null;
+  }
+
+  if (res && res.ok && data && data.ok !== false) {
+    let createdLog: AppUpdateLogEntry | null = null;
+    if (data.logWritten && data.logEntry && typeof data.logEntry.id === 'string') {
+      createdLog = normalizeAppUpdateLogEntry(data.logEntry.id, data.logEntry);
+    } else {
+      // Production Worker may not persist downloadSource/backupApkUrl or appUpdateLogs yet — ensure both are saved in Firestore
+      try {
+        createdLog = await writeFirestoreAppVersionAndLog(true);
+      } catch {
+        // Primary Worker save succeeded; keep going without breaking save
+      }
+    }
+
     const normalized = normalizeAppVersionDto({
       configured: true,
       latestVersion: data.latestVersion ?? payload.latestVersion,
       latestVersionCode: data.latestVersionCode ?? payload.latestVersionCode,
-      apkUrl: data.apkUrl ?? payload.apkUrl,
+      apkUrl: data.apkUrl ?? inferred.apkUrl,
+      uploadedApkUrl: data.uploadedApkUrl ?? inferred.uploadedApkUrl,
+      backupApkUrl: data.backupApkUrl ?? inferred.backupApkUrl,
+      apkFileName: data.apkFileName ?? cleanFileName,
+      apkFileSize: data.apkFileSize ?? cleanFileSize,
+      downloadSource: data.downloadSource ?? inferred.downloadSource,
       releaseNotesBn: data.releaseNotesBn ?? payload.releaseNotesBn,
       mandatory: data.mandatory ?? payload.mandatory,
-      updatedAtIso: data.updatedAtIso ?? new Date().toISOString(),
-      updatedByName: data.updatedByName ?? null,
+      updatedAtIso: data.updatedAtIso ?? nowIso,
+      updatedByName: data.updatedByName ?? fallbackActorName,
+      updatedByEmail: data.updatedByEmail ?? fallbackActorEmail,
     });
+
     return {
       ...normalized,
-      message: data.message || 'অ্যাপ আপডেট তথ্য সফলভাবে সংরক্ষণ করা হয়েছে।',
+      logEntry: createdLog,
+      message:
+        data.message ||
+        (payload.isRollback
+          ? `v${payload.latestVersion} সফলভাবে আবার প্রকাশ করা হয়েছে।`
+          : 'অ্যাপ আপডেট সফলভাবে প্রকাশ করা হয়েছে।'),
     };
   }
 
-  if (isEndpointNotImplementedOnWorker(res.status, data)) {
-    const updatedByName =
-      adminAuth.currentUser?.displayName ||
-      adminAuth.currentUser?.email ||
-      'অ্যাডমিন';
-    await setDoc(doc(getPortalDb(), 'settings', 'appVersion'), {
-      latestVersion: payload.latestVersion,
-      latestVersionCode: payload.latestVersionCode,
-      apkUrl: payload.apkUrl,
-      releaseNotesBn: payload.releaseNotesBn,
-      mandatory: payload.mandatory,
-      updatedAt: serverTimestamp(),
-      updatedByName,
-    });
+  if (!res || isEndpointNotImplementedOnWorker(res.status, data)) {
+    const createdLog = await writeFirestoreAppVersionAndLog(true);
     return {
       configured: true,
       latestVersion: payload.latestVersion,
       latestVersionCode: payload.latestVersionCode,
-      apkUrl: payload.apkUrl,
+      apkUrl: inferred.apkUrl,
+      uploadedApkUrl: inferred.uploadedApkUrl,
+      backupApkUrl: inferred.backupApkUrl,
+      apkFileName: cleanFileName,
+      apkFileSize: cleanFileSize,
+      downloadSource: inferred.downloadSource,
       releaseNotesBn: payload.releaseNotesBn,
       mandatory: payload.mandatory,
-      updatedAtIso: new Date().toISOString(),
-      updatedByName,
-      message: 'অ্যাপ আপডেট তথ্য সফলভাবে সংরক্ষণ করা হয়েছে।',
+      updatedAtIso: nowIso,
+      updatedByName: fallbackActorName,
+      updatedByEmail: fallbackActorEmail,
+      logEntry: createdLog,
+      message: payload.isRollback
+        ? `v${payload.latestVersion} সফলভাবে আবার প্রকাশ করা হয়েছে।`
+        : 'অ্যাপ আপডেট সফলভাবে প্রকাশ করা হয়েছে।',
     };
   }
 
-  throw new Error(data.message || 'অ্যাপ আপডেট তথ্য সংরক্ষণ করা যায়নি।');
+  throw new Error(data?.message || 'অ্যাপ আপডেট তথ্য সংরক্ষণ করা যায়নি।');
 }
 
 // =============================================================================
-// 2. Guest Plan Checkout
+// 2. Guest Plan Checkout (Prompt 21: /api/public/plan-checkout*)
 // =============================================================================
 
-export interface GuestCheckoutCreateResponse {
-  purchaseId: string;
+export interface PublicPlanCheckoutCreateResponse {
+  ok: true;
   reference: string;
-  planId: string;
-  planName: string;
-  smsCount: number;
+  checkoutUrl: string;
+  claimToken: string;
   amountBdt: number;
-  status: string;
-  expiresAtMs: number;
-  checkoutUrl: string | null;
-  warningBn: string | null;
-  payVerifyConfigured: boolean;
-  paymentInstructionsBn: string | null;
-  existingAccount: boolean;
-}
-
-export async function createGuestCheckoutApi(payload: {
-  buyerName: string;
-  buyerPhone: string;
-  buyerEmail: string;
-  planId: string;
-}): Promise<GuestCheckoutCreateResponse> {
-  const res = await apiFetch('/api/public/checkout/guest', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as GuestCheckoutCreateResponse & {
-    ok?: boolean;
-    errorCode?: string;
-    message?: string;
-  };
-  if (isEndpointNotImplementedOnWorker(res.status, data)) {
-    throw new Error('প্ল্যান কিনতে অনুগ্রহ করে আগে লগইন বা নতুন অ্যাকাউন্ট তৈরি করুন।');
-  }
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'চেকআউট তৈরি করা যায়নি।');
-  }
-  return data;
-}
-
-export interface GuestTrxSubmitResponse {
-  status: string;
-  verified: boolean;
-  submittedTrxId?: string;
-  claimToken?: string;
+  smsCount: number;
+  planName: string;
+  planId?: string;
   existingAccount?: boolean;
-  message: string;
 }
 
-export async function submitGuestCheckoutTrxApi(payload: {
-  reference: string;
-  contact: string;
-  trxId: string;
-}): Promise<GuestTrxSubmitResponse> {
-  const res = await apiFetch('/api/public/checkout/submit-trx', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as GuestTrxSubmitResponse & { ok?: boolean };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'TrxID জমা দেওয়া যায়নি।');
-  }
-  return data;
-}
+export type PublicPlanCheckoutStatusKind =
+  | 'payment_pending'
+  | 'paid_unclaimed'
+  | 'paid'
+  | 'expired'
+  | 'amount_mismatch'
+  | 'refunded';
 
-export interface GuestCheckoutStatusResponse {
+export interface PublicPlanCheckoutStatusResponse {
+  ok: true;
   reference: string;
-  status: string;
-  verified: boolean;
+  status: PublicPlanCheckoutStatusKind | string;
   planId: string | null;
   planName: string | null;
   smsCount: number;
   amountBdt: number;
-  transactionId: string | null;
-  submittedTrxId: string | null;
   buyerName: string;
   buyerEmail: string;
   buyerPhone: string;
+  transactionId: string | null;
   claimToken: string | null;
   existingAccount: boolean;
+  paidAtIso?: string | null;
 }
 
-export async function fetchGuestCheckoutStatusApi(
-  reference: string,
-  contact: string
-): Promise<GuestCheckoutStatusResponse> {
-  const res = await apiFetch(
-    `/api/public/checkout/status?ref=${encodeURIComponent(reference)}&contact=${encodeURIComponent(contact)}`,
-    {
-      method: 'GET',
-      headers: { ...getTenantRequestHeaders() },
-    }
-  );
-  const data = (await res.json()) as GuestCheckoutStatusResponse & { ok?: boolean; message?: string };
+export interface PublicPlanCheckoutClaimResponse {
+  ok: true;
+  smsAdded: number;
+  balanceAfter: number;
+  planName: string;
+  message: string;
+}
+
+export async function createPublicPlanCheckoutApi(payload: {
+  planId: string;
+  buyerName: string;
+  buyerPhone: string;
+  buyerEmail: string;
+}): Promise<PublicPlanCheckoutCreateResponse> {
+  const res = await apiFetch('/api/public/plan-checkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as Partial<PublicPlanCheckoutCreateResponse> & {
+    ok?: boolean;
+    errorCode?: string;
+    message?: string;
+  };
   if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'অর্ডার স্ট্যাটাস পাওয়া যায়নি।');
+    throw new Error(data.message || 'পেমেন্ট শুরু করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।');
   }
-  return data;
+  return {
+    ok: true,
+    reference: String(data.reference || ''),
+    checkoutUrl: String(data.checkoutUrl || ''),
+    claimToken: String(data.claimToken || ''),
+    amountBdt: Number(data.amountBdt || 0),
+    smsCount: Number(data.smsCount || 0),
+    planName: String(data.planName || ''),
+    planId: typeof data.planId === 'string' ? data.planId : payload.planId,
+    existingAccount: Boolean(data.existingAccount),
+  };
+}
+
+export async function fetchPublicPlanCheckoutStatusApi(params: {
+  reference?: string;
+  contact?: string;
+  trxId?: string;
+}): Promise<PublicPlanCheckoutStatusResponse> {
+  const qs = new URLSearchParams();
+  if (params.reference && params.reference.trim()) {
+    qs.set('reference', params.reference.trim());
+  }
+  if (params.contact && params.contact.trim()) {
+    qs.set('contact', params.contact.trim());
+  }
+  if (params.trxId && params.trxId.trim()) {
+    qs.set('trxId', params.trxId.trim());
+  }
+  const res = await apiFetch(`/api/public/plan-checkout/status?${qs.toString()}`, {
+    method: 'GET',
+    cache: 'no-store',
+    headers: { ...getTenantRequestHeaders() },
+  });
+  const data = (await res.json()) as Partial<PublicPlanCheckoutStatusResponse> & {
+    ok?: boolean;
+    errorCode?: string;
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'অর্ডার তথ্য পাওয়া যায়নি।');
+  }
+  return {
+    ok: true,
+    reference: String(data.reference || params.reference || ''),
+    status: String(data.status || 'payment_pending'),
+    planId: data.planId ?? null,
+    planName: data.planName ?? null,
+    smsCount: Number(data.smsCount || 0),
+    amountBdt: Number(data.amountBdt || 0),
+    buyerName: String(data.buyerName || ''),
+    buyerEmail: String(data.buyerEmail || ''),
+    buyerPhone: String(data.buyerPhone || ''),
+    transactionId: data.transactionId ?? null,
+    claimToken: typeof data.claimToken === 'string' && data.claimToken ? data.claimToken : null,
+    existingAccount: Boolean(data.existingAccount),
+    paidAtIso: typeof data.paidAtIso === 'string' ? data.paidAtIso : null,
+  };
+}
+
+export async function claimPublicPlanCheckoutApi(
+  payload: {
+    reference: string;
+    claimToken?: string | null;
+  },
+  portal: AuthPortalScope = 'merchant'
+): Promise<PublicPlanCheckoutClaimResponse> {
+  const headers = await getBearerHeaders(true, portal);
+  const res = await apiFetch('/api/public/plan-checkout/claim', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      reference: payload.reference,
+      ...(payload.claimToken ? { claimToken: payload.claimToken } : {}),
+    }),
+  });
+  const data = (await res.json()) as Partial<PublicPlanCheckoutClaimResponse> & {
+    ok?: boolean;
+    errorCode?: string;
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'প্ল্যান সক্রিয় করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।');
+  }
+  return {
+    ok: true,
+    smsAdded: Number(data.smsAdded || 0),
+    balanceAfter: Number(data.balanceAfter || 0),
+    planName: String(data.planName || ''),
+    message: data.message || 'প্ল্যান সফলভাবে আপনার অ্যাকাউন্টে যুক্ত হয়েছে।',
+  };
 }
 
 // =============================================================================
@@ -415,6 +792,7 @@ export async function fetchGuestCheckoutStatusApi(
 export interface VerifiedClaimPayload {
   claimToken: string;
   existingAccount: boolean;
+  status: string;
   summary: {
     purchaseId: string;
     reference: string;
@@ -430,48 +808,83 @@ export interface VerifiedClaimPayload {
   };
 }
 
+function toVerifiedClaimPayload(statusRes: PublicPlanCheckoutStatusResponse): VerifiedClaimPayload {
+  return {
+    claimToken: statusRes.claimToken || '',
+    existingAccount: Boolean(statusRes.existingAccount),
+    status: statusRes.status,
+    summary: {
+      purchaseId: statusRes.reference,
+      reference: statusRes.reference,
+      planId: statusRes.planId,
+      planName: String(statusRes.planName || 'SMS প্ল্যান'),
+      smsCount: Number(statusRes.smsCount || 0),
+      amountBdt: Number(statusRes.amountBdt || 0),
+      transactionId: String(statusRes.transactionId || ''),
+      paidAtIso: statusRes.paidAtIso ?? null,
+      buyerName: statusRes.buyerName,
+      buyerEmail: statusRes.buyerEmail,
+      buyerPhone: statusRes.buyerPhone,
+    },
+  };
+}
+
 export async function verifyUnclaimedPaymentApi(payload: {
   contact: string;
-  trxId: string;
+  referenceOrTrx: string;
 }): Promise<VerifiedClaimPayload> {
-  const res = await apiFetch('/api/public/claim/verify', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getTenantRequestHeaders() },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as VerifiedClaimPayload & { ok?: boolean; message?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'যাচাইকৃত পেমেন্ট পাওয়া যায়নি।');
+  const contact = payload.contact.trim();
+  const code = payload.referenceOrTrx.trim();
+  const looksLikeRef = /^(SXG-|PAY-|PUR_)/i.test(code);
+
+  const attempts: Array<{ reference?: string; trxId?: string; contact: string }> = looksLikeRef
+    ? [
+        { reference: code, contact },
+        { trxId: code, contact },
+      ]
+    : [
+        { trxId: code, contact },
+        { reference: code, contact },
+      ];
+
+  let lastStatusRes: PublicPlanCheckoutStatusResponse | null = null;
+  let lastError: Error | null = null;
+
+  for (const attempt of attempts) {
+    try {
+      const res = await fetchPublicPlanCheckoutStatusApi(attempt);
+      lastStatusRes = res;
+      if (res.status === 'paid_unclaimed') {
+        return toVerifiedClaimPayload(res);
+      }
+      if (res.status === 'paid') {
+        throw new Error('এই পেমেন্টটি ইতিমধ্যেই একটি অ্যাকাউন্টে যুক্ত করা হয়েছে। অনুগ্রহ করে লগইন করুন।');
+      }
+      if (res.status === 'expired') {
+        throw new Error('এই অর্ডারটির পেমেন্টের সময়সীমা শেষ হয়ে গেছে এবং কোনো প্ল্যান চালু হয়নি।');
+      }
+      if (res.status === 'amount_mismatch') {
+        throw new Error('পরিশোধিত টাকার পরিমাণ প্ল্যানের মূল্যের সাথে মেলেনি — সাপোর্টে যোগাযোগ করুন।');
+      }
+      if (res.status === 'refunded') {
+        throw new Error('এই পেমেন্টটি রিফান্ড করা হয়েছে — এটি পুনরুদ্ধার করা যাবে না।');
+      }
+      throw new Error('এই পেমেন্টটি এখনো যাচাই চলছে। পেমেন্ট সম্পন্ন করে একটু পর আবার চেষ্টা করুন।');
+    } catch (err) {
+      if (lastStatusRes) throw err instanceof Error ? err : new Error('পেমেন্ট যাচাই করা যায়নি।');
+      lastError = err instanceof Error ? err : new Error('পেমেন্ট পাওয়া যায়নি।');
+    }
   }
-  return data;
+
+  throw lastError || new Error('এই তথ্য অনুযায়ী কোনো পেমেন্ট পাওয়া যায়নি।');
 }
 
 export async function claimVerifiedPaymentApi(
   claimToken: string,
-  portal: AuthPortalScope = 'merchant'
+  portal: AuthPortalScope = 'merchant',
+  reference: string = ''
 ): Promise<{ smsAdded: number; balanceAfter: number; planName: string; message: string }> {
-  const headers = await getBearerHeaders(true, portal);
-  const res = await apiFetch('/api/auth/claim-payment', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ claimToken }),
-  });
-  const data = (await res.json()) as {
-    ok?: boolean;
-    smsAdded?: number;
-    balanceAfter?: number;
-    planName?: string;
-    message?: string;
-  };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.message || 'পেমেন্ট দাবি সম্পন্ন করা যায়নি।');
-  }
-  return {
-    smsAdded: Number(data.smsAdded || 0),
-    balanceAfter: Number(data.balanceAfter || 0),
-    planName: String(data.planName || ''),
-    message: data.message || 'পেমেন্ট সফলভাবে অ্যাকাউন্টে যুক্ত হয়েছে।',
-  };
+  return claimPublicPlanCheckoutApi({ reference, claimToken }, portal);
 }
 
 export async function autoClaimUnclaimedPaymentsApi(

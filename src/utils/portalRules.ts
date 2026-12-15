@@ -21,6 +21,7 @@ export const MERCHANT_TABS = [
   'contacts',
   'templates',
   'plans',
+  'recharge',
   'apikey',
   'playground',
   'sandbox',
@@ -41,6 +42,8 @@ export const ADMIN_TABS = [
   'gateway',
   'gateway_health',
   'payments',
+  'plan_payments',
+  'recharge_payments',
   'unclaimed_payments',
   'profit',
   'reports',
@@ -49,6 +52,7 @@ export const ADMIN_TABS = [
   'support',
   'announcements',
   'plans',
+  'recharge_packages',
   'coupons',
   'simstock',
   'queue',
@@ -185,9 +189,15 @@ export function parseAdminTabFromPath(pathname: string): AdminTabId {
         ? 'gateway_health'
         : rawSeg === 'unclaimed-payments'
           ? 'unclaimed_payments'
-          : rawSeg === 'app-update'
-            ? 'app_update'
-            : rawSeg;
+          : rawSeg === 'plan-payments'
+            ? 'plan_payments'
+            : rawSeg === 'recharge-payments'
+              ? 'recharge_payments'
+              : rawSeg === 'recharge-packages'
+                ? 'recharge_packages'
+                : rawSeg === 'app-update'
+                  ? 'app_update'
+                  : rawSeg;
     if ((ADMIN_TABS as readonly string[]).includes(seg)) {
       return seg as AdminTabId;
     }
@@ -206,9 +216,15 @@ export function buildAdminTabPath(tab: AdminTabId, tenantSlug?: string | null): 
       ? 'gateway-health'
       : tab === 'unclaimed_payments'
         ? 'unclaimed-payments'
-        : tab === 'app_update'
-          ? 'app-update'
-          : tab;
+        : tab === 'plan_payments'
+          ? 'plan-payments'
+          : tab === 'recharge_payments'
+            ? 'recharge-payments'
+            : tab === 'recharge_packages'
+              ? 'recharge-packages'
+              : tab === 'app_update'
+                ? 'app-update'
+                : tab;
   const base = tab === 'dashboard' ? '/admin' : `/admin/${slug}`;
   return buildTenantPrefixedPath(base, tenantSlug);
 }
@@ -240,8 +256,10 @@ export function resolvePortalFromLocation(
 
   const lower = norm.toLowerCase();
   const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  const rawRefParam = (params.get('reference') || params.get('ref') || '').trim();
   const paymentReturnRef =
-    params.get('payment') === 'return' && params.get('ref') ? params.get('ref') : null;
+    params.get('payment') === 'return' && rawRefParam ? rawRefParam : null;
+  const checkoutReturnRef = rawRefParam || null;
   const modeParam = params.get('mode');
   const authMode: 'login' | 'register' | 'reset' =
     modeParam === 'register' ? 'register' : modeParam === 'reset' ? 'reset' : 'login';
@@ -264,6 +282,23 @@ export function resolvePortalFromLocation(
     };
   }
 
+  if (lower === '/checkout' || lower === '/checkout/return') {
+    return {
+      portal: 'checkout',
+      tenantSlug,
+      setupToken: null,
+      merchantTab: 'dashboard',
+      merchantApiSubTab: null,
+      adminTab: 'dashboard',
+      adminInviteToken: null,
+      legalDoc: null,
+      rechargeToken: null,
+      checkoutPlanId: null,
+      authMode: 'login',
+      paymentReturnRef: checkoutReturnRef,
+    };
+  }
+
   const checkoutMatch = /^\/checkout\/([^/?#]+)$/i.exec(norm);
   if (checkoutMatch) {
     return {
@@ -278,7 +313,7 @@ export function resolvePortalFromLocation(
       rechargeToken: null,
       checkoutPlanId: decodeURIComponent(checkoutMatch[1]),
       authMode: 'login',
-      paymentReturnRef,
+      paymentReturnRef: checkoutReturnRef,
     };
   }
 
@@ -392,7 +427,10 @@ export function resolvePortalFromLocation(
       portal: 'merchant',
       tenantSlug,
       setupToken: null,
-      merchantTab: paymentReturnRef ? 'plans' : parsed.tab,
+      merchantTab:
+        paymentReturnRef && parsed.tab !== 'recharge' && parsed.tab !== 'plans'
+          ? 'plans'
+          : parsed.tab,
       merchantApiSubTab: parsed.apiSubTab,
       adminTab: 'dashboard',
       adminInviteToken: null,

@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  orderBy,
   query,
   runTransaction,
   serverTimestamp,
@@ -18,6 +19,8 @@ import {
 import {
   CLAIM_WINDOW_MS,
   evaluateUnclaimedClaimEligibility,
+  extractFileNameFromApkUrl,
+  inferAppUpdateSourceFields,
   isValidTrxId,
   matchesBuyerContact,
   normalizeBuyerContactForMatch,
@@ -193,40 +196,123 @@ export function registerFeatureRoutes(params: {
   // 1. ANDROID APP UPDATE SETTINGS (Public + Gateway + Super Admin)
   // ===========================================================================
 
+  const parseFirestoreRestFields = (fields: Record<string, Record<string, unknown>> | undefined) => {
+    const str = (k: string): string => {
+      const f = fields?.[k];
+      return typeof f?.stringValue === 'string' ? f.stringValue : '';
+    };
+    const num = (k: string): number => {
+      const f = fields?.[k];
+      if (typeof f?.integerValue === 'string' || typeof f?.integerValue === 'number') {
+        return Number(f.integerValue);
+      }
+      if (typeof f?.doubleValue === 'number') return f.doubleValue;
+      return 0;
+    };
+    const bool = (k: string): boolean => Boolean(fields?.[k]?.booleanValue);
+    const ts = (k: string): string | null => {
+      const f = fields?.[k];
+      if (typeof f?.timestampValue === 'string' && f.timestampValue) return f.timestampValue;
+      if (typeof f?.stringValue === 'string' && f.stringValue) return f.stringValue;
+      return null;
+    };
+    return {
+      latestVersion: str('latestVersion'),
+      latestVersionCode: num('latestVersionCode'),
+      apkUrl: str('apkUrl'),
+      uploadedApkUrl: str('uploadedApkUrl') || null,
+      backupApkUrl: str('backupApkUrl') || null,
+      apkFileName: str('apkFileName') || null,
+      apkFileSize: num('apkFileSize') > 0 ? num('apkFileSize') : null,
+      downloadSource: str('downloadSource') || null,
+      releaseNotesBn: str('releaseNotesBn'),
+      mandatory: bool('mandatory'),
+      updatedAtIso: ts('updatedAt') || ts('updatedAtIso'),
+      updatedByName: str('updatedByName') || null,
+      updatedByEmail: str('updatedByEmail') || null,
+    };
+  };
+
   const handleGetAppVersionPublic = async (_req: Request, res: Response) => {
     try {
-      const { db } = await getBackendService();
-      const snap = await getDoc(doc(db, 'settings', 'appVersion'));
-      if (!snap.exists()) {
+      let d: Record<string, unknown> | null = null;
+      try {
+        const { db } = await getBackendService();
+        const snap = await getDoc(doc(db, 'settings', 'appVersion'));
+        if (snap.exists()) {
+          d = snap.data() as Record<string, unknown>;
+        }
+      } catch {
+        // settings/appVersion allows public get — read via Firestore REST API when backend service auth is absent
+        const restUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/(default)/documents/settings/appVersion`;
+        const restRes = await fetch(restUrl, { method: 'GET' });
+        if (restRes.status === 404) {
+          d = null;
+        } else if (restRes.ok) {
+          const restJson = (await restRes.json()) as {
+            fields?: Record<string, Record<string, unknown>>;
+          };
+          d = parseFirestoreRestFields(restJson.fields);
+        } else {
+          throw new Error(`Firestore REST ${restRes.status}`);
+        }
+      }
+
+      if (!d) {
         res.json({
           ok: true,
           configured: false,
           latestVersion: '',
           latestVersionCode: 0,
           apkUrl: '',
+          uploadedApkUrl: null,
+          backupApkUrl: null,
+          apkFileName: null,
+          apkFileSize: null,
+          downloadSource: 'link',
           releaseNotesBn: '',
           mandatory: false,
           updatedAtIso: null,
           updatedByName: null,
+          updatedByEmail: null,
         });
         return;
       }
-      const d = snap.data();
+
+      const inferred = inferAppUpdateSourceFields({
+        apkUrl: typeof d.apkUrl === 'string' ? d.apkUrl : '',
+        uploadedApkUrl: typeof d.uploadedApkUrl === 'string' ? d.uploadedApkUrl : null,
+        backupApkUrl: typeof d.backupApkUrl === 'string' ? d.backupApkUrl : null,
+        downloadSource: typeof d.downloadSource === 'string' ? d.downloadSource : null,
+      });
       const configured =
         typeof d.latestVersion === 'string' &&
         d.latestVersion.trim().length > 0 &&
-        typeof d.apkUrl === 'string' &&
-        d.apkUrl.trim().length > 0;
+        inferred.apkUrl.length > 0;
       res.json({
         ok: true,
         configured,
         latestVersion: String(d.latestVersion || ''),
         latestVersionCode: Number(d.latestVersionCode || 0),
-        apkUrl: String(d.apkUrl || ''),
+        apkUrl: inferred.apkUrl,
+        uploadedApkUrl: inferred.uploadedApkUrl,
+        backupApkUrl: inferred.backupApkUrl,
+        apkFileName:
+          typeof d.apkFileName === 'string' && d.apkFileName.trim()
+            ? d.apkFileName.trim()
+            : inferred.uploadedApkUrl
+              ? extractFileNameFromApkUrl(inferred.uploadedApkUrl)
+              : null,
+        apkFileSize:
+          typeof d.apkFileSize === 'number' && Number.isFinite(d.apkFileSize) && d.apkFileSize > 0
+            ? d.apkFileSize
+            : null,
+        downloadSource: inferred.downloadSource,
         releaseNotesBn: String(d.releaseNotesBn || ''),
         mandatory: Boolean(d.mandatory),
-        updatedAtIso: toIsoSafe(d.updatedAt),
+        updatedAtIso: toIsoSafe(d.updatedAt) || (typeof d.updatedAtIso === 'string' ? d.updatedAtIso : null),
         updatedByName: typeof d.updatedByName === 'string' ? d.updatedByName : null,
+        updatedByEmail: typeof d.updatedByEmail === 'string' ? d.updatedByEmail : null,
       });
     } catch {
       res.status(500).json({
@@ -249,6 +335,58 @@ export function registerFeatureRoutes(params: {
     await handleGetAppVersionPublic(req, res);
   });
 
+  app.get('/api/admin/app-version/logs', async (req, res) => {
+    const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
+      ownerOnly: true,
+      platformOwnerOnly: true,
+    });
+    if (!actor) return;
+    try {
+      const { db } = await getBackendService();
+      const q = query(collection(db, 'appUpdateLogs'), orderBy('publishedAt', 'desc'), limit(50));
+      const snap = await getDocs(q);
+      const logs = snap.docs.map((docSnap) => {
+        const d = docSnap.data();
+        const inferred = inferAppUpdateSourceFields({
+          apkUrl: typeof d.apkUrl === 'string' ? d.apkUrl : '',
+          uploadedApkUrl: typeof d.uploadedApkUrl === 'string' ? d.uploadedApkUrl : null,
+          backupApkUrl: typeof d.backupApkUrl === 'string' ? d.backupApkUrl : null,
+          downloadSource: typeof d.downloadSource === 'string' ? d.downloadSource : null,
+        });
+        return {
+          id: docSnap.id,
+          latestVersion: String(d.latestVersion || ''),
+          latestVersionCode: Number(d.latestVersionCode || 0),
+          apkUrl: inferred.apkUrl,
+          uploadedApkUrl: inferred.uploadedApkUrl,
+          backupApkUrl: inferred.backupApkUrl,
+          apkFileName: typeof d.apkFileName === 'string' ? d.apkFileName : null,
+          apkFileSize:
+            typeof d.apkFileSize === 'number' && Number.isFinite(d.apkFileSize) && d.apkFileSize > 0
+              ? d.apkFileSize
+              : null,
+          downloadSource: inferred.downloadSource,
+          releaseNotesBn: String(d.releaseNotesBn || ''),
+          mandatory: Boolean(d.mandatory),
+          publishedAtIso:
+            toIsoSafe(d.publishedAt) || (typeof d.publishedAtIso === 'string' ? d.publishedAtIso : null),
+          publishedByName: typeof d.publishedByName === 'string' && d.publishedByName.trim()
+            ? d.publishedByName
+            : 'সুপার অ্যাডমিন',
+          publishedByEmail: typeof d.publishedByEmail === 'string' ? d.publishedByEmail : null,
+          isRollback: Boolean(d.isRollback),
+        };
+      });
+      res.json({ ok: true, logs });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'APP_VERSION_LOGS_READ_FAILED',
+        message: 'আপডেট প্রকাশের ইতিহাস লোড করা যায়নি।',
+      });
+    }
+  });
+
   app.post('/api/admin/app-version', async (req, res) => {
     const actor = await requireAdminActorOrSend(req, res, firebaseConfig, getBackendService, {
       ownerOnly: true,
@@ -260,6 +398,11 @@ export function registerFeatureRoutes(params: {
       latestVersion: req.body?.latestVersion,
       latestVersionCode: req.body?.latestVersionCode,
       apkUrl: req.body?.apkUrl,
+      manualApkUrl: req.body?.manualApkUrl,
+      uploadedApkUrl: req.body?.uploadedApkUrl,
+      backupApkUrl: req.body?.backupApkUrl,
+      apkFileName: req.body?.apkFileName,
+      apkFileSize: req.body?.apkFileSize,
       releaseNotesBn: req.body?.releaseNotesBn,
       mandatory: req.body?.mandatory,
     });
@@ -276,22 +419,51 @@ export function registerFeatureRoutes(params: {
     try {
       const { db } = await getBackendService();
       const norm = validation.data;
+      const nowIso = new Date().toISOString();
+      const isRollback = Boolean(req.body?.isRollback);
+
       await setDoc(doc(db, 'settings', 'appVersion'), {
         latestVersion: norm.latestVersion,
         latestVersionCode: norm.latestVersionCode,
         apkUrl: norm.apkUrl,
+        uploadedApkUrl: norm.uploadedApkUrl,
+        backupApkUrl: norm.backupApkUrl,
+        apkFileName: norm.apkFileName,
+        apkFileSize: norm.apkFileSize,
+        downloadSource: norm.downloadSource,
         releaseNotesBn: norm.releaseNotesBn,
         mandatory: norm.mandatory,
         updatedByUid: actor.uid,
         updatedByName: actor.name,
         updatedByEmail: actor.email,
+        updatedAtIso: nowIso,
         updatedAt: serverTimestamp(),
+      });
+
+      const logId = randomDocId('upd');
+      await setDoc(doc(db, 'appUpdateLogs', logId), {
+        latestVersion: norm.latestVersion,
+        latestVersionCode: norm.latestVersionCode,
+        apkUrl: norm.apkUrl,
+        uploadedApkUrl: norm.uploadedApkUrl,
+        backupApkUrl: norm.backupApkUrl,
+        apkFileName: norm.apkFileName,
+        apkFileSize: norm.apkFileSize,
+        downloadSource: norm.downloadSource,
+        releaseNotesBn: norm.releaseNotesBn,
+        mandatory: norm.mandatory,
+        publishedByUid: actor.uid,
+        publishedByName: actor.name || actor.email || 'সুপার অ্যাডমিন',
+        publishedByEmail: actor.email || null,
+        publishedAtIso: nowIso,
+        publishedAt: serverTimestamp(),
+        isRollback,
       });
 
       await writeAdminAudit(db, {
         category: 'security',
-        action: 'android_app_version_updated',
-        detailBn: `Android অ্যাপ আপডেট সেট করা হয়েছে: v${norm.latestVersion} (code ${norm.latestVersionCode}, বাধ্যতামূলক: ${norm.mandatory ? 'হ্যাঁ' : 'না'})`,
+        action: isRollback ? 'android_app_version_republished' : 'android_app_version_updated',
+        detailBn: `${isRollback ? 'আবার প্রকাশ' : 'Android অ্যাপ আপডেট'}: v${norm.latestVersion} (code ${norm.latestVersionCode}, বাধ্যতামূলক: ${norm.mandatory ? 'হ্যাঁ' : 'না'})`,
         targetId: 'appVersion',
         tenantId: null,
         actorRole: 'owner',
@@ -304,9 +476,21 @@ export function registerFeatureRoutes(params: {
         ok: true,
         configured: true,
         ...norm,
-        updatedAtIso: new Date().toISOString(),
+        updatedAtIso: nowIso,
         updatedByName: actor.name,
-        message: 'অ্যাপ আপডেট তথ্য সফলভাবে সংরক্ষণ করা হয়েছে।',
+        updatedByEmail: actor.email,
+        logWritten: true,
+        logEntry: {
+          id: logId,
+          ...norm,
+          publishedAtIso: nowIso,
+          publishedByName: actor.name || actor.email || 'সুপার অ্যাডমিন',
+          publishedByEmail: actor.email || null,
+          isRollback,
+        },
+        message: isRollback
+          ? `v${norm.latestVersion} সফলভাবে আবার প্রকাশ করা হয়েছে।`
+          : 'অ্যাপ আপডেট সফলভাবে প্রকাশ করা হয়েছে।',
       });
     } catch {
       res.status(500).json({
@@ -666,6 +850,455 @@ export function registerFeatureRoutes(params: {
         ok: false,
         errorCode: 'STATUS_CHECK_FAILED',
         message: 'অর্ডার স্ট্যাটাস যাচাই করা যায়নি।',
+      });
+    }
+  });
+
+  // ===========================================================================
+  // 2b. PROMPT 21 WORKER-ALIGNED PUBLIC PLAN CHECKOUT (/api/public/plan-checkout*)
+  // ===========================================================================
+
+  app.post('/api/public/plan-checkout', async (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkIpWindowLimit(guestCheckoutLimiter, clientIp, 15, 15 * 60 * 1000)) {
+      res.status(429).json({
+        ok: false,
+        errorCode: 'RATE_LIMITED',
+        message: 'অনেকবার চেষ্টা করা হয়েছে। অনুগ্রহ করে ১৫ মিনিট পর আবার চেষ্টা করুন।',
+      });
+      return;
+    }
+
+    const validation = validateGuestCheckoutInput({
+      buyerName: req.body?.buyerName,
+      buyerPhone: req.body?.buyerPhone,
+      buyerEmail: req.body?.buyerEmail,
+      planId: req.body?.planId,
+    });
+
+    if (!validation.valid || !validation.data) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_BUYER',
+        message: 'নাম, সঠিক মোবাইল নম্বর ও ইমেইল দিন।',
+      });
+      return;
+    }
+
+    const { buyerName, buyerPhone, buyerEmail, planId } = validation.data;
+
+    try {
+      const { db } = await getBackendService();
+      const reqCtx = await resolveRequestTenantContext(db, req);
+      const scopedTid = reqCtx.notFoundSlug ? null : reqCtx.tenantId;
+
+      const planSnap = await getDoc(doc(db, 'plans', planId));
+      if (!planSnap.exists() || !evaluateTenantBoundary(scopedTid, planSnap.data().tenantId).allowed) {
+        res.status(404).json({
+          ok: false,
+          errorCode: 'PLAN_NOT_FOUND',
+          message: 'প্ল্যান পাওয়া যায়নি।',
+        });
+        return;
+      }
+
+      const plan = planSnap.data();
+      if (plan.isActive === false) {
+        res.status(400).json({
+          ok: false,
+          errorCode: 'PLAN_INACTIVE',
+          message: 'এই প্ল্যানটি বর্তমানে সক্রিয় নয়।',
+        });
+        return;
+      }
+
+      const smsCount = Number(plan.smsCount || 0);
+      const amountBdt = Number(plan.priceBdt || 0);
+      const planName = String(plan.name || planId);
+
+      const secretDocId = scopedTid ? `tenant_${scopedTid}_payverify` : 'payverify';
+      const [secretSnap, existingAccount] = await Promise.all([
+        getDoc(doc(db, 'serverSecrets', secretDocId)),
+        checkExistingCustomerAccount(db, buyerEmail, buyerPhone),
+      ]);
+
+      const pvSecrets = secretSnap.exists() ? secretSnap.data() : {};
+      const pvBaseUrl = typeof pvSecrets.baseUrl === 'string' ? pvSecrets.baseUrl.trim() : '';
+      const pvStoreId = typeof pvSecrets.storeId === 'string' ? pvSecrets.storeId.trim() : '';
+      const pvStoreKey = typeof pvSecrets.storeKey === 'string' ? pvSecrets.storeKey.trim() : '';
+
+      const purchaseId = randomDocId('pur');
+      const reference = generateGuestReference();
+      const expiresAtMs = Date.now() + PURCHASE_EXPIRY_MS;
+      const origin = resolveRequestOrigin(req);
+      const slugHdr = String(req.header('x-sendx-tenant-slug') || '').trim().toLowerCase();
+      const returnBase = slugHdr
+        ? buildTenantPrefixedPath(`/checkout/${encodeURIComponent(planId)}`, slugHdr)
+        : `/checkout/${encodeURIComponent(planId)}`;
+      const returnUrl = `${origin}${returnBase}?reference=${encodeURIComponent(reference)}&payment=return`;
+      const webhookUrl = `${origin}/api/payments/payverify/webhook${
+        scopedTid ? `?tenant=${encodeURIComponent(scopedTid)}` : ''
+      }`;
+
+      const pvResult = await createPayVerifyCheckout({
+        baseUrl: pvBaseUrl,
+        storeId: pvStoreId,
+        storeKey: pvStoreKey,
+        reference,
+        amountBdt,
+        customerName: buyerName,
+        customerEmail: buyerEmail,
+        returnUrl,
+        webhookUrl,
+        description: `${planName} (${smsCount} SMS)`,
+      });
+
+      if (!pvResult.checkoutUrl) {
+        res.status(502).json({
+          ok: false,
+          errorCode: 'PAYVERIFY_CHECKOUT_FAILED',
+          message: pvResult.warningBn || 'PayVerify পেমেন্ট লিংক তৈরি করা যায়নি। একটু পর আবার চেষ্টা করুন।',
+        });
+        return;
+      }
+
+      const claimToken = signClaimToken(purchaseId, buyerEmail.toLowerCase());
+
+      await setDoc(doc(db, 'purchases', purchaseId), {
+        tenantId: scopedTid,
+        reference,
+        userId: null,
+        userName: buyerName,
+        userEmail: buyerEmail,
+        buyerName,
+        buyerPhone,
+        buyerEmail,
+        type: 'plan',
+        planId: String(plan.id || planId),
+        planName,
+        smsCount,
+        amountBdt,
+        status: 'payment_pending',
+        source: 'guest_checkout',
+        websiteId: null,
+        websiteName: null,
+        checkoutUrl: pvResult.checkoutUrl,
+        transactionId: null,
+        submittedTrxId: null,
+        webhookVerified: false,
+        paidAmountBdt: null,
+        paidAt: null,
+        expiresAt: Timestamp.fromMillis(expiresAtMs),
+        claimExpiresAtMs: null,
+        claimedByUserId: null,
+        claimedAt: null,
+        claimMethod: null,
+        claimNote: null,
+        refundReason: null,
+        refundedBy: null,
+        refundedByName: null,
+        refundedAt: null,
+        manualMarkReason: null,
+        manualMarkedBy: null,
+        manualMarkedByName: null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      res.status(201).json({
+        ok: true,
+        reference,
+        checkoutUrl: pvResult.checkoutUrl,
+        claimToken,
+        amountBdt,
+        smsCount,
+        planName,
+        planId: String(plan.id || planId),
+        existingAccount,
+      });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'PLAN_CHECKOUT_FAILED',
+        message: 'পেমেন্ট শুরু করা যায়নি। অনুগ্রহ করে একটু পর আবার চেষ্টা করুন।',
+      });
+    }
+  });
+
+  app.get('/api/public/plan-checkout/status', async (req, res) => {
+    const reference =
+      typeof req.query.reference === 'string'
+        ? req.query.reference.trim()
+        : typeof req.query.ref === 'string'
+          ? req.query.ref.trim()
+          : '';
+    const trxId = typeof req.query.trxId === 'string' ? normalizeTrxId(req.query.trxId) : '';
+    const contact = typeof req.query.contact === 'string' ? req.query.contact.trim() : '';
+
+    if (!reference && !trxId) {
+      res.status(404).json({
+        ok: false,
+        errorCode: 'PURCHASE_NOT_FOUND',
+        message: 'অর্ডার পাওয়া যায়নি।',
+      });
+      return;
+    }
+
+    try {
+      const { db } = await getBackendService();
+      let snap = reference
+        ? await getDocs(query(collection(db, 'purchases'), where('reference', '==', reference), limit(1)))
+        : null;
+
+      if ((!snap || snap.empty) && trxId) {
+        snap = await getDocs(
+          query(collection(db, 'purchases'), where('transactionId', '==', trxId), limit(3))
+        );
+      }
+
+      if (!snap || snap.empty) {
+        res.status(404).json({
+          ok: false,
+          errorCode: 'PURCHASE_NOT_FOUND',
+          message: 'অর্ডার পাওয়া যায়নি।',
+        });
+        return;
+      }
+
+      const matchedDoc = contact
+        ? snap.docs.find((d) => {
+            const data = d.data();
+            return matchesBuyerContact({
+              inputContact: contact,
+              buyerEmail: data.buyerEmail || data.userEmail,
+              buyerPhone: data.buyerPhone,
+            });
+          })
+        : snap.docs[0];
+
+      if (!matchedDoc) {
+        res.status(404).json({
+          ok: false,
+          errorCode: 'PURCHASE_NOT_FOUND',
+          message: 'অর্ডার পাওয়া যায়নি।',
+        });
+        return;
+      }
+
+      const p = matchedDoc.data();
+      let status = String(p.status || 'payment_pending');
+      const expMs = toMillisSafe(p.expiresAt);
+      if (status === 'payment_pending' && expMs && Date.now() > expMs) {
+        status = 'expired';
+      }
+
+      const verifiedUnclaimed = status === 'paid_unclaimed' && p.webhookVerified === true;
+      const buyerEmail = String(p.buyerEmail || p.userEmail || '');
+      const buyerPhone = String(p.buyerPhone || '');
+      const existingAccount = verifiedUnclaimed
+        ? await checkExistingCustomerAccount(db, buyerEmail, buyerPhone)
+        : false;
+      const claimToken = verifiedUnclaimed
+        ? signClaimToken(matchedDoc.id, (buyerEmail || buyerPhone).toLowerCase())
+        : null;
+
+      res.json({
+        ok: true,
+        reference: String(p.reference || reference),
+        status,
+        planId: p.planId ?? null,
+        planName: p.planName ?? null,
+        smsCount: Number(p.smsCount || 0),
+        amountBdt: Number(p.amountBdt || 0),
+        buyerName: String(p.buyerName || p.userName || ''),
+        buyerEmail,
+        buyerPhone,
+        transactionId: p.transactionId ?? null,
+        claimToken,
+        existingAccount,
+        paidAtIso: toIsoSafe(p.paidAt),
+      });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'STATUS_CHECK_FAILED',
+        message: 'অর্ডার স্ট্যাটাস যাচাই করা যায়নি।',
+      });
+    }
+  });
+
+  app.post('/api/public/plan-checkout/claim', async (req, res) => {
+    const token = extractBearer(req);
+    const fbUser = await lookupFirebaseTokenUser(firebaseConfig, token);
+    if (!fbUser) {
+      res.status(401).json({
+        ok: false,
+        errorCode: 'UNAUTHORIZED',
+        message: 'আগে অ্যাকাউন্টে লগইন করুন।',
+      });
+      return;
+    }
+
+    const reference = typeof req.body?.reference === 'string' ? req.body.reference.trim() : '';
+    const claimToken = typeof req.body?.claimToken === 'string' ? req.body.claimToken.trim() : '';
+    const verifiedToken = claimToken ? verifyClaimToken(claimToken) : null;
+
+    if (!reference && !verifiedToken) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_CLAIM_REQUEST',
+        message: 'সঠিক অর্ডার রেফারেন্স বা টোকেন দিন।',
+      });
+      return;
+    }
+
+    try {
+      const { db, uid: svcUid } = await getBackendService();
+      let purchaseDocId = verifiedToken?.purchaseId ?? null;
+      if (!purchaseDocId && reference) {
+        const refSnap = await getDocs(
+          query(collection(db, 'purchases'), where('reference', '==', reference), limit(1))
+        );
+        if (!refSnap.empty) purchaseDocId = refSnap.docs[0].id;
+      }
+
+      if (!purchaseDocId) {
+        res.status(404).json({
+          ok: false,
+          errorCode: 'PURCHASE_NOT_FOUND',
+          message: 'পেমেন্ট রেকর্ড পাওয়া যায়নি।',
+        });
+        return;
+      }
+
+      const purchaseRef = doc(db, 'purchases', purchaseDocId);
+      const userRef = doc(db, 'users', fbUser.uid);
+      const ledgerRef = doc(db, 'wallets', fbUser.uid, 'ledger', randomDocId('clm'));
+
+      const txResult = await runTransaction(db, async (tx) => {
+        const [pSnap, uSnap] = await Promise.all([tx.get(purchaseRef), tx.get(userRef)]);
+        if (!pSnap.exists()) {
+          return { ok: false as const, code: 'PURCHASE_NOT_FOUND', msg: 'পেমেন্ট রেকর্ড পাওয়া যায়নি।' };
+        }
+        if (!uSnap.exists()) {
+          return { ok: false as const, code: 'PROFILE_MISSING', msg: 'অ্যাকাউন্ট প্রোফাইল পাওয়া যায়নি। একটু পর আবার চেষ্টা করুন।' };
+        }
+        const p = pSnap.data();
+        const u = uSnap.data();
+        if (u.role !== 'customer') {
+          return { ok: false as const, code: 'MERCHANT_ONLY', msg: 'শুধুমাত্র মার্চেন্ট অ্যাকাউন্টে প্ল্যান সক্রিয় করা যাবে।' };
+        }
+
+        if (p.status === 'paid' && p.claimedByUserId === fbUser.uid) {
+          return {
+            ok: true as const,
+            alreadyClaimedBySelf: true,
+            smsCount: Number(p.smsCount || 0),
+            balanceAfter: Number(u.smsBalance || 0),
+            planName: String(p.planName || ''),
+            reference: String(p.reference || ''),
+            amountBdt: Number(p.amountBdt || 0),
+            tenantId: normalizeTenantId(p.tenantId),
+            userName: String(u.name || fbUser.email),
+          };
+        }
+
+        const elig = evaluateUnclaimedClaimEligibility({
+          status: String(p.status || ''),
+          webhookVerified: Boolean(p.webhookVerified),
+          claimedByUid: typeof p.claimedByUserId === 'string' ? p.claimedByUserId : null,
+          paidAtMs: toMillisSafe(p.paidAt),
+          claimExpiresAtMs: typeof p.claimExpiresAtMs === 'number' ? p.claimExpiresAtMs : null,
+        });
+        if (elig.outcome !== 'eligible') {
+          return { ok: false as const, code: elig.outcome.toUpperCase(), msg: elig.messageBn || 'পেমেন্ট দাবি করা যাচ্ছে না।' };
+        }
+
+        const smsCount = Number(p.smsCount || 0);
+        const nextBalance = Number(u.smsBalance || 0) + smsCount;
+        const nextTotalGiven = Number(u.totalCreditsGiven || 0) + smsCount;
+        const purchaseTid = normalizeTenantId(p.tenantId);
+
+        tx.update(purchaseRef, {
+          status: 'paid',
+          userId: fbUser.uid,
+          userName: String(u.name || p.buyerName || ''),
+          userEmail: String(u.email || fbUser.email),
+          claimedByUserId: fbUser.uid,
+          claimedAt: serverTimestamp(),
+          claimMethod: 'self_claim',
+          updatedAt: serverTimestamp(),
+        });
+
+        const userUpdate: Record<string, unknown> = {
+          smsBalance: nextBalance,
+          totalCreditsGiven: nextTotalGiven,
+          updatedAt: serverTimestamp(),
+        };
+        if (p.type === 'plan' && p.planId && p.planName) {
+          userUpdate.planId = p.planId;
+          userUpdate.planName = p.planName;
+        }
+        tx.update(userRef, userUpdate);
+
+        tx.set(ledgerRef, {
+          tenantId: purchaseTid,
+          userId: fbUser.uid,
+          type: 'credit',
+          amount: smsCount,
+          balanceAfter: nextBalance,
+          reason: `প্ল্যান চেকআউট ক্লেইম (${String(p.reference || '')})`.slice(0, 200),
+          createdBy: svcUid,
+          createdAt: serverTimestamp(),
+        });
+
+        return {
+          ok: true as const,
+          alreadyClaimedBySelf: false,
+          smsCount,
+          balanceAfter: nextBalance,
+          planName: String(p.planName || ''),
+          reference: String(p.reference || ''),
+          amountBdt: Number(p.amountBdt || 0),
+          tenantId: purchaseTid,
+          userName: String(u.name || fbUser.email),
+        };
+      });
+
+      if (!txResult.ok) {
+        res.status(409).json({ ok: false, errorCode: txResult.code, message: txResult.msg });
+        return;
+      }
+
+      if (!txResult.alreadyClaimedBySelf) {
+        await setDoc(doc(db, 'paymentAudits', randomDocId('aud')), {
+          tenantId: txResult.tenantId,
+          purchaseId: purchaseDocId,
+          reference: txResult.reference,
+          userId: fbUser.uid,
+          userName: txResult.userName,
+          smsCount: txResult.smsCount,
+          amountBdt: txResult.amountBdt,
+          reason: `গেস্ট চেকআউট থেকে গ্রাহক নিজে প্ল্যান সক্রিয় করেছেন (${fbUser.email})`,
+          adminUid: svcUid,
+          adminName: 'Self-Claim',
+          adminEmail: fbUser.email,
+          createdAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+
+      res.json({
+        ok: true,
+        smsAdded: txResult.smsCount,
+        balanceAfter: txResult.balanceAfter,
+        planName: txResult.planName,
+        message: `${txResult.planName || 'প্ল্যান'} সফলভাবে সক্রিয় হয়েছে (+${txResult.smsCount} SMS যোগ হয়েছে)।`,
+      });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'CLAIM_FAILED',
+        message: 'প্ল্যান সক্রিয় করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
       });
     }
   });

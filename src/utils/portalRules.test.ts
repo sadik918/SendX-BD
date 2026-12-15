@@ -65,6 +65,21 @@ test('portal route resolver cleanly separates public, /login merchant, /admin, a
   assert.equal(adminProfit.portal, 'admin');
   assert.equal(adminProfit.adminTab, 'profit');
 
+  const adminRechargePkgs = resolvePortalFromLocation('/admin/recharge-packages');
+  assert.equal(adminRechargePkgs.portal, 'admin');
+  assert.equal(adminRechargePkgs.adminTab, 'recharge_packages');
+  assert.equal(buildAdminTabPath('recharge_packages'), '/admin/recharge-packages');
+
+  const adminPlanPayments = resolvePortalFromLocation('/admin/plan-payments');
+  assert.equal(adminPlanPayments.portal, 'admin');
+  assert.equal(adminPlanPayments.adminTab, 'plan_payments');
+  assert.equal(buildAdminTabPath('plan_payments'), '/admin/plan-payments');
+
+  const adminRechargePayments = resolvePortalFromLocation('/admin/recharge-payments');
+  assert.equal(adminRechargePayments.portal, 'admin');
+  assert.equal(adminRechargePayments.adminTab, 'recharge_payments');
+  assert.equal(buildAdminTabPath('recharge_payments'), '/admin/recharge-payments');
+
   const adminInvite = resolvePortalFromLocation('/admin/invite/Tok_Staff_99');
   assert.equal(adminInvite.portal, 'admin');
   assert.equal(adminInvite.adminInviteToken, 'Tok_Staff_99');
@@ -73,9 +88,38 @@ test('portal route resolver cleanly separates public, /login merchant, /admin, a
   assert.equal(merchSupport.portal, 'merchant');
   assert.equal(merchSupport.merchantTab, 'support');
 
+  const merchRecharge = resolvePortalFromLocation('/login/recharge');
+  assert.equal(merchRecharge.portal, 'merchant');
+  assert.equal(merchRecharge.merchantTab, 'recharge');
+  assert.equal(buildMerchantTabPath('recharge'), '/login/recharge');
+  assert.equal(isSafePortalRedirectPath('/login/recharge', 'merchant'), true);
+
+  const merchRechargeReturn = resolvePortalFromLocation('/login/recharge', '?payment=return&ref=SX-PKG-1');
+  assert.equal(merchRechargeReturn.portal, 'merchant');
+  assert.equal(merchRechargeReturn.merchantTab, 'recharge');
+  assert.equal(merchRechargeReturn.paymentReturnRef, 'SX-PKG-1');
+
   const recharge = resolvePortalFromLocation('/recharge/tok_abc123');
   assert.equal(recharge.portal, 'recharge');
   assert.equal(recharge.rechargeToken, 'tok_abc123');
+
+  const guestCheckout = resolvePortalFromLocation('/checkout/starter');
+  assert.equal(guestCheckout.portal, 'checkout');
+  assert.equal(guestCheckout.checkoutPlanId, 'starter');
+  assert.equal(guestCheckout.paymentReturnRef, null);
+
+  const guestReturn = resolvePortalFromLocation('/checkout/growth', '?reference=SXG-ABC-123&payment=return');
+  assert.equal(guestReturn.portal, 'checkout');
+  assert.equal(guestReturn.checkoutPlanId, 'growth');
+  assert.equal(guestReturn.paymentReturnRef, 'SXG-ABC-123');
+
+  const checkoutReturnOnly = resolvePortalFromLocation('/checkout/return', '?reference=SXG-RET-99');
+  assert.equal(checkoutReturnOnly.portal, 'checkout');
+  assert.equal(checkoutReturnOnly.checkoutPlanId, null);
+  assert.equal(checkoutReturnOnly.paymentReturnRef, 'SXG-RET-99');
+
+  const claimRoute = resolvePortalFromLocation('/claim');
+  assert.equal(claimRoute.portal, 'claim');
 });
 
 test('portal deep-link builders and same-portal guards never cross between /login and /admin', () => {

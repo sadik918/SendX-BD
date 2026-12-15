@@ -44,18 +44,25 @@ import {
   registerPortalAuthRoutes,
 } from './src/server/portalAuthRoutes';
 import {
+  appendGatewayConnectionLog,
+  DEVICE_ONLINE_WINDOW_MS,
   evaluateBundleAlertLevel,
   evaluateGatewayReport,
   evaluateStuckJob,
+  extractFlexibleTimestampMs,
+  getTodayDateKey,
   isPairingCodeExpired,
   maskDeviceKey,
+  mergeGatewayConnectionLogs,
   PAIRING_CODE_TTL_MS,
+  sanitizeGatewayConnectionLog,
+  sanitizeGatewayPhonePayload,
   sanitizeGatewaySims,
   shouldEmitBundleAlert,
   sortPendingJobsForClaim,
-  getTodayDateKey,
   type BundleAlertLevel,
   type ExtendedSmsStatus,
+  type GatewayConnectionLogEntry,
   type GatewayReportStatus,
   type GatewaySimInfo,
   type MessagePriority,
@@ -288,7 +295,15 @@ async function getOrCreateDeviceSession(deviceKey: string): Promise<DeviceClient
 interface StoredGatewayDevice {
   uid: string;
   deviceId: string;
+  installationId?: string | null;
   deviceName: string;
+  model?: string | null;
+  manufacturer?: string | null;
+  androidVersion?: string | null;
+  appVersion?: string | null;
+  batteryLevel?: number | null;
+  batteryCharging?: boolean | null;
+  networkType?: string | null;
   maskedKey: string;
   keyHash: string;
   pairingToken: string;
@@ -301,7 +316,14 @@ interface StoredGatewayDevice {
   sims: GatewaySimInfo[];
   todaySentCount: number;
   todayDate: string;
+  totalSentCount?: number | null;
   lastAlertLevel: BundleAlertLevel;
+  pairedAt?: unknown;
+  firstPairedAt?: unknown;
+  lastSeenAt?: unknown;
+  connectionLog?: GatewayConnectionLogEntry[];
+  archived?: boolean;
+  mergedIntoUid?: string | null;
   tenantId?: string | null;
   licenceId?: string | null;
   deviceFingerprint?: string | null;
@@ -995,46 +1017,88 @@ async function startServer() {
       return;
     }
 
-    const rawFingerprint =
-      typeof req.body?.deviceFingerprint === 'string'
-        ? req.body.deviceFingerprint.trim().slice(0, 160)
-        : typeof req.body?.androidId === 'string'
-          ? req.body.androidId.trim().slice(0, 160)
-          : '';
-    const deviceFingerprint = rawFingerprint || null;
+    const phoneMeta = sanitizeGatewayPhonePayload(req.body);
+    const deviceFingerprint =
+      typeof phoneMeta.deviceFingerprint === 'string' ? phoneMeta.deviceFingerprint : null;
+    const installationId =
+      typeof phoneMeta.installationId === 'string' ? phoneMeta.installationId : null;
+    const incomingModel =
+      typeof phoneMeta.model === 'string' ? phoneMeta.model.trim().toLowerCase() : '';
+    const incomingSimNumbers = sims
+      .map((s) => (s.number || '').replace(/\D/g, '').slice(-11))
+      .filter((n) => Boolean(n));
+
+    let matchedExistingDocs: Array<{
+      uid: string;
+      firstPairedMs: number | null;
+      todaySent: number;
+      todayDate: string;
+      totalSent: number;
+      connectionLog: GatewayConnectionLogEntry[];
+    }> = [];
 
     try {
       const { db: backendDb } = await getBackendService();
-      if (deviceFingerprint) {
-        const blockedSnap = slot.tenantId
-          ? await getDocs(
-              query(
-                collection(backendDb, 'gatewayDevices'),
-                where('tenantId', '==', slot.tenantId),
-                limit(100)
-              )
+      const existingSnap = slot.tenantId
+        ? await getDocs(
+            query(
+              collection(backendDb, 'gatewayDevices'),
+              where('tenantId', '==', slot.tenantId),
+              limit(100)
             )
-          : await getDocs(
-              query(
-                collection(backendDb, 'gatewayDevices'),
-                where('status', '==', 'blocked'),
-                limit(100)
-              )
+          )
+        : await getDocs(query(collection(backendDb, 'gatewayDevices'), limit(100)));
+
+      const matchingDocs = existingSnap.docs.filter((d) => {
+        const data = d.data();
+        const sameTenant = slot.tenantId ? data.tenantId === slot.tenantId : !data.tenantId;
+        if (!sameTenant) return false;
+        const docInst =
+          typeof data.installationId === 'string' ? data.installationId.trim().toLowerCase() : '';
+        const docFp =
+          typeof data.deviceFingerprint === 'string' ? data.deviceFingerprint.trim().toLowerCase() : '';
+        if (installationId && docInst && installationId.toLowerCase() === docInst) return true;
+        if (deviceFingerprint && docFp && deviceFingerprint.toLowerCase() === docFp) return true;
+        if (!installationId && !deviceFingerprint && incomingModel && incomingSimNumbers.length > 0) {
+          const docModel =
+            typeof data.model === 'string' ? data.model.trim().toLowerCase() : '';
+          if (docModel === incomingModel && Array.isArray(data.sims)) {
+            const docSims = (data.sims as GatewaySimInfo[]).map((s) =>
+              (s?.number || '').replace(/\D/g, '').slice(-11)
             );
-        const matchingBlocked = blockedSnap.docs.some((d) => {
-          const data = d.data();
-          const sameTenant = slot.tenantId ? data.tenantId === slot.tenantId : !data.tenantId;
-          const isBlocked = data.status === 'blocked' || data.blocked === true;
-          return sameTenant && isBlocked && data.deviceFingerprint === deviceFingerprint;
-        });
-        if (matchingBlocked) {
-          res.status(403).json({
-            errorCode: 'DEVICE_BLOCKED',
-            message: 'এই ফোনটি অ্যাডমিন দ্বারা ব্লক করা আছে। আনব্লক না করা পর্যন্ত নতুন QR দিয়ে পেয়ার করা যাবে না।',
-          });
-          return;
+            return incomingSimNumbers.some((n) => docSims.includes(n));
+          }
         }
+        return false;
+      });
+
+      const matchingBlocked = matchingDocs.some((d) => {
+        const data = d.data();
+        return data.status === 'blocked' || data.blocked === true;
+      });
+      if (matchingBlocked) {
+        res.status(403).json({
+          errorCode: 'DEVICE_BLOCKED',
+          message:
+            'এই ফোনটি অ্যাডমিন দ্বারা ব্লক করা আছে। আনব্লক না করা পর্যন্ত নতুন QR দিয়ে পেয়ার করা যাবে না।',
+        });
+        return;
       }
+
+      matchedExistingDocs = matchingDocs.map((d) => {
+        const data = d.data();
+        const pMs =
+          extractFlexibleTimestampMs(data.firstPairedAt) ??
+          extractFlexibleTimestampMs(data.pairedAt);
+        return {
+          uid: d.id,
+          firstPairedMs: pMs,
+          todaySent: typeof data.todaySentCount === 'number' ? Math.max(0, data.todaySentCount) : 0,
+          todayDate: typeof data.todayDate === 'string' ? data.todayDate : '',
+          totalSent: typeof data.totalSentCount === 'number' ? Math.max(0, data.totalSentCount) : 0,
+          connectionLog: sanitizeGatewayConnectionLog(data.connectionLog),
+        };
+      });
 
       const phoneGate = await checkTenantPhoneLimitGate(backendDb, slot.tenantId);
       if (!phoneGate.allowed) {
@@ -1056,6 +1120,25 @@ async function startServer() {
     const keyHash = sha256Hex(deviceKey);
     const maskedKey = maskDeviceKey(deviceKey);
     const todayDate = getTodayDateKey();
+    const pairNowMs = Date.now();
+
+    const earliestExistingMs = matchedExistingDocs
+      .map((m) => m.firstPairedMs)
+      .filter((v): v is number => typeof v === 'number' && v > 0)
+      .reduce<number | null>((min, v) => (min === null || v < min ? v : min), null);
+
+    const carriedTodaySent = matchedExistingDocs.reduce(
+      (sum, m) => (m.todayDate === todayDate ? sum + m.todaySent : sum),
+      0
+    );
+    const carriedTotalSent = matchedExistingDocs.reduce((sum, m) => sum + m.totalSent, 0);
+    const carriedLogs = mergeGatewayConnectionLogs(
+      ...matchedExistingDocs.map((m) => m.connectionLog)
+    );
+    const initialConnectionLog = appendGatewayConnectionLog(carriedLogs, {
+      event: matchedExistingDocs.length > 0 ? 'reconnected' : 'paired',
+      timestampMs: pairNowMs,
+    });
 
     await evictOldestDeviceSessionIfNeeded();
 
@@ -1095,6 +1178,7 @@ async function startServer() {
           uid: devUid,
           deviceId,
           deviceName,
+          ...phoneMeta,
           maskedKey,
           keyHash,
           pairingToken: slot.pairingToken,
@@ -1105,16 +1189,48 @@ async function startServer() {
           blockedAt: null,
           queuePaused: false,
           pauseReason: null,
-          ...(deviceFingerprint ? { deviceFingerprint } : {}),
           sims,
           todaySentCount: 0,
           todayDate,
+          totalSentCount: carriedTotalSent,
           lastAlertLevel: 'ok',
           pairedAt: serverTimestamp(),
+          firstPairedAt: earliestExistingMs
+            ? Timestamp.fromMillis(earliestExistingMs)
+            : serverTimestamp(),
           lastSeenAt: serverTimestamp(),
+          connectionLog: initialConnectionLog,
           updatedAt: serverTimestamp(),
         });
       });
+
+      // Archive superseded duplicate docs of this same physical phone & carry over today's sent count
+      if (matchedExistingDocs.length > 0 || carriedTodaySent > 0) {
+        try {
+          const { db: backendDb } = await getBackendService();
+          if (carriedTodaySent > 0) {
+            await updateDoc(doc(backendDb, 'gatewayDevices', devUid), {
+              todaySentCount: carriedTodaySent,
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
+          await Promise.all(
+            matchedExistingDocs
+              .filter((m) => m.uid !== devUid)
+              .map((m) =>
+                updateDoc(doc(backendDb, 'gatewayDevices', m.uid), {
+                  status: 'disconnected',
+                  paused: true,
+                  archived: true,
+                  mergedIntoUid: devUid,
+                  updatedAt: serverTimestamp(),
+                }).catch(() => {})
+              )
+          );
+        } catch {
+          // Non-fatal; client dedupeGatewayDevices still merges gracefully
+        }
+      }
 
       slot.used = true;
       slot.inFlight = false;
@@ -1192,11 +1308,39 @@ async function startServer() {
 
       const todayDate = getTodayDateKey();
       const nextTodaySent = deviceData.todayDate === todayDate ? deviceData.todaySentCount : 0;
+      const heartbeatPhoneMeta = sanitizeGatewayPhonePayload(req.body);
+      const nowMs = Date.now();
+      const prevLastSeenMs = extractFlexibleTimestampMs(deviceData.lastSeenAt);
+      let nextConnectionLog = sanitizeGatewayConnectionLog(deviceData.connectionLog);
+      let connectionLogChanged = false;
+
+      const wasOfflineGap =
+        prevLastSeenMs !== null && nowMs - prevLastSeenMs > DEVICE_ONLINE_WINDOW_MS;
+      const latestIsOffline = nextConnectionLog[0]?.event === 'offline';
+
+      if (wasOfflineGap && !latestIsOffline && !deviceData.paused) {
+        const offlineAtMs = Math.floor(prevLastSeenMs + DEVICE_ONLINE_WINDOW_MS);
+        nextConnectionLog = appendGatewayConnectionLog(nextConnectionLog, {
+          event: 'offline',
+          timestampMs: offlineAtMs,
+        });
+        connectionLogChanged = true;
+      }
+
+      if (wasOfflineGap || latestIsOffline) {
+        nextConnectionLog = appendGatewayConnectionLog(nextConnectionLog, {
+          event: 'reconnected',
+          timestampMs: nowMs,
+        });
+        connectionLogChanged = true;
+      }
 
       await updateDoc(deviceRef, {
         sims,
         queuePaused,
         pauseReason,
+        ...heartbeatPhoneMeta,
+        ...(connectionLogChanged ? { connectionLog: nextConnectionLog } : {}),
         todaySentCount: nextTodaySent,
         todayDate,
         lastAlertLevel: nextAlertLevel,
@@ -1678,8 +1822,12 @@ async function startServer() {
       if (!result.idempotent) {
         const baseToday = deviceData.todayDate === todayDate ? deviceData.todaySentCount || 0 : 0;
         const nextToday = baseToday + (result.incrementDeviceTodaySent ? 1 : 0);
+        const baseTotal =
+          typeof deviceData.totalSentCount === 'number' ? deviceData.totalSentCount : baseToday;
+        const nextTotal = baseTotal + (result.incrementDeviceTodaySent ? 1 : 0);
         await updateDoc(deviceRef, {
           todaySentCount: nextToday,
+          totalSentCount: nextTotal,
           todayDate,
           lastSeenAt: serverTimestamp(),
           updatedAt: serverTimestamp(),

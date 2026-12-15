@@ -3,6 +3,7 @@ import type { BdOperator } from '../config/appConfig';
 import type {
   BundleAlertLevel,
   ExtendedSmsStatus,
+  GatewayConnectionLogEntry,
   GatewaySimInfo,
   MessagePriority,
 } from '../utils/gatewayRules';
@@ -18,6 +19,9 @@ export interface UserProfile {
   isActive: boolean;
   planId: string | null;
   planName: string | null;
+  planStartedAt?: Timestamp | null;
+  planRenewedAt?: Timestamp | null;
+  planUpdatedAt?: Timestamp | null;
   smsBalance: number;
   totalCreditsGiven: number;
   totalSent: number;
@@ -41,6 +45,20 @@ export interface PlanRecord {
   sortOrder: number;
   tenantId?: string | null;
   updatedAt: Timestamp | null;
+}
+
+export interface RechargePackageRecord {
+  id: string;
+  name: string;
+  smsCount: number;
+  priceBdt: number;
+  validityLabel?: string | null;
+  offerLabel?: string | null;
+  isPopular?: boolean;
+  isActive: boolean;
+  sortOrder: number;
+  tenantId?: string | null;
+  updatedAt?: Timestamp | null;
 }
 
 export type CouponDiscountType = 'percent' | 'flat';
@@ -168,7 +186,16 @@ export interface GatewayDeviceRecord {
   id: string;
   uid: string;
   deviceId: string;
+  installationId?: string | null;
   deviceName: string;
+  model?: string | null;
+  manufacturer?: string | null;
+  androidVersion?: string | null;
+  appVersion?: string | null;
+  batteryLevel?: number | null;
+  batteryCharging?: boolean | null;
+  networkType?: string | null;
+  deviceInfo?: Record<string, unknown> | null;
   maskedKey: string;
   keyHash: string;
   pairingToken: string;
@@ -176,6 +203,7 @@ export interface GatewayDeviceRecord {
   paused: boolean;
   blocked?: boolean;
   blockedAt?: Timestamp | null;
+  blockedAtMs?: number | null;
   queuePaused: boolean;
   pauseReason?: string | null;
   remotePaused?: boolean;
@@ -188,11 +216,21 @@ export interface GatewayDeviceRecord {
   sims: GatewaySimInfo[];
   todaySentCount: number;
   todayDate: string;
+  totalSentCount?: number | null;
   lastAlertLevel: BundleAlertLevel;
   pairedAt: Timestamp | null;
+  pairedAtMs?: number | null;
+  firstPairedAt?: Timestamp | null;
+  firstPairedAtMs?: number | null;
   lastSeenAt: Timestamp | null;
+  lastSeenAtMs?: number | null;
+  connectionLog?: GatewayConnectionLogEntry[];
+  archived?: boolean;
+  mergedIntoUid?: string | null;
+  mergedUids?: string[];
   tenantId?: string | null;
   updatedAt: Timestamp | null;
+  updatedAtMs?: number | null;
 }
 
 export interface GatewayAlertRecord {
@@ -262,9 +300,12 @@ export interface PurchaseRecord {
   userId: string;
   userName: string;
   userEmail: string;
-  type: 'plan' | 'topup';
+  type: 'plan' | 'topup' | 'package';
   planId: string | null;
   planName: string | null;
+  packageId?: string | null;
+  packageName?: string | null;
+  changeType?: string | null;
   smsCount: number;
   amountBdt: number;
   status:
@@ -299,16 +340,42 @@ export interface PurchaseRecord {
   updatedAt: Timestamp | null;
 }
 
+export type AppUpdateDownloadSource = 'link' | 'apk' | 'both';
+
 export interface AppVersionConfigDto {
   configured?: boolean;
   latestVersion: string;
   latestVersionCode: number;
   apkUrl: string;
+  uploadedApkUrl?: string | null;
+  backupApkUrl?: string | null;
+  apkFileName?: string | null;
+  apkFileSize?: number | null;
+  downloadSource?: AppUpdateDownloadSource;
   releaseNotesBn: string;
   mandatory: boolean;
   updatedAtIso: string | null;
   updatedByName?: string | null;
   updatedByEmail?: string | null;
+}
+
+export interface AppUpdateLogEntry {
+  id: string;
+  latestVersion: string;
+  latestVersionCode: number;
+  apkUrl: string;
+  uploadedApkUrl: string | null;
+  backupApkUrl: string | null;
+  apkFileName: string | null;
+  apkFileSize: number | null;
+  downloadSource: AppUpdateDownloadSource;
+  releaseNotesBn: string;
+  mandatory: boolean;
+  publishedAtIso: string | null;
+  publishedByName: string;
+  publishedByEmail: string | null;
+  isRollback?: boolean;
+  isBackfilledFromCurrent?: boolean;
 }
 
 export interface UnclaimedPaymentItem {

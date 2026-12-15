@@ -451,3 +451,845 @@ export function getTodayDateKey(now: Date = new Date()): string {
   const d = String(now.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
 }
+
+// =============================================================================
+// Prompt 20: Gateway Phone Info Normalization, Single-Phone Dedupe & Connection Log
+// =============================================================================
+
+export const MAX_GATEWAY_CONNECTION_LOG_EVENTS = 20;
+
+export type GatewayConnectionEventType =
+  | 'paired'
+  | 'offline'
+  | 'reconnected'
+  | 'paused'
+  | 'resumed'
+  | 'disconnected'
+  | 'blocked'
+  | 'unblocked';
+
+export interface GatewayConnectionLogEntry {
+  id: string;
+  event: GatewayConnectionEventType;
+  labelBn: string;
+  timestampMs: number;
+  noteBn?: string | null;
+}
+
+export interface NormalizedGatewayPhoneInfo {
+  installationId: string | null;
+  deviceFingerprint: string | null;
+  model: string | null;
+  manufacturer: string | null;
+  androidVersion: string | null;
+  appVersion: string | null;
+  batteryLevel: number | null;
+  batteryCharging: boolean | null;
+  networkType: string | null;
+  totalSentCount: number | null;
+}
+
+export function extractFlexibleTimestampMs(ts: unknown): number | null {
+  if (ts === null || ts === undefined) return null;
+  if (typeof ts === 'number') {
+    if (!Number.isFinite(ts) || ts <= 0) return null;
+    return ts < 1e12 ? Math.floor(ts * 1000) : Math.floor(ts);
+  }
+  if (ts instanceof Date) {
+    const ms = ts.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof ts === 'string') {
+    const trimmed = ts.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && n > 0) {
+        return n < 1e12 ? Math.floor(n * 1000) : Math.floor(n);
+      }
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  if (typeof ts === 'object') {
+    const obj = ts as Record<string, unknown>;
+    if (typeof obj.toMillis === 'function') {
+      const ms = Number((obj.toMillis as () => number)());
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+    const sec =
+      typeof obj.seconds === 'number'
+        ? obj.seconds
+        : typeof obj._seconds === 'number'
+          ? obj._seconds
+          : null;
+    const ns =
+      typeof obj.nanoseconds === 'number'
+        ? obj.nanoseconds
+        : typeof obj._nanoseconds === 'number'
+          ? obj._nanoseconds
+          : 0;
+    if (sec !== null && Number.isFinite(sec) && sec > 0) {
+      return Math.floor(sec * 1000 + Math.floor(ns / 1_000_000));
+    }
+  }
+  return null;
+}
+
+export function formatGatewayDateTimeBn(ts: unknown): string {
+  const ms = extractFlexibleTimestampMs(ts);
+  if (!ms) return '—';
+  return new Intl.DateTimeFormat('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(new Date(ms));
+}
+
+export function getConnectionEventLabelBn(event: GatewayConnectionEventType): string {
+  switch (event) {
+    case 'paired':
+      return 'সংযুক্ত হয়েছে';
+    case 'offline':
+      return 'অফলাইন হয়েছে';
+    case 'reconnected':
+      return 'আবার সংযুক্ত';
+    case 'paused':
+      return 'সাময়িক বন্ধ';
+    case 'resumed':
+      return 'চালু';
+    case 'disconnected':
+      return 'বিচ্ছিন্ন';
+    case 'blocked':
+      return 'ব্লক';
+    case 'unblocked':
+      return 'আনব্লক';
+  }
+}
+
+function readNestedSources(raw: Record<string, unknown>): Record<string, unknown>[] {
+  const sources: Record<string, unknown>[] = [raw];
+  for (const key of ['deviceInfo', 'telemetry', 'phoneInfo', 'device', 'meta']) {
+    const sub = raw[key];
+    if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+      sources.push(sub as Record<string, unknown>);
+    }
+  }
+  return sources;
+}
+
+function pickCleanString(
+  sources: readonly Record<string, unknown>[],
+  keys: readonly string[],
+  maxLen: number
+): string | null {
+  for (const src of sources) {
+    for (const key of keys) {
+      const val = src[key];
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (trimmed) return trimmed.slice(0, maxLen);
+      } else if (typeof val === 'number' && Number.isFinite(val)) {
+        return String(val).slice(0, maxLen);
+      }
+    }
+  }
+  return null;
+}
+
+function pickCleanNumber(
+  sources: readonly Record<string, unknown>[],
+  keys: readonly string[],
+  min: number,
+  max: number
+): number | null {
+  for (const src of sources) {
+    for (const key of keys) {
+      const raw = src[key];
+      if (raw === null || raw === undefined || raw === '') continue;
+      const num = typeof raw === 'number' ? raw : Number(String(raw).replace(/%/g, '').trim());
+      if (Number.isFinite(num) && num >= min && num <= max) {
+        return Math.round(num);
+      }
+    }
+  }
+  return null;
+}
+
+function pickCleanBoolean(
+  sources: readonly Record<string, unknown>[],
+  keys: readonly string[]
+): boolean | null {
+  for (const src of sources) {
+    for (const key of keys) {
+      const val = src[key];
+      if (typeof val === 'boolean') return val;
+      if (val === 'true') return true;
+      if (val === 'false') return false;
+    }
+  }
+  return null;
+}
+
+/**
+ * Normalizes phone hardware/OS/app telemetry from flat or nested Android/Worker fields.
+ * Never invents missing metrics: unreported values stay null (displayed honestly as "—").
+ */
+export function extractGatewayPhoneInfo(
+  raw: Record<string, unknown> | object | null | undefined
+): NormalizedGatewayPhoneInfo {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      installationId: null,
+      deviceFingerprint: null,
+      model: null,
+      manufacturer: null,
+      androidVersion: null,
+      appVersion: null,
+      batteryLevel: null,
+      batteryCharging: null,
+      networkType: null,
+      totalSentCount: null,
+    };
+  }
+
+  const sources = readNestedSources(raw as Record<string, unknown>);
+  const installationId = pickCleanString(
+    sources,
+    ['installationId', 'installId', 'appInstallationId', 'instanceId'],
+    128
+  );
+  const deviceFingerprint = pickCleanString(
+    sources,
+    ['deviceFingerprint', 'androidId', 'hardwareId', 'fingerprint'],
+    160
+  );
+  const manufacturer = pickCleanString(sources, ['manufacturer', 'brand', 'oem'], 60);
+  const rawModel = pickCleanString(
+    sources,
+    ['model', 'deviceModel', 'phoneModel', 'modelName'],
+    100
+  );
+
+  let model: string | null = rawModel;
+  if (rawModel && manufacturer) {
+    const lowModel = rawModel.toLowerCase();
+    const lowBrand = manufacturer.toLowerCase();
+    if (!lowModel.startsWith(lowBrand)) {
+      model = `${manufacturer} ${rawModel}`.slice(0, 100);
+    }
+  } else if (!rawModel && manufacturer) {
+    model = manufacturer;
+  }
+
+  const rawAndroid = pickCleanString(
+    sources,
+    ['androidVersion', 'osVersion', 'androidRelease', 'releaseVersion', 'platformVersion'],
+    40
+  );
+  const sdkInt = pickCleanNumber(sources, ['sdkInt', 'androidSdk', 'apiLevel'], 1, 99);
+  const androidVersion = rawAndroid
+    ? /^android/i.test(rawAndroid)
+      ? rawAndroid
+      : `Android ${rawAndroid}`
+    : sdkInt !== null
+      ? `SDK ${sdkInt}`
+      : null;
+
+  const rawAppVersion = pickCleanString(
+    sources,
+    ['appVersion', 'appVersionName', 'versionName', 'apkVersion'],
+    40
+  );
+  const appVersionCode = pickCleanNumber(
+    sources,
+    ['appVersionCode', 'versionCode'],
+    1,
+    10_000_000
+  );
+  const appVersion = rawAppVersion
+    ? appVersionCode !== null && !rawAppVersion.includes(`(${appVersionCode})`)
+      ? `${rawAppVersion} (${appVersionCode})`
+      : rawAppVersion
+    : appVersionCode !== null
+      ? `build ${appVersionCode}`
+      : null;
+
+  const batteryLevel = pickCleanNumber(
+    sources,
+    ['batteryLevel', 'battery', 'batteryPct', 'batteryPercent'],
+    0,
+    100
+  );
+  const batteryCharging = pickCleanBoolean(sources, [
+    'batteryCharging',
+    'isCharging',
+    'charging',
+  ]);
+  const networkType = pickCleanString(
+    sources,
+    ['networkType', 'connectionType', 'netType', 'network'],
+    40
+  );
+  const totalSentCount = pickCleanNumber(
+    sources,
+    ['totalSentCount', 'totalSent', 'lifetimeSentCount'],
+    0,
+    100_000_000
+  );
+
+  return {
+    installationId,
+    deviceFingerprint,
+    model,
+    manufacturer,
+    androidVersion,
+    appVersion,
+    batteryLevel,
+    batteryCharging,
+    networkType,
+    totalSentCount,
+  };
+}
+
+/**
+ * Extracts normalized phone metadata for persistence on server pair/heartbeat routes.
+ */
+export function sanitizeGatewayPhonePayload(
+  body: unknown
+): Record<string, string | number | boolean> {
+  const info = extractGatewayPhoneInfo(body as Record<string, unknown>);
+  const out: Record<string, string | number | boolean> = {};
+  if (info.installationId) out.installationId = info.installationId;
+  if (info.deviceFingerprint) out.deviceFingerprint = info.deviceFingerprint;
+  if (info.model) out.model = info.model;
+  if (info.manufacturer) out.manufacturer = info.manufacturer;
+  if (info.androidVersion) out.androidVersion = info.androidVersion;
+  if (info.appVersion) out.appVersion = info.appVersion;
+  if (info.batteryLevel !== null) out.batteryLevel = info.batteryLevel;
+  if (info.batteryCharging !== null) out.batteryCharging = info.batteryCharging;
+  if (info.networkType) out.networkType = info.networkType;
+  return out;
+}
+
+export function sanitizeGatewayConnectionLog(rawLog: unknown): GatewayConnectionLogEntry[] {
+  if (!Array.isArray(rawLog)) return [];
+  const validEvents = new Set<GatewayConnectionEventType>([
+    'paired',
+    'offline',
+    'reconnected',
+    'paused',
+    'resumed',
+    'disconnected',
+    'blocked',
+    'unblocked',
+  ]);
+  const entries: GatewayConnectionLogEntry[] = [];
+  for (const item of rawLog) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const ev = typeof rec.event === 'string' ? (rec.event.trim() as GatewayConnectionEventType) : null;
+    if (!ev || !validEvents.has(ev)) continue;
+    const timestampMs =
+      extractFlexibleTimestampMs(rec.timestampMs ?? rec.timestamp ?? rec.createdAt ?? rec.at) ?? null;
+    if (!timestampMs) continue;
+    const labelBn =
+      typeof rec.labelBn === 'string' && rec.labelBn.trim()
+        ? rec.labelBn.trim().slice(0, 60)
+        : getConnectionEventLabelBn(ev);
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim().slice(0, 80)
+        : `${ev}_${timestampMs}`;
+    const noteBn =
+      typeof rec.noteBn === 'string' && rec.noteBn.trim()
+        ? rec.noteBn.trim().slice(0, 160)
+        : null;
+    entries.push({
+      id,
+      event: ev,
+      labelBn,
+      timestampMs,
+      ...(noteBn ? { noteBn } : {}),
+    });
+  }
+  return mergeGatewayConnectionLogs(entries);
+}
+
+/**
+ * Merges and deduplicates connection log entries, sorted newest-first and capped at 20.
+ */
+export function mergeGatewayConnectionLogs(
+  ...logs: ReadonlyArray<ReadonlyArray<GatewayConnectionLogEntry> | undefined | null>
+): GatewayConnectionLogEntry[] {
+  const flat: GatewayConnectionLogEntry[] = [];
+  for (const list of logs) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      if (!entry || !Number.isFinite(entry.timestampMs) || entry.timestampMs <= 0) continue;
+      flat.push({
+        id: entry.id || `${entry.event}_${entry.timestampMs}`,
+        event: entry.event,
+        labelBn: entry.labelBn || getConnectionEventLabelBn(entry.event),
+        timestampMs: Math.floor(entry.timestampMs),
+        ...(entry.noteBn ? { noteBn: entry.noteBn } : {}),
+      });
+    }
+  }
+
+  flat.sort((a, b) => b.timestampMs - a.timestampMs);
+
+  const deduped: GatewayConnectionLogEntry[] = [];
+  for (const item of flat) {
+    const duplicate = deduped.some(
+      (existing) =>
+        existing.event === item.event && Math.abs(existing.timestampMs - item.timestampMs) < 10_000
+    );
+    if (!duplicate) {
+      deduped.push(item);
+    }
+    if (deduped.length >= MAX_GATEWAY_CONNECTION_LOG_EVENTS) break;
+  }
+  return deduped;
+}
+
+/**
+ * Appends a single status transition to the log ONLY when status meaningfully changes.
+ * Never duplicates consecutive 'offline' events while still offline.
+ */
+export function appendGatewayConnectionLog(
+  existingLog: ReadonlyArray<GatewayConnectionLogEntry> | undefined | null,
+  params: {
+    event: GatewayConnectionEventType;
+    timestampMs: number;
+    noteBn?: string | null;
+  }
+): GatewayConnectionLogEntry[] {
+  const existing = mergeGatewayConnectionLogs(existingLog);
+  const latest = existing[0] ?? null;
+
+  if (latest) {
+    // Avoid recording the same transition twice back-to-back within 10s
+    if (latest.event === params.event && Math.abs(latest.timestampMs - params.timestampMs) < 10_000) {
+      return existing;
+    }
+    // Never log 'offline' twice consecutively without an online/paired/resumed transition in between
+    if (params.event === 'offline' && latest.event === 'offline') {
+      return existing;
+    }
+  }
+
+  const nextEntry: GatewayConnectionLogEntry = {
+    id: `${params.event}_${Math.floor(params.timestampMs)}`,
+    event: params.event,
+    labelBn: getConnectionEventLabelBn(params.event),
+    timestampMs: Math.floor(params.timestampMs),
+    ...(params.noteBn ? { noteBn: params.noteBn } : {}),
+  };
+
+  return mergeGatewayConnectionLogs([nextEntry], existing);
+}
+
+/**
+ * Evaluates whether an active unpaused phone has gone offline after missing heartbeats
+ * (lastSeenMs + DEVICE_ONLINE_WINDOW_MS <= nowMs) and records an 'offline' transition ONCE
+ * without modifying lastSeenAt or auto-disconnecting.
+ */
+export function buildEffectiveConnectionLogWithOfflineDetection(params: {
+  existingLog?: ReadonlyArray<GatewayConnectionLogEntry> | null;
+  pairedAtMs?: number | null;
+  lastSeenMs?: number | null;
+  blockedAtMs?: number | null;
+  status: GatewayDeviceStatus;
+  paused: boolean;
+  blocked?: boolean;
+  nowMs?: number;
+}): {
+  log: GatewayConnectionLogEntry[];
+  newlyDetectedOfflineEvent: GatewayConnectionLogEntry | null;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  let log = mergeGatewayConnectionLogs(params.existingLog);
+
+  // Backfill initial paired event if no 'paired' event exists yet and pairedAtMs is genuinely recorded
+  if (
+    params.pairedAtMs &&
+    Number.isFinite(params.pairedAtMs) &&
+    params.pairedAtMs > 0 &&
+    !log.some((e) => e.event === 'paired')
+  ) {
+    log = appendGatewayConnectionLog(log, {
+      event: 'paired',
+      timestampMs: params.pairedAtMs,
+    });
+  }
+
+  if (
+    (params.status === 'blocked' || params.blocked === true) &&
+    params.blockedAtMs &&
+    !log.some((e) => e.event === 'blocked')
+  ) {
+    log = appendGatewayConnectionLog(log, {
+      event: 'blocked',
+      timestampMs: params.blockedAtMs,
+    });
+  }
+
+  const isUnpausedActive =
+    params.status === 'active' && !params.paused && params.blocked !== true;
+
+  if (isUnpausedActive && params.lastSeenMs && Number.isFinite(params.lastSeenMs)) {
+    const offlineAtMs = Math.floor(params.lastSeenMs + DEVICE_ONLINE_WINDOW_MS);
+    if (nowMs >= offlineAtMs) {
+      const latestAfterLastSeen = log.find((e) => e.timestampMs >= params.lastSeenMs!);
+      const alreadyRecordedForThisGap =
+        log[0]?.event === 'offline' || latestAfterLastSeen?.event === 'offline';
+      if (!alreadyRecordedForThisGap) {
+        const offlineEv: GatewayConnectionLogEntry = {
+          id: `offline_${offlineAtMs}`,
+          event: 'offline',
+          labelBn: getConnectionEventLabelBn('offline'),
+          timestampMs: offlineAtMs,
+        };
+        log = appendGatewayConnectionLog(log, offlineEv);
+        return { log, newlyDetectedOfflineEvent: offlineEv };
+      }
+    }
+  }
+
+  return { log, newlyDetectedOfflineEvent: null };
+}
+
+function normalizeIdentityToken(raw: string | null | undefined): string {
+  return (raw || '').trim().toLowerCase();
+}
+
+function normalizeModelToken(raw: string | null | undefined): string {
+  return (raw || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function normalizeSimPhoneDigits(raw: string | null | undefined): string {
+  const digits = (raw || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('880') && digits.length >= 13) {
+    return digits.slice(-11);
+  }
+  if (digits.length >= 10) {
+    return digits.slice(-11);
+  }
+  return '';
+}
+
+export interface DedupeGatewayDeviceCandidate {
+  id: string;
+  uid: string;
+  deviceId?: string | null;
+  installationId?: string | null;
+  deviceFingerprint?: string | null;
+  deviceName?: string | null;
+  model?: string | null;
+  manufacturer?: string | null;
+  androidVersion?: string | null;
+  appVersion?: string | null;
+  batteryLevel?: number | null;
+  batteryCharging?: boolean | null;
+  networkType?: string | null;
+  deviceInfo?: Record<string, unknown> | null;
+  sims?: GatewaySimInfo[];
+  status: GatewayDeviceStatus;
+  paused: boolean;
+  blocked?: boolean;
+  blockedAt?: unknown;
+  blockedAtMs?: number | null;
+  pairedAt?: unknown;
+  pairedAtMs?: number | null;
+  firstPairedAt?: unknown;
+  firstPairedAtMs?: number | null;
+  lastSeenAt?: unknown;
+  lastSeenAtMs?: number | null;
+  updatedAt?: unknown;
+  updatedAtMs?: number | null;
+  todaySentCount?: number;
+  todayDate?: string;
+  totalSentCount?: number | null;
+  connectionLog?: GatewayConnectionLogEntry[];
+  archived?: boolean;
+  mergedIntoUid?: string | null;
+  mergedUids?: string[];
+  tenantId?: string | null;
+  maskedKey: string;
+  keyHash: string;
+  pairingToken: string;
+  queuePaused: boolean;
+  pauseReason?: string | null;
+  remotePaused?: boolean;
+  remotePauseUpdatedAt?: unknown;
+  licenceId?: string | null;
+  licenceEdition?: 'single_user' | 'provider' | null;
+  licenceStatus?: 'active' | 'expired' | 'revoked' | null;
+  licenceExpiryIso?: string | null;
+  lastAlertLevel: BundleAlertLevel;
+}
+
+interface DeviceIdentityProfile<T extends DedupeGatewayDeviceCandidate> {
+  doc: T;
+  info: NormalizedGatewayPhoneInfo;
+  tenantKey: string;
+  instId: string;
+  fp: string;
+  devId: string;
+  modelKey: string;
+  simDigits: string[];
+  recencyMs: number;
+  earliestPairedMs: number | null;
+  lastSeenMs: number | null;
+  pairedAtMs: number | null;
+  updatedAtMs: number | null;
+  blockedAtMs: number | null;
+}
+
+function buildDeviceIdentityProfile<T extends DedupeGatewayDeviceCandidate>(
+  doc: T
+): DeviceIdentityProfile<T> {
+  const info = extractGatewayPhoneInfo(doc);
+  const rawTid = typeof doc.tenantId === 'string' ? doc.tenantId.trim() : '';
+  const tenantKey =
+    !rawTid || rawTid === 'default' || rawTid === 'platform' || rawTid === 'null' ? '' : rawTid;
+
+  const instId = normalizeIdentityToken(info.installationId ?? doc.installationId);
+  const fp = normalizeIdentityToken(info.deviceFingerprint ?? doc.deviceFingerprint);
+  const devId = normalizeIdentityToken(doc.deviceId);
+  const modelKey = normalizeModelToken(info.model ?? doc.model);
+  const simDigits = (Array.isArray(doc.sims) ? doc.sims : [])
+    .map((s) => normalizeSimPhoneDigits(s?.number))
+    .filter((n) => Boolean(n));
+
+  const pairedAtMs = doc.pairedAtMs ?? extractFlexibleTimestampMs(doc.pairedAt);
+  const firstPairedAtMs = doc.firstPairedAtMs ?? extractFlexibleTimestampMs(doc.firstPairedAt);
+  const lastSeenMs = doc.lastSeenAtMs ?? extractFlexibleTimestampMs(doc.lastSeenAt);
+  const updatedAtMs = doc.updatedAtMs ?? extractFlexibleTimestampMs(doc.updatedAt);
+  const blockedAtMs = doc.blockedAtMs ?? extractFlexibleTimestampMs(doc.blockedAt);
+
+  const pairedCandidates = [firstPairedAtMs, pairedAtMs].filter(
+    (v): v is number => typeof v === 'number' && v > 0
+  );
+  const earliestPairedMs = pairedCandidates.length > 0 ? Math.min(...pairedCandidates) : null;
+  const recencyMs = Math.max(lastSeenMs ?? 0, pairedAtMs ?? 0, updatedAtMs ?? 0);
+
+  return {
+    doc,
+    info,
+    tenantKey,
+    instId,
+    fp,
+    devId,
+    modelKey,
+    simDigits,
+    recencyMs,
+    earliestPairedMs,
+    lastSeenMs,
+    pairedAtMs,
+    updatedAtMs,
+    blockedAtMs,
+  };
+}
+
+function isSamePhysicalGatewayPhone<T extends DedupeGatewayDeviceCandidate>(
+  a: DeviceIdentityProfile<T>,
+  b: DeviceIdentityProfile<T>
+): boolean {
+  if (a.tenantKey !== b.tenantKey) return false;
+
+  // Conflict guards: never merge two phones with conflicting explicit installation/hardware IDs
+  if (a.instId && b.instId && a.instId !== b.instId) return false;
+  if (a.fp && b.fp && a.fp !== b.fp) return false;
+
+  // 1. Explicit mergedInto link
+  const aMergedTarget = (a.doc.mergedIntoUid || '').trim();
+  const bMergedTarget = (b.doc.mergedIntoUid || '').trim();
+  if (aMergedTarget && aMergedTarget === b.doc.uid) return true;
+  if (bMergedTarget && bMergedTarget === a.doc.uid) return true;
+
+  // 2. Same installationId or deviceFingerprint (stable across re-pairs)
+  if (a.instId && b.instId && a.instId === b.instId) return true;
+  if (a.fp && b.fp && a.fp === b.fp) return true;
+
+  // 3. Same deviceId
+  if (a.devId && b.devId && a.devId === b.devId) return true;
+
+  // 4. Fallback when deviceId is missing on an older record OR re-paired without installationId:
+  // cautiously require BOTH exact normalized model AND at least one matching SIM phone number
+  if ((!a.devId || !b.devId || (!a.instId && !a.fp && !b.instId && !b.fp)) && a.modelKey && b.modelKey && a.modelKey === b.modelKey) {
+    if (a.simDigits.length > 0 && b.simDigits.length > 0) {
+      const shareSim = a.simDigits.some((num) => b.simDigits.includes(num));
+      if (shareSim) return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Deduplicates gatewayDevices so each physical phone renders at most ONE card.
+ * Merges old duplicate docs into the newest record, preserving the earliest first-paired date,
+ * freshest phone info/SIMs, combined sent counters, and unified connection log (max 20).
+ */
+export function dedupeGatewayDevices<T extends DedupeGatewayDeviceCandidate>(
+  devices: readonly T[],
+  todayDateKey: string = getTodayDateKey()
+): Array<T & {
+  model: string | null;
+  manufacturer: string | null;
+  androidVersion: string | null;
+  appVersion: string | null;
+  batteryLevel: number | null;
+  batteryCharging: boolean | null;
+  networkType: string | null;
+  installationId: string | null;
+  deviceFingerprint: string | null;
+  todaySentCount: number;
+  todayDate: string;
+  totalSentCount: number | null;
+  firstPairedAtMs: number | null;
+  lastSeenAtMs: number | null;
+  pairedAtMs: number | null;
+  connectionLog: GatewayConnectionLogEntry[];
+  mergedUids: string[];
+}> {
+  if (!Array.isArray(devices) || devices.length === 0) return [];
+
+  const profiles = devices.map((d) => buildDeviceIdentityProfile(d));
+  const groups: DeviceIdentityProfile<T>[][] = [];
+
+  for (const prof of profiles) {
+    const existingGroup = groups.find((grp) => grp.some((member) => isSamePhysicalGatewayPhone(member, prof)));
+    if (existingGroup) {
+      existingGroup.push(prof);
+    } else {
+      groups.push([prof]);
+    }
+  }
+
+  const mergedResults = groups.map((grp) => {
+    const nonArchived = grp.filter((p) => p.doc.archived !== true && !p.doc.mergedIntoUid);
+    const pool = nonArchived.length > 0 ? nonArchived : grp;
+
+    const sortedPool = [...pool].sort((a, b) => {
+      if (b.recencyMs !== a.recencyMs) return b.recencyMs - a.recencyMs;
+      const aActive = a.doc.status === 'active' ? 1 : 0;
+      const bActive = b.doc.status === 'active' ? 1 : 0;
+      return bActive - aActive;
+    });
+
+    const canonical = sortedPool[0];
+    const allSortedDesc = [...grp].sort((a, b) => b.recencyMs - a.recencyMs);
+
+    // Preserve earliest paired timestamp across all records for this physical phone
+    const allEarliestPaired = grp
+      .map((p) => p.earliestPairedMs)
+      .filter((v): v is number => typeof v === 'number' && v > 0);
+    const firstPairedAtMs = allEarliestPaired.length > 0 ? Math.min(...allEarliestPaired) : null;
+
+    const earliestDoc =
+      allEarliestPaired.length > 0
+        ? grp.find((p) => p.earliestPairedMs === firstPairedAtMs) ?? canonical
+        : canonical;
+
+    const pickFirstStr = (getter: (p: DeviceIdentityProfile<T>) => string | null | undefined): string | null => {
+      for (const p of allSortedDesc) {
+        const val = getter(p);
+        if (typeof val === 'string' && val.trim()) return val.trim();
+      }
+      return null;
+    };
+
+    const pickFirstNum = (getter: (p: DeviceIdentityProfile<T>) => number | null | undefined): number | null => {
+      for (const p of allSortedDesc) {
+        const val = getter(p);
+        if (typeof val === 'number' && Number.isFinite(val)) return val;
+      }
+      return null;
+    };
+
+    const pickFirstBool = (getter: (p: DeviceIdentityProfile<T>) => boolean | null | undefined): boolean | null => {
+      for (const p of allSortedDesc) {
+        const val = getter(p);
+        if (typeof val === 'boolean') return val;
+      }
+      return null;
+    };
+
+    const bestSims =
+      allSortedDesc.find((p) => Array.isArray(p.doc.sims) && p.doc.sims.length > 0)?.doc.sims ??
+      canonical.doc.sims ??
+      [];
+
+    // Combine todaySentCount across merged docs on todayDateKey (separate device keys claim disjoint jobs)
+    const todaySentCount = grp.reduce((sum, p) => {
+      if (p.doc.todayDate === todayDateKey && typeof p.doc.todaySentCount === 'number') {
+        return sum + Math.max(0, p.doc.todaySentCount);
+      }
+      return sum;
+    }, 0);
+
+    const trackedTotals = grp
+      .map((p) => p.info.totalSentCount)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const totalSentCount =
+      trackedTotals.length > 0 ? trackedTotals.reduce((a, b) => a + b, 0) : null;
+
+    const mergedLogs = mergeGatewayConnectionLogs(
+      ...grp.map((p) => sanitizeGatewayConnectionLog(p.doc.connectionLog))
+    );
+
+    const mergedUids = Array.from(
+      new Set(
+        grp.flatMap((p) => [
+          p.doc.uid,
+          ...(Array.isArray(p.doc.mergedUids) ? p.doc.mergedUids : []),
+        ])
+      )
+    );
+
+    const canonicalName =
+      (canonical.doc.deviceName || '').trim() ||
+      pickFirstStr((p) => p.doc.deviceName) ||
+      pickFirstStr((p) => p.info.model) ||
+      'গেটওয়ে ফোন';
+
+    return {
+      ...canonical.doc,
+      deviceName: canonicalName,
+      sims: bestSims,
+      todaySentCount,
+      todayDate: canonical.doc.todayDate || todayDateKey,
+      firstPairedAt: earliestDoc.doc.firstPairedAt ?? earliestDoc.doc.pairedAt ?? canonical.doc.pairedAt ?? null,
+      firstPairedAtMs,
+      pairedAtMs: canonical.pairedAtMs,
+      lastSeenAtMs: canonical.lastSeenMs,
+      model: pickFirstStr((p) => p.info.model),
+      manufacturer: pickFirstStr((p) => p.info.manufacturer),
+      androidVersion: pickFirstStr((p) => p.info.androidVersion),
+      appVersion: pickFirstStr((p) => p.info.appVersion),
+      batteryLevel: pickFirstNum((p) => p.info.batteryLevel),
+      batteryCharging: pickFirstBool((p) => p.info.batteryCharging),
+      networkType: pickFirstStr((p) => p.info.networkType),
+      installationId: pickFirstStr((p) => p.info.installationId),
+      deviceFingerprint: pickFirstStr((p) => p.info.deviceFingerprint),
+      totalSentCount,
+      connectionLog: mergedLogs,
+      mergedUids,
+    };
+  });
+
+  // Sort final cards newest-activity-first
+  return mergedResults.sort((a, b) => {
+    const aMs = a.lastSeenAtMs ?? a.pairedAtMs ?? a.firstPairedAtMs ?? 0;
+    const bMs = b.lastSeenAtMs ?? b.pairedAtMs ?? b.firstPairedAtMs ?? 0;
+    return bMs - aMs;
+  });
+}
+

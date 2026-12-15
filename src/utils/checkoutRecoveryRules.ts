@@ -8,10 +8,17 @@ import { canonicalizeBdPhone } from './paymentApiRules';
 export const CLAIM_WINDOW_DAYS = 30;
 export const CLAIM_WINDOW_MS = CLAIM_WINDOW_DAYS * 24 * 60 * 60 * 1000;
 
+export type AppUpdateSourceType = 'link' | 'apk' | 'both';
+
 export interface AppVersionConfigInput {
   latestVersion: string;
   latestVersionCode: number | string;
-  apkUrl: string;
+  apkUrl?: string;
+  manualApkUrl?: string;
+  uploadedApkUrl?: string | null;
+  backupApkUrl?: string | null;
+  apkFileName?: string | null;
+  apkFileSize?: number | null;
   releaseNotesBn?: string;
   mandatory?: boolean;
 }
@@ -20,8 +27,160 @@ export interface ValidatedAppVersionConfig {
   latestVersion: string;
   latestVersionCode: number;
   apkUrl: string;
+  uploadedApkUrl: string | null;
+  backupApkUrl: string | null;
+  apkFileName: string | null;
+  apkFileSize: number | null;
+  downloadSource: AppUpdateSourceType;
   releaseNotesBn: string;
   mandatory: boolean;
+}
+
+export const MISSING_APK_SOURCE_ERROR_BN = 'APK লিংক দিন অথবা APK ফাইল আপলোড করুন।';
+
+export function validateHttpsApkUrl(rawUrl: string): {
+  valid: boolean;
+  normalizedUrl?: string;
+  errorBn?: string;
+} {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed || trimmed.length > 1000) {
+    return {
+      valid: false,
+      errorBn: 'সঠিক HTTPS APK ডাউনলোড লিংক লিখুন (https://...)।',
+    };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('blob:') || lower.startsWith('data:')) {
+    return {
+      valid: false,
+      errorBn: 'অস্থায়ী blob লিংক সংরক্ষণ করা যাবে না — স্থায়ী https:// লিংক দিন বা ফাইল আপলোড করুন।',
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      valid: false,
+      errorBn: 'সঠিক HTTPS APK ডাউনলোড লিংক লিখুন (https://...)।',
+    };
+  }
+  if (parsed.protocol !== 'https:') {
+    return {
+      valid: false,
+      errorBn: 'নিরাপত্তার জন্য APK ডাউনলোড লিংক অবশ্যই https:// দিয়ে শুরু হতে হবে।',
+    };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    host === '169.254.169.254'
+  ) {
+    return {
+      valid: false,
+      errorBn: 'লোকাল বা প্রাইভেট নেটওয়ার্ক APK লিংক অনুমোদিত নয়।',
+    };
+  }
+  return { valid: true, normalizedUrl: parsed.toString() };
+}
+
+export function isFirebaseStorageApkUrl(url: string | null | undefined): boolean {
+  const s = String(url ?? '').trim().toLowerCase();
+  if (!s) return false;
+  return (
+    (s.includes('firebasestorage.googleapis.com') || s.includes('storage.googleapis.com')) &&
+    (s.includes('app-releases') || s.includes('.apk'))
+  );
+}
+
+export function inferAppUpdateSourceFields(raw: {
+  apkUrl?: string | null;
+  uploadedApkUrl?: string | null;
+  backupApkUrl?: string | null;
+  downloadSource?: string | null;
+}): {
+  apkUrl: string;
+  uploadedApkUrl: string | null;
+  backupApkUrl: string | null;
+  downloadSource: AppUpdateSourceType;
+} {
+  const apkUrl = String(raw.apkUrl ?? '').trim();
+  const explicitUploaded = String(raw.uploadedApkUrl ?? '').trim() || null;
+  const explicitBackup = String(raw.backupApkUrl ?? '').trim() || null;
+
+  if (explicitUploaded && explicitBackup) {
+    return {
+      apkUrl: explicitUploaded,
+      uploadedApkUrl: explicitUploaded,
+      backupApkUrl: explicitBackup,
+      downloadSource: 'both',
+    };
+  }
+  if (explicitUploaded) {
+    const backup = apkUrl && apkUrl !== explicitUploaded ? apkUrl : null;
+    return {
+      apkUrl: explicitUploaded,
+      uploadedApkUrl: explicitUploaded,
+      backupApkUrl: backup,
+      downloadSource: backup ? 'both' : 'apk',
+    };
+  }
+  if (raw.downloadSource === 'apk' && apkUrl) {
+    return {
+      apkUrl,
+      uploadedApkUrl: apkUrl,
+      backupApkUrl: explicitBackup,
+      downloadSource: explicitBackup ? 'both' : 'apk',
+    };
+  }
+  if (raw.downloadSource === 'both' && apkUrl) {
+    return {
+      apkUrl,
+      uploadedApkUrl: apkUrl,
+      backupApkUrl: explicitBackup,
+      downloadSource: explicitBackup ? 'both' : 'apk',
+    };
+  }
+  if (apkUrl && isFirebaseStorageApkUrl(apkUrl)) {
+    return {
+      apkUrl,
+      uploadedApkUrl: apkUrl,
+      backupApkUrl: explicitBackup,
+      downloadSource: explicitBackup ? 'both' : 'apk',
+    };
+  }
+  return {
+    apkUrl,
+    uploadedApkUrl: null,
+    backupApkUrl: null,
+    downloadSource: 'link',
+  };
+}
+
+export function getAppUpdateSourceLabelBn(source: AppUpdateSourceType | string | undefined): string {
+  if (source === 'both') return 'দুটোই';
+  if (source === 'apk') return 'APK আপলোড';
+  return 'লিংক';
+}
+
+export function extractFileNameFromApkUrl(url: string | null | undefined): string | null {
+  const s = String(url ?? '').trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    const decoded = decodeURIComponent(u.pathname);
+    const parts = decoded.split('/').filter(Boolean);
+    const last = parts[parts.length - 1] || '';
+    if (last && /\.apk$/i.test(last)) return last;
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 export function validateAppVersionPayload(input: AppVersionConfigInput): {
@@ -45,66 +204,183 @@ export function validateAppVersionPayload(input: AppVersionConfigInput): {
     };
   }
 
-  const apkUrl = String(input.apkUrl ?? '').trim();
-  if (!apkUrl || apkUrl.length > 1000) {
+  const rawUploaded = String(input.uploadedApkUrl ?? '').trim();
+  // Manual link can come via manualApkUrl, backupApkUrl, or legacy apkUrl (when not identical to uploadedApkUrl)
+  const rawManualCandidate =
+    input.manualApkUrl !== undefined
+      ? String(input.manualApkUrl ?? '').trim()
+      : input.backupApkUrl !== undefined && rawUploaded
+        ? String(input.backupApkUrl ?? '').trim()
+        : !rawUploaded
+          ? String(input.apkUrl ?? '').trim()
+          : '';
+
+  if (!rawUploaded && !rawManualCandidate) {
     return {
       valid: false,
-      errorBn: 'সঠিক HTTPS APK ডাউনলোড লিংক লিখুন অথবা .apk ফাইল আপলোড করুন।',
+      errorBn: MISSING_APK_SOURCE_ERROR_BN,
     };
   }
 
-  if (apkUrl.toLowerCase().startsWith('blob:') || apkUrl.toLowerCase().startsWith('data:')) {
-    return {
-      valid: false,
-      errorBn: 'অস্থায়ী blob লিংক সংরক্ষণ করা যাবে না — স্থায়ী https:// লিংক দিন বা ফাইল আপলোড করুন।',
-    };
+  let validatedUploadedUrl: string | null = null;
+  if (rawUploaded) {
+    const check = validateHttpsApkUrl(rawUploaded);
+    if (!check.valid || !check.normalizedUrl) {
+      return { valid: false, errorBn: check.errorBn };
+    }
+    validatedUploadedUrl = check.normalizedUrl;
   }
 
-  let parsed: URL;
-  try {
-    parsed = new URL(apkUrl);
-  } catch {
-    return {
-      valid: false,
-      errorBn: 'সঠিক HTTPS APK ডাউনলোড লিংক লিখুন (https://...)।',
-    };
+  let validatedManualUrl: string | null = null;
+  if (rawManualCandidate) {
+    const check = validateHttpsApkUrl(rawManualCandidate);
+    if (!check.valid || !check.normalizedUrl) {
+      return { valid: false, errorBn: check.errorBn };
+    }
+    validatedManualUrl = check.normalizedUrl;
   }
 
-  if (parsed.protocol !== 'https:') {
-    return {
-      valid: false,
-      errorBn: 'নিরাপত্তার জন্য APK ডাউনলোড লিংক অবশ্যই https:// দিয়ে শুরু হতে হবে।',
-    };
-  }
+  let primaryApkUrl = '';
+  let backupApkUrl: string | null = null;
+  let downloadSource: AppUpdateSourceType = 'link';
 
-  const host = parsed.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host === '::1' ||
-    host.startsWith('10.') ||
-    host.startsWith('192.168.') ||
-    host === '169.254.169.254'
-  ) {
-    return {
-      valid: false,
-      errorBn: 'লোকাল বা প্রাইভেট নেটওয়ার্ক APK লিংক অনুমোদিত নয়।',
-    };
+  if (validatedUploadedUrl && validatedManualUrl && validatedUploadedUrl !== validatedManualUrl) {
+    primaryApkUrl = validatedUploadedUrl;
+    backupApkUrl = validatedManualUrl;
+    downloadSource = 'both';
+  } else if (validatedUploadedUrl) {
+    primaryApkUrl = validatedUploadedUrl;
+    backupApkUrl = null;
+    downloadSource = 'apk';
+  } else if (validatedManualUrl) {
+    primaryApkUrl = validatedManualUrl;
+    backupApkUrl = null;
+    downloadSource = isFirebaseStorageApkUrl(validatedManualUrl) ? 'apk' : 'link';
+    if (downloadSource === 'apk') {
+      validatedUploadedUrl = validatedManualUrl;
+    }
   }
 
   const releaseNotesBn = String(input.releaseNotesBn ?? '').trim().slice(0, 2000);
   const mandatory = Boolean(input.mandatory);
+  const cleanFileName =
+    typeof input.apkFileName === 'string' && input.apkFileName.trim()
+      ? input.apkFileName.trim().slice(0, 160)
+      : validatedUploadedUrl
+        ? extractFileNameFromApkUrl(validatedUploadedUrl)
+        : null;
+  const cleanFileSize =
+    typeof input.apkFileSize === 'number' && Number.isFinite(input.apkFileSize) && input.apkFileSize > 0
+      ? Math.round(input.apkFileSize)
+      : null;
 
   return {
     valid: true,
     data: {
       latestVersion,
       latestVersionCode: rawCode,
-      apkUrl: parsed.toString(),
+      apkUrl: primaryApkUrl,
+      uploadedApkUrl: validatedUploadedUrl,
+      backupApkUrl,
+      apkFileName: validatedUploadedUrl ? cleanFileName : null,
+      apkFileSize: validatedUploadedUrl ? cleanFileSize : null,
+      downloadSource,
       releaseNotesBn,
       mandatory,
     },
   };
+}
+
+export interface MergeableAppUpdateLog {
+  id: string;
+  latestVersion: string;
+  latestVersionCode: number;
+  apkUrl: string;
+  uploadedApkUrl: string | null;
+  backupApkUrl: string | null;
+  apkFileName: string | null;
+  apkFileSize: number | null;
+  downloadSource: AppUpdateSourceType;
+  releaseNotesBn: string;
+  mandatory: boolean;
+  publishedAtIso: string | null;
+  publishedByName: string;
+  publishedByEmail: string | null;
+  isRollback?: boolean;
+  isBackfilledFromCurrent?: boolean;
+}
+
+export function mergeAppUpdateLogsWithCurrent(
+  logs: MergeableAppUpdateLog[],
+  currentConfig: {
+    configured?: boolean;
+    latestVersion: string;
+    latestVersionCode: number;
+    apkUrl: string;
+    uploadedApkUrl?: string | null;
+    backupApkUrl?: string | null;
+    apkFileName?: string | null;
+    apkFileSize?: number | null;
+    downloadSource?: AppUpdateSourceType;
+    releaseNotesBn: string;
+    mandatory: boolean;
+    updatedAtIso: string | null;
+    updatedByName?: string | null;
+    updatedByEmail?: string | null;
+  } | null
+): MergeableAppUpdateLog[] {
+  const sorted = [...logs].sort((a, b) => {
+    const aMs = a.publishedAtIso ? Date.parse(a.publishedAtIso) : 0;
+    const bMs = b.publishedAtIso ? Date.parse(b.publishedAtIso) : 0;
+    return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0);
+  });
+
+  if (!currentConfig || !currentConfig.configured || !currentConfig.latestVersion || !currentConfig.apkUrl) {
+    return sorted;
+  }
+
+  // If logs already contain the current published version with matching apkUrl & versionCode, don't duplicate
+  const alreadyPresent = sorted.some(
+    (entry) =>
+      entry.latestVersion === currentConfig.latestVersion &&
+      entry.latestVersionCode === currentConfig.latestVersionCode &&
+      entry.apkUrl === currentConfig.apkUrl
+  );
+
+  if (alreadyPresent) {
+    return sorted;
+  }
+
+  const inferred = inferAppUpdateSourceFields(currentConfig);
+  const backfilled: MergeableAppUpdateLog = {
+    id: 'current-published-snapshot',
+    latestVersion: currentConfig.latestVersion,
+    latestVersionCode: currentConfig.latestVersionCode,
+    apkUrl: inferred.apkUrl,
+    uploadedApkUrl: inferred.uploadedApkUrl,
+    backupApkUrl: inferred.backupApkUrl,
+    apkFileName:
+      currentConfig.apkFileName ||
+      (inferred.uploadedApkUrl ? extractFileNameFromApkUrl(inferred.uploadedApkUrl) : null),
+    apkFileSize:
+      typeof currentConfig.apkFileSize === 'number' && currentConfig.apkFileSize > 0
+        ? currentConfig.apkFileSize
+        : null,
+    downloadSource: currentConfig.downloadSource || inferred.downloadSource,
+    releaseNotesBn: currentConfig.releaseNotesBn || '',
+    mandatory: Boolean(currentConfig.mandatory),
+    publishedAtIso: currentConfig.updatedAtIso || null,
+    publishedByName: currentConfig.updatedByName || 'সুপার অ্যাডমিন',
+    publishedByEmail: currentConfig.updatedByEmail || null,
+    isRollback: false,
+    isBackfilledFromCurrent: true,
+  };
+
+  return [backfilled, ...sorted].sort((a, b) => {
+    const aMs = a.publishedAtIso ? Date.parse(a.publishedAtIso) : 0;
+    const bMs = b.publishedAtIso ? Date.parse(b.publishedAtIso) : 0;
+    return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0);
+  });
 }
 
 export const MAX_APK_FILE_SIZE_BYTES = 200 * 1024 * 1024; // 200 MB
@@ -415,4 +691,274 @@ export function formatLinkedProvidersSummaryBn(
     labels.push(googleEmail ? `Google (${googleEmail})` : 'Google');
   }
   return labels.length > 0 ? labels.join(' + ') : 'তথ্য নেই';
+}
+
+// =============================================================================
+// Super Admin Unclaimed Payments (Firestore Direct Mapping & Filtering)
+// =============================================================================
+
+export type UnclaimedPaymentDateFilter = 'all' | 'today' | 'older_7d';
+
+export interface UnclaimedPaymentRow {
+  id: string;
+  reference: string;
+  status: string;
+  buyerName: string;
+  buyerPhone: string;
+  buyerEmail: string;
+  planName: string;
+  smsCount: number;
+  amountBdt: number;
+  trxId: string;
+  paymentMethod: string;
+  paidAtMs: number | null;
+  createdAtMs: number | null;
+  sortMs: number;
+  waitingDurationBn: string;
+  tenantId: string | null;
+}
+
+const BANGLA_DIGITS = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
+
+export function toBanglaDigits(value: number | string): string {
+  return String(value).replace(/\d/g, (d) => BANGLA_DIGITS[Number(d)] ?? d);
+}
+
+export function extractRecordTimestampMs(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  if (value && typeof value === 'object') {
+    const maybeToMillis = (value as { toMillis?: unknown }).toMillis;
+    if (typeof maybeToMillis === 'function') {
+      try {
+        const ms = (value as { toMillis: () => number }).toMillis();
+        return Number.isFinite(ms) && ms > 0 ? ms : null;
+      } catch {
+        return null;
+      }
+    }
+    const seconds = (value as { seconds?: unknown }).seconds;
+    if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) {
+      const nanos =
+        typeof (value as { nanoseconds?: unknown }).nanoseconds === 'number'
+          ? (value as { nanoseconds: number }).nanoseconds
+          : 0;
+      return Math.floor(seconds * 1000 + nanos / 1_000_000);
+    }
+  }
+  return null;
+}
+
+export function formatWaitingDurationBn(
+  sinceMs: number | null,
+  nowMs: number = Date.now()
+): string {
+  if (!sinceMs || !Number.isFinite(sinceMs)) {
+    return '—';
+  }
+  const diffSec = Math.max(0, Math.floor((nowMs - sinceMs) / 1000));
+  if (diffSec < 60) {
+    return 'এইমাত্র';
+  }
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) {
+    return `${toBanglaDigits(diffMin)} মিনিট আগে`;
+  }
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) {
+    return `${toBanglaDigits(diffHr)} ঘণ্টা আগে`;
+  }
+  const diffDay = Math.floor(diffHr / 24);
+  return `${toBanglaDigits(diffDay)} দিন আগে`;
+}
+
+export function isUnclaimedPaymentRecord(raw: Record<string, unknown>): boolean {
+  const status = typeof raw.status === 'string' ? raw.status.trim() : '';
+  const claimedUid =
+    (typeof raw.claimedByUid === 'string' && raw.claimedByUid.trim()) ||
+    (typeof raw.claimedByUserId === 'string' && raw.claimedByUserId.trim()) ||
+    '';
+
+  if (claimedUid) {
+    return false;
+  }
+
+  if (status === 'paid_unclaimed') {
+    return true;
+  }
+
+  if (
+    status === 'paid' ||
+    status === 'claimed' ||
+    status === 'refunded' ||
+    status === 'expired' ||
+    status === 'amount_mismatch' ||
+    status === 'payment_pending'
+  ) {
+    return false;
+  }
+
+  const ownerUid = typeof raw.userId === 'string' ? raw.userId.trim() : '';
+  if (ownerUid) {
+    return false;
+  }
+
+  const paidMs = extractRecordTimestampMs(raw.paidAt ?? raw.paidAtIso);
+  return paidMs !== null || raw.webhookVerified === true;
+}
+
+function firstNonEmptyString(...candidates: unknown[]): string {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return '';
+}
+
+export function mapPurchaseDocToUnclaimedRow(
+  id: string,
+  raw: Record<string, unknown>,
+  nowMs: number = Date.now()
+): UnclaimedPaymentRow {
+  const buyerName =
+    firstNonEmptyString(raw.buyerName, raw.userName, raw.customerName) || '—';
+  const buyerPhone =
+    firstNonEmptyString(raw.buyerPhone, raw.phone, raw.customerPhone, raw.buyerMobile) || '—';
+  const buyerEmail =
+    firstNonEmptyString(raw.buyerEmail, raw.userEmail, raw.customerEmail) || '—';
+  const planName =
+    firstNonEmptyString(raw.planName, raw.planId) || 'SMS প্ল্যান';
+
+  const rawSms = Number(raw.smsCount);
+  const smsCount = Number.isFinite(rawSms) && rawSms > 0 ? Math.floor(rawSms) : 0;
+
+  const rawPaidAmt = Number(raw.paidAmountBdt);
+  const rawAmt = Number(raw.amountBdt);
+  const amountBdt =
+    Number.isFinite(rawPaidAmt) && rawPaidAmt > 0
+      ? rawPaidAmt
+      : Number.isFinite(rawAmt) && rawAmt > 0
+        ? rawAmt
+        : 0;
+
+  const trxId =
+    firstNonEmptyString(raw.transactionId, raw.trxId, raw.submittedTrxId) || '—';
+
+  const explicitMethod = firstNonEmptyString(
+    raw.paymentMethod,
+    raw.gatewayMethod,
+    raw.method,
+    raw.channel,
+    raw.provider
+  );
+  const paymentMethod =
+    explicitMethod ||
+    (raw.source === 'guest_checkout' || raw.webhookVerified === true ? 'PayVerify' : '—');
+
+  const reference = firstNonEmptyString(raw.reference) || id;
+  const status = firstNonEmptyString(raw.status) || 'paid_unclaimed';
+
+  const paidAtMs = extractRecordTimestampMs(raw.paidAt ?? raw.paidAtIso);
+  const createdAtMs = extractRecordTimestampMs(raw.createdAt ?? raw.createdAtIso);
+  const sortMs = paidAtMs ?? createdAtMs ?? 0;
+
+  const tenantId =
+    typeof raw.tenantId === 'string' && raw.tenantId.trim() ? raw.tenantId.trim() : null;
+
+  return {
+    id,
+    reference,
+    status,
+    buyerName,
+    buyerPhone,
+    buyerEmail,
+    planName,
+    smsCount,
+    amountBdt,
+    trxId,
+    paymentMethod,
+    paidAtMs,
+    createdAtMs,
+    sortMs,
+    waitingDurationBn: formatWaitingDurationBn(paidAtMs ?? createdAtMs, nowMs),
+    tenantId,
+  };
+}
+
+export function getBangladeshDayStartMs(nowMs: number = Date.now()): number {
+  const dhakaOffsetMs = 6 * 60 * 60 * 1000;
+  const shifted = new Date(nowMs + dhakaOffsetMs);
+  return (
+    Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) -
+    dhakaOffsetMs
+  );
+}
+
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function filterAndSearchUnclaimedRows(
+  rows: readonly UnclaimedPaymentRow[],
+  options: {
+    query: string;
+    dateFilter: UnclaimedPaymentDateFilter;
+    nowMs?: number;
+  }
+): UnclaimedPaymentRow[] {
+  const nowMs = options.nowMs ?? Date.now();
+  const todayStartMs = getBangladeshDayStartMs(nowMs);
+  const q = options.query.trim().toLowerCase();
+  const qDigits = q.replace(/\D/g, '');
+
+  return rows
+    .filter((row) => {
+      if (options.dateFilter === 'today') {
+        if (!row.sortMs || row.sortMs < todayStartMs) return false;
+      } else if (options.dateFilter === 'older_7d') {
+        if (!row.sortMs || nowMs - row.sortMs <= SEVEN_DAYS_MS) return false;
+      }
+
+      if (!q) return true;
+
+      if (
+        row.buyerPhone.toLowerCase().includes(q) ||
+        row.buyerEmail.toLowerCase().includes(q) ||
+        row.reference.toLowerCase().includes(q) ||
+        row.trxId.toLowerCase().includes(q) ||
+        row.buyerName.toLowerCase().includes(q)
+      ) {
+        return true;
+      }
+
+      if (qDigits.length >= 3) {
+        const phoneDigits = row.buyerPhone.replace(/\D/g, '');
+        if (phoneDigits.includes(qDigits)) return true;
+      }
+
+      return false;
+    })
+    .slice()
+    .sort((a, b) => b.sortMs - a.sortMs);
+}
+
+export function buildUnclaimedContactCopyTextBn(row: UnclaimedPaymentRow): string {
+  return [
+    'SendX BD — অদাবিকৃত পেমেন্ট তথ্য',
+    `ক্রেতার নাম: ${row.buyerName}`,
+    `মোবাইল: ${row.buyerPhone}`,
+    `ইমেইল: ${row.buyerEmail}`,
+    `প্ল্যান: ${row.planName} (${row.smsCount} SMS)`,
+    `পরিমাণ: ৳${row.amountBdt}`,
+    `পেমেন্ট মাধ্যম: ${row.paymentMethod}`,
+    `TrxID: ${row.trxId}`,
+    `রেফারেন্স: ${row.reference}`,
+  ].join('\n');
 }

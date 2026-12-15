@@ -56,6 +56,10 @@ import {
 } from './prompt13Routes';
 import { evaluateTenantBoundary, normalizeTenantId } from '../utils/prompt13Rules';
 import { validateCouponInput } from '../utils/adminTabHelpers';
+import {
+  appendGatewayConnectionLog,
+  sanitizeGatewayConnectionLog,
+} from '../utils/gatewayRules';
 
 const STAFF_INVITE_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
 
@@ -2458,20 +2462,31 @@ export function registerPrompt09Routes(params: {
         return;
       }
 
+      const existingLog = sanitizeGatewayConnectionLog(d.connectionLog);
+      const nowMs = Date.now();
       if (paused) {
         // Temporary pause: keep phone active/paired without disconnecting
         const nextStatus = d.status === 'disconnected' ? 'disconnected' : 'active';
+        const nextLog = d.paused
+          ? existingLog
+          : appendGatewayConnectionLog(existingLog, { event: 'paused', timestampMs: nowMs });
         await updateDoc(ref, {
           status: nextStatus,
           paused: true,
+          connectionLog: nextLog,
           updatedAt: serverTimestamp(),
         });
       } else {
         // Resume: also reactivate previously disconnected phone so it reconnects automatically without new QR
+        const nextLog =
+          !d.paused && d.status === 'active'
+            ? existingLog
+            : appendGatewayConnectionLog(existingLog, { event: 'resumed', timestampMs: nowMs });
         await updateDoc(ref, {
           status: 'active',
           paused: false,
           remotePaused: false,
+          connectionLog: nextLog,
           updatedAt: serverTimestamp(),
         });
       }
@@ -2532,9 +2547,18 @@ export function registerPrompt09Routes(params: {
         });
         return;
       }
+      const existingLog = sanitizeGatewayConnectionLog(d.connectionLog);
+      const nextLog =
+        d.status === 'disconnected'
+          ? existingLog
+          : appendGatewayConnectionLog(existingLog, {
+              event: 'disconnected',
+              timestampMs: Date.now(),
+            });
       await updateDoc(ref, {
         status: 'disconnected',
         paused: true,
+        connectionLog: nextLog,
         updatedAt: serverTimestamp(),
       });
 
@@ -2597,20 +2621,32 @@ export function registerPrompt09Routes(params: {
         return;
       }
 
+      const existingLog = sanitizeGatewayConnectionLog(d.connectionLog);
+      const nowMs = Date.now();
       if (blocked) {
+        const nextLog = appendGatewayConnectionLog(existingLog, {
+          event: 'blocked',
+          timestampMs: nowMs,
+        });
         await updateDoc(ref, {
           status: 'blocked',
           blocked: true,
           blockedAt: serverTimestamp(),
           paused: true,
+          connectionLog: nextLog,
           updatedAt: serverTimestamp(),
         });
       } else {
+        const nextLog = appendGatewayConnectionLog(existingLog, {
+          event: 'unblocked',
+          timestampMs: nowMs,
+        });
         await updateDoc(ref, {
           status: 'disconnected',
           blocked: false,
           blockedAt: null,
           paused: false,
+          connectionLog: nextLog,
           updatedAt: serverTimestamp(),
         });
       }

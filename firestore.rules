@@ -173,6 +173,26 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidRechargePackage(data, packageId) {
+      return data.keys().hasAll(['id', 'name', 'smsCount', 'priceBdt', 'isActive', 'sortOrder', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'smsCount', 'priceBdt', 'offerLabel', 'validityLabel',
+          'isPopular', 'isActive', 'sortOrder', 'tenantId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == packageId && isValidId(data.id) && data.id.size() <= 64 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.smsCount is int && data.smsCount > 0 && data.smsCount <= 10000000 &&
+        data.priceBdt is number && data.priceBdt > 0 && data.priceBdt <= 10000000 &&
+        (!('offerLabel' in data) || data.offerLabel == null || (data.offerLabel is string && data.offerLabel.size() <= 40)) &&
+        (!('validityLabel' in data) || data.validityLabel == null || (data.validityLabel is string && data.validityLabel.size() <= 40)) &&
+        (!('isPopular' in data) || data.isPopular is bool) &&
+        data.isActive is bool &&
+        data.sortOrder is int && data.sortOrder >= 1 && data.sortOrder <= 1000 &&
+        isValidOptionalTenantId(data) &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidCoupon(data, couponId) {
       return data.keys().hasAll(['id', 'code', 'discountType', 'discountValue', 'usedCount', 'isActive', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['id', 'code', 'discountType', 'discountValue', 'maxUses', 'usedCount', 'expiresAt', 'isActive', 'note', 'createdBy', 'tenantId', 'createdAt', 'updatedAt']) &&
@@ -342,16 +362,30 @@ service cloud.firestore {
           'lastAlertLevel', 'pairedAt', 'lastSeenAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'uid', 'deviceId', 'deviceName', 'maskedKey', 'keyHash', 'pairingToken',
+          'uid', 'deviceId', 'installationId', 'deviceName',
+          'model', 'manufacturer', 'androidVersion', 'appVersion',
+          'batteryLevel', 'batteryCharging', 'networkType', 'deviceInfo',
+          'maskedKey', 'keyHash', 'pairingToken',
           'status', 'paused', 'blocked', 'blockedAt', 'queuePaused', 'pauseReason',
           'remotePaused', 'remotePauseUpdatedAt',
           'licenceId', 'licenceEdition', 'licenceStatus', 'licenceExpiryIso', 'deviceFingerprint',
-          'sims', 'todaySentCount', 'todayDate',
-          'lastAlertLevel', 'pairedAt', 'lastSeenAt', 'tenantId', 'updatedAt'
+          'sims', 'todaySentCount', 'todayDate', 'totalSentCount',
+          'lastAlertLevel', 'pairedAt', 'firstPairedAt', 'lastSeenAt',
+          'connectionLog', 'archived', 'mergedIntoUid',
+          'tenantId', 'updatedAt'
         ]) &&
         data.uid is string && data.uid == deviceUid && data.uid.size() <= 128 &&
         data.deviceId is string && data.deviceId.size() >= 4 && data.deviceId.size() <= 64 &&
+        (!('installationId' in data) || data.installationId == null || (data.installationId is string && data.installationId.size() <= 128)) &&
         data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 100 &&
+        (!('model' in data) || data.model == null || (data.model is string && data.model.size() <= 120)) &&
+        (!('manufacturer' in data) || data.manufacturer == null || (data.manufacturer is string && data.manufacturer.size() <= 80)) &&
+        (!('androidVersion' in data) || data.androidVersion == null || (data.androidVersion is string && data.androidVersion.size() <= 50)) &&
+        (!('appVersion' in data) || data.appVersion == null || (data.appVersion is string && data.appVersion.size() <= 50)) &&
+        (!('batteryLevel' in data) || data.batteryLevel == null || (data.batteryLevel is number && data.batteryLevel >= 0 && data.batteryLevel <= 100)) &&
+        (!('batteryCharging' in data) || data.batteryCharging == null || data.batteryCharging is bool) &&
+        (!('networkType' in data) || data.networkType == null || (data.networkType is string && data.networkType.size() <= 40)) &&
+        (!('deviceInfo' in data) || data.deviceInfo == null || data.deviceInfo is map) &&
         data.maskedKey is string && data.maskedKey.size() >= 10 && data.maskedKey.size() <= 32 &&
         data.keyHash is string && data.keyHash.size() == 64 && data.keyHash.matches('^[a-f0-9]{64}$') &&
         data.pairingToken is string && data.pairingToken.size() >= 16 && data.pairingToken.size() <= 128 &&
@@ -372,9 +406,14 @@ service cloud.firestore {
         (data.sims.size() == 0 || data.sims[0] is map) &&
         data.todaySentCount is int && data.todaySentCount >= 0 && data.todaySentCount <= 1000000 &&
         data.todayDate is string && data.todayDate.size() == 10 &&
+        (!('totalSentCount' in data) || data.totalSentCount == null || (data.totalSentCount is int && data.totalSentCount >= 0 && data.totalSentCount <= 100000000)) &&
         (data.lastAlertLevel == 'ok' || data.lastAlertLevel == 'high' || data.lastAlertLevel == 'medium' || data.lastAlertLevel == 'low' || data.lastAlertLevel == 'empty') &&
         data.pairedAt is timestamp &&
+        (!('firstPairedAt' in data) || data.firstPairedAt == null || data.firstPairedAt is timestamp) &&
         data.lastSeenAt is timestamp &&
+        (!('connectionLog' in data) || data.connectionLog == null || (data.connectionLog is list && data.connectionLog.size() <= 25)) &&
+        (!('archived' in data) || data.archived is bool) &&
+        (!('mergedIntoUid' in data) || data.mergedIntoUid == null || (data.mergedIntoUid is string && data.mergedIntoUid.size() <= 128)) &&
         isValidOptionalTenantId(data) &&
         data.updatedAt is timestamp;
     }
@@ -600,6 +639,46 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow delete: if isValidId(planId) &&
+        (
+          ((isAdmin() || hasStaffPerm('managePlans')) && docTenantId(existing()) == null) ||
+          isBackendService() ||
+          isTenantAdminFor(docTenantId(existing())) ||
+          isTenantStaffWithPerm(docTenantId(existing()), 'managePlans')
+        );
+    }
+
+    // 2A. Recharge Packages (merchants read active packages; Super Admin / Tenant Admin / managePlans Staff CRUD)
+    match /rechargePackages/{packageId} {
+      allow get: if isValidId(packageId);
+      allow list: if true;
+
+      allow create: if isValidId(packageId) &&
+        (
+          ((isAdmin() || hasStaffPerm('managePlans')) && docTenantId(incoming()) == null) ||
+          isBackendService() ||
+          isTenantAdminFor(docTenantId(incoming())) ||
+          isTenantStaffWithPerm(docTenantId(incoming()), 'managePlans')
+        ) &&
+        isValidRechargePackage(incoming(), packageId) &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(packageId) &&
+        (
+          ((isAdmin() || hasStaffPerm('managePlans')) && docTenantId(existing()) == null) ||
+          isBackendService() ||
+          isTenantAdminFor(docTenantId(existing())) ||
+          isTenantStaffWithPerm(docTenantId(existing()), 'managePlans')
+        ) &&
+        isValidRechargePackage(incoming(), packageId) &&
+        incoming().id == existing().id &&
+        docTenantId(incoming()) == docTenantId(existing()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'smsCount', 'priceBdt', 'offerLabel', 'validityLabel',
+          'isPopular', 'isActive', 'sortOrder', 'updatedAt'
+        ]) &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(packageId) &&
         (
           ((isAdmin() || hasStaffPerm('managePlans')) && docTenantId(existing()) == null) ||
           isBackendService() ||
@@ -1098,7 +1177,10 @@ service cloud.firestore {
             incoming().paused == existing().paused &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'sims', 'lastSeenAt', 'queuePaused', 'pauseReason',
-              'todaySentCount', 'todayDate', 'lastAlertLevel', 'updatedAt'
+              'todaySentCount', 'todayDate', 'totalSentCount', 'lastAlertLevel',
+              'installationId', 'deviceFingerprint', 'model', 'manufacturer',
+              'androidVersion', 'appVersion', 'batteryLevel', 'batteryCharging',
+              'networkType', 'deviceInfo', 'connectionLog', 'updatedAt'
             ])
           ) ||
           (
@@ -1106,13 +1188,18 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'paused', 'blocked', 'blockedAt', 'deviceName',
               'remotePaused', 'remotePauseUpdatedAt',
-              'licenceId', 'licenceEdition', 'licenceStatus', 'licenceExpiryIso', 'deviceFingerprint',
+              'licenceId', 'licenceEdition', 'licenceStatus', 'licenceExpiryIso',
+              'deviceFingerprint', 'installationId',
+              'model', 'manufacturer', 'androidVersion', 'appVersion',
+              'batteryLevel', 'batteryCharging', 'networkType', 'deviceInfo',
+              'todaySentCount', 'todayDate', 'totalSentCount', 'firstPairedAt',
+              'connectionLog', 'archived', 'mergedIntoUid',
               'lastSeenAt', 'updatedAt'
             ])
           )
         );
 
-      allow delete: if false;
+      allow delete: if isValidId(deviceUid) && isBackendService();
     }
 
     // 11. Gateway Alerts
@@ -1208,6 +1295,32 @@ service cloud.firestore {
       allow list: if false;
       allow create, update: if isBackendService() || isAdmin();
       allow delete: if false;
+    }
+
+    function isValidAppUpdateLog(data) {
+      return data.keys().hasAll(['latestVersion', 'latestVersionCode', 'apkUrl', 'downloadSource', 'mandatory', 'publishedAt', 'publishedByName']) &&
+        data.latestVersion is string && data.latestVersion.size() >= 1 && data.latestVersion.size() <= 32 &&
+        data.latestVersionCode is int && data.latestVersionCode >= 1 && data.latestVersionCode <= 999999999 &&
+        data.apkUrl is string && data.apkUrl.size() >= 8 && data.apkUrl.size() <= 1000 &&
+        data.downloadSource in ['link', 'apk', 'both'] &&
+        data.mandatory is bool &&
+        data.publishedByName is string && data.publishedByName.size() >= 1 && data.publishedByName.size() <= 120 &&
+        (!('releaseNotesBn' in data) || (data.releaseNotesBn is string && data.releaseNotesBn.size() <= 2000)) &&
+        (!('uploadedApkUrl' in data) || data.uploadedApkUrl == null || (data.uploadedApkUrl is string && data.uploadedApkUrl.size() <= 1000)) &&
+        (!('backupApkUrl' in data) || data.backupApkUrl == null || (data.backupApkUrl is string && data.backupApkUrl.size() <= 1000)) &&
+        (!('apkFileName' in data) || data.apkFileName == null || (data.apkFileName is string && data.apkFileName.size() <= 160)) &&
+        (!('apkFileSize' in data) || data.apkFileSize == null || (data.apkFileSize is int && data.apkFileSize >= 0)) &&
+        (!('publishedByEmail' in data) || data.publishedByEmail == null || (data.publishedByEmail is string && data.publishedByEmail.size() <= 160)) &&
+        (!('publishedByUid' in data) || data.publishedByUid == null || (data.publishedByUid is string && data.publishedByUid.size() <= 128)) &&
+        (!('publishedAtIso' in data) || data.publishedAtIso == null || (data.publishedAtIso is string && data.publishedAtIso.size() <= 64)) &&
+        (!('isRollback' in data) || data.isRollback is bool);
+    }
+
+    match /appUpdateLogs/{logId} {
+      allow get: if isValidId(logId) && (isAdmin() || isBackendService());
+      allow list: if isAdmin() || isBackendService();
+      allow create: if isValidId(logId) && (isAdmin() || isBackendService()) && isValidAppUpdateLog(incoming());
+      allow update, delete: if false;
     }
 
     match /editionAudits/{auditId} {

@@ -11,6 +11,7 @@ interface CustomerSendSmsProps {
   user: UserProfile;
   websites: WebsiteRecord[];
   onGoToPlans: () => void;
+  onGoToRecharge?: () => void;
   singleUserOwnerMode?: boolean;
   simRemaining?: number;
 }
@@ -19,6 +20,7 @@ export function CustomerSendSms({
   user,
   websites,
   onGoToPlans,
+  onGoToRecharge,
   singleUserOwnerMode = false,
   simRemaining,
 }: CustomerSendSmsProps) {
@@ -279,13 +281,28 @@ export function CustomerSendSms({
               )}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={onGoToPlans}
-            className="min-h-[36px] px-3.5 py-1.5 rounded-lg brand-bg text-white text-xs font-semibold cursor-pointer shrink-0"
-          >
-            {tr('প্ল্যান ও রিচার্জ', 'Plans & Recharge')}
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onGoToRecharge && (
+              <button
+                type="button"
+                onClick={onGoToRecharge}
+                className="min-h-[36px] px-3.5 py-1.5 rounded-lg brand-bg text-white text-xs font-semibold cursor-pointer"
+              >
+                {tr('রিচার্জ করুন', 'Recharge')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onGoToPlans}
+              className={`min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                onGoToRecharge
+                  ? 'bg-white border border-[#D8C7A2] text-[#7A4F00] hover:bg-[#FFFDF8]'
+                  : 'brand-bg text-white'
+              }`}
+            >
+              {tr('প্ল্যান দেখুন', 'View Plans')}
+            </button>
+          </div>
         </div>
       )}
 

@@ -801,7 +801,7 @@ export function LandingPage({
                   data-testid="plans-claim-payment-link"
                   className="inline-flex items-center gap-1.5 text-sm font-semibold brand-text hover:underline"
                 >
-                  {tr('পেমেন্ট করেছি, অ্যাকাউন্ট পাইনি?', 'Paid already, but did not get an account?')}
+                  {tr('পেমেন্ট করেছেন কিন্তু অ্যাকাউন্ট খোলা হয়নি?', 'Paid already, but do not have an account yet?')}
                   <ArrowRight className="w-3.5 h-3.5" />
                 </a>
               </div>
@@ -944,7 +944,7 @@ export function LandingPage({
                   data-testid="footer-link-claim"
                   className="hover:underline cursor-pointer"
                 >
-                  {tr('পেমেন্ট করেছি, অ্যাকাউন্ট পাইনি', 'Claim Unclaimed Payment')}
+                  {tr('পেমেন্ট করেছেন কিন্তু অ্যাকাউন্ট খোলা হয়নি?', 'Claim Unclaimed Payment')}
                 </a>
               )}
             </div>

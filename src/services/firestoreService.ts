@@ -88,6 +88,7 @@ import type {
   PublicSiteContent,
   PurchaseRecord,
   PurchaseRequest,
+  RechargePackageRecord,
   SimAlertSettings,
   SimStockEntry,
   SmsMessageRecord,
@@ -103,7 +104,16 @@ import type {
   WebhookRejectionRecord,
   WebsiteRecord,
 } from '../types/models';
-import type { MessagePriority } from '../utils/gatewayRules';
+import {
+  sortRechargePackagesForAdmin,
+  validateRechargePackageInput,
+  type RechargePackageFormInput,
+} from '../utils/adminAccountingRules';
+import {
+  dedupeGatewayDevices,
+  extractFlexibleTimestampMs,
+  type MessagePriority,
+} from '../utils/gatewayRules';
 import {
   DEFAULT_ACCENT_PRESET,
   DEFAULT_BRAND_NAME,
@@ -142,6 +152,12 @@ import {
   getActiveTenantRequestContext,
   getTenantRequestHeaders,
 } from './prompt13Service';
+import {
+  isUnclaimedPaymentRecord,
+  mapPurchaseDocToUnclaimedRow,
+  type UnclaimedPaymentRow,
+} from '../utils/checkoutRecoveryRules';
+import { filterActiveRechargePackages } from '../utils/planRechargeRules';
 
 function createRandomDocId(prefix: string): string {
   const bytes = new Uint8Array(10);
@@ -179,13 +195,7 @@ async function tenantFetch(input: RequestInfo | URL, init: RequestInit = {}): Pr
 }
 
 function getTsMs(val: unknown): number {
-  if (val && typeof val === 'object' && 'toMillis' in val) {
-    const fn = (val as { toMillis?: unknown }).toMillis;
-    if (typeof fn === 'function') {
-      return Number(fn.call(val)) || 0;
-    }
-  }
-  return 0;
+  return extractFlexibleTimestampMs(val) ?? 0;
 }
 
 const pendingRegistrationProfileMap = new Map<
@@ -687,6 +697,196 @@ export function subscribePlans(
       }
     }
   );
+}
+
+export function subscribeRechargePackages(
+  onChange: (packages: RechargePackageRecord[]) => void,
+  tenantId: string | null = null
+): Unsubscribe {
+  const colRef = collection(getPortalDb(), 'rechargePackages');
+  const q = tenantId
+    ? query(colRef, where('tenantId', '==', tenantId), limit(50))
+    : query(colRef, limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const raw = snap.docs.map((d) => ({
+        ...(d.data() as RechargePackageRecord),
+        id: d.id,
+      }));
+      onChange(filterActiveRechargePackages(raw, tenantId));
+    },
+    () => {
+      onChange([]);
+    }
+  );
+}
+
+export function subscribeAllRechargePackagesForAdmin(
+  onChange: (packages: RechargePackageRecord[]) => void,
+  tenantId: string | null = null,
+  onError?: (messageBn: string) => void
+): Unsubscribe {
+  const colRef = collection(getPortalDb(), 'rechargePackages');
+  const q = tenantId
+    ? query(colRef, where('tenantId', '==', tenantId), limit(100))
+    : query(colRef, limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const raw = snap.docs.map((d) => ({
+        ...(d.data() as RechargePackageRecord),
+        id: d.id,
+      }));
+      onChange(sortRechargePackagesForAdmin(raw, tenantId));
+    },
+    (err) => {
+      onChange([]);
+      if (onError) {
+        onError(
+          err instanceof Error && err.message.includes('Missing or insufficient permissions')
+            ? 'রিচার্জ প্যাকেজ লোড করার অনুমতি নেই — সর্বশেষ firestore.rules ডেপ্লয় করুন।'
+            : 'রিচার্জ প্যাকেজ লোড করা যায়নি।'
+        );
+      }
+    }
+  );
+}
+
+export async function adminCreateRechargePackageApi(
+  input: RechargePackageFormInput,
+  fallbackSortOrder: number = 1,
+  tenantId: string | null = null
+): Promise<{ id: string; message: string }> {
+  const check = validateRechargePackageInput(input, fallbackSortOrder);
+  if (!check.ok) {
+    throw new Error(check.errorBn);
+  }
+  const packageId = createRandomDocId('rpkg');
+  const payload: Record<string, unknown> = {
+    id: packageId,
+    name: check.data.name,
+    smsCount: check.data.smsCount,
+    priceBdt: check.data.priceBdt,
+    offerLabel: check.data.offerLabel,
+    isActive: check.data.isActive,
+    sortOrder: check.data.sortOrder,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (tenantId) {
+    payload.tenantId = tenantId;
+  }
+  try {
+    await setDoc(doc(getPortalDb(), 'rechargePackages', packageId), payload);
+    return {
+      id: packageId,
+      message: `"${check.data.name}" রিচার্জ প্যাকেজ যোগ করা হয়েছে।`,
+    };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore অনুমতি নেই — রিচার্জ প্যাকেজ সংরক্ষণের জন্য সর্বশেষ firestore.rules ডেপ্লয় করুন।'
+        : 'রিচার্জ প্যাকেজ সংরক্ষণ করা যায়নি।'
+    );
+  }
+}
+
+export async function adminUpdateRechargePackageApi(
+  packageId: string,
+  input: RechargePackageFormInput,
+  fallbackSortOrder: number = 1
+): Promise<{ message: string }> {
+  const check = validateRechargePackageInput(input, fallbackSortOrder);
+  if (!check.ok) {
+    throw new Error(check.errorBn);
+  }
+  try {
+    await updateDoc(doc(getPortalDb(), 'rechargePackages', packageId), {
+      name: check.data.name,
+      smsCount: check.data.smsCount,
+      priceBdt: check.data.priceBdt,
+      offerLabel: check.data.offerLabel,
+      isActive: check.data.isActive,
+      sortOrder: check.data.sortOrder,
+      updatedAt: serverTimestamp(),
+    });
+    return { message: `"${check.data.name}" প্যাকেজ আপডেট হয়েছে।` };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore অনুমতি নেই — প্যাকেজ আপডেটের জন্য সর্বশেষ firestore.rules ডেপ্লয় করুন।'
+        : 'প্যাকেজ আপডেট করা যায়নি।'
+    );
+  }
+}
+
+export async function adminToggleRechargePackageActiveApi(
+  pkg: RechargePackageRecord,
+  nextActive: boolean
+): Promise<{ message: string }> {
+  try {
+    await updateDoc(doc(getPortalDb(), 'rechargePackages', pkg.id), {
+      isActive: nextActive,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      message: nextActive
+        ? `"${pkg.name}" চালু করা হয়েছে — মার্চেন্টরা এখন দেখতে পাবেন।`
+        : `"${pkg.name}" বন্ধ করা হয়েছে — মার্চেন্টদের তালিকা থেকে লুকানো হয়েছে।`,
+    };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore অনুমতি নেই — প্যাকেজের অবস্থা পরিবর্তনের জন্য সর্বশেষ firestore.rules ডেপ্লয় করুন।'
+        : 'প্যাকেজের অবস্থা পরিবর্তন করা যায়নি।'
+    );
+  }
+}
+
+export async function adminSwapRechargePackageOrderApi(
+  first: RechargePackageRecord,
+  second: RechargePackageRecord
+): Promise<void> {
+  const firstOrder = Number.isInteger(first.sortOrder) && first.sortOrder >= 1 ? first.sortOrder : 1;
+  let secondOrder = Number.isInteger(second.sortOrder) && second.sortOrder >= 1 ? second.sortOrder : firstOrder + 1;
+  if (firstOrder === secondOrder) {
+    secondOrder = firstOrder + 1;
+  }
+  const db = getPortalDb();
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'rechargePackages', first.id), {
+    sortOrder: secondOrder,
+    updatedAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'rechargePackages', second.id), {
+    sortOrder: firstOrder,
+    updatedAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore অনুমতি নেই — প্যাকেজের ক্রম পরিবর্তনের জন্য সর্বশেষ firestore.rules ডেপ্লয় করুন।'
+        : 'প্যাকেজের ক্রম পরিবর্তন করা যায়নি।'
+    );
+  }
+}
+
+export async function adminDeleteRechargePackageApi(
+  pkg: RechargePackageRecord
+): Promise<{ message: string }> {
+  try {
+    await deleteDoc(doc(getPortalDb(), 'rechargePackages', pkg.id));
+    return { message: `"${pkg.name}" প্যাকেজ মুছে ফেলা হয়েছে।` };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message.includes('Missing or insufficient permissions')
+        ? 'Firestore অনুমতি নেই — প্যাকেজ মুছতে সর্বশেষ firestore.rules ডেপ্লয় করুন।'
+        : 'প্যাকেজ মুছে ফেলা যায়নি।'
+    );
+  }
 }
 
 export async function fetchPublicPlansApi(): Promise<PlanRecord[]> {
@@ -1553,9 +1753,10 @@ export function subscribeGatewayDevices(
           uid: data.uid || d.id,
         };
       });
-      const items = sortGatewayDevicesNewestFirst(
-        rawItems.filter((d) => matchesGatewayDeviceScope(d.tenantId, scopeTid, includeUnscoped))
+      const scopedItems = rawItems.filter((d) =>
+        matchesGatewayDeviceScope(d.tenantId, scopeTid, includeUnscoped)
       );
+      const items = sortGatewayDevicesNewestFirst(dedupeGatewayDevices(scopedItems));
       if (import.meta.env.DEV) {
         console.debug('[SendX][GatewayDevices:sub]', {
           effectiveTenantId: scopeTid,
@@ -1596,9 +1797,10 @@ export async function fetchGatewayDevicesOnce(
       uid: data.uid || d.id,
     };
   });
-  const items = sortGatewayDevicesNewestFirst(
-    rawItems.filter((d) => matchesGatewayDeviceScope(d.tenantId, scopeTid, includeUnscoped))
+  const scopedItems = rawItems.filter((d) =>
+    matchesGatewayDeviceScope(d.tenantId, scopeTid, includeUnscoped)
   );
+  const items = sortGatewayDevicesNewestFirst(dedupeGatewayDevices(scopedItems));
   if (import.meta.env.DEV) {
     console.debug('[SendX][GatewayDevices:poll]', {
       effectiveTenantId: scopeTid,
@@ -1877,6 +2079,98 @@ export function subscribeAllPurchasesForAdmin(
       handleFirestoreError(error, OperationType.LIST, 'purchases');
     }
   );
+}
+
+function formatUnclaimedFirestoreErrorBn(error: unknown): string {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code ?? '').toLowerCase()
+      : '';
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  if (code.includes('permission-denied') || /permission/i.test(msg)) {
+    return 'অদাবিকৃত পেমেন্ট তালিকা দেখার অনুমতি নেই (Firestore permission denied)। অনুগ্রহ করে অ্যাডমিন অ্যাকাউন্ট দিয়ে পুনরায় লগইন করুন।';
+  }
+  if (code.includes('unauthenticated') || /unauthenticated/i.test(msg)) {
+    return 'আপনার অ্যাডমিন সেশন মেয়াদোত্তীর্ণ হয়েছে। পুনরায় লগইন করে আবার চেষ্টা করুন।';
+  }
+  if (code.includes('unavailable') || code.includes('deadline-exceeded') || /network|offline|unavailable/i.test(msg)) {
+    return 'নেটওয়ার্ক সমস্যার কারণে Firestore থেকে অদাবিকৃত পেমেন্ট লোড করা যায়নি। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।';
+  }
+  return msg
+    ? `Firestore থেকে অদাবিকৃত পেমেন্ট লোড করা যায়নি: ${msg}`
+    : 'Firestore থেকে অদাবিকৃত পেমেন্ট লোড করা যায়নি।';
+}
+
+function mapSnapshotDocsToUnclaimedRows(
+  docs: Array<{ id: string; data: () => Record<string, unknown> }>,
+  tenantId: string | null
+): UnclaimedPaymentRow[] {
+  const nowMs = Date.now();
+  const rows: UnclaimedPaymentRow[] = [];
+  for (const d of docs) {
+    const raw = d.data();
+    if (!isUnclaimedPaymentRecord(raw)) continue;
+    const row = mapPurchaseDocToUnclaimedRow(d.id, raw, nowMs);
+    if (tenantId ? row.tenantId !== tenantId : Boolean(row.tenantId)) continue;
+    rows.push(row);
+  }
+  rows.sort((a, b) => b.sortMs - a.sortMs);
+  return rows;
+}
+
+export function subscribeUnclaimedPurchasesForAdmin(
+  onChange: (rows: UnclaimedPaymentRow[]) => void,
+  onError?: (errorMessageBn: string) => void,
+  tenantId: string | null = null
+): Unsubscribe {
+  const db = getPortalDb('admin');
+  const purchasesRef = collection(db, 'purchases');
+  const q = tenantId
+    ? query(
+        purchasesRef,
+        where('tenantId', '==', tenantId),
+        where('status', '==', 'paid_unclaimed')
+      )
+    : query(purchasesRef, where('status', '==', 'paid_unclaimed'));
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const rows = mapSnapshotDocsToUnclaimedRows(
+        snap.docs.map((d) => ({ id: d.id, data: () => d.data() as Record<string, unknown> })),
+        tenantId
+      );
+      onChange(rows);
+    },
+    (error) => {
+      if (onError) {
+        onError(formatUnclaimedFirestoreErrorBn(error));
+      }
+    }
+  );
+}
+
+export async function fetchUnclaimedPurchasesOnceForAdmin(
+  tenantId: string | null = null
+): Promise<UnclaimedPaymentRow[]> {
+  try {
+    const db = getPortalDb('admin');
+    const purchasesRef = collection(db, 'purchases');
+    const q = tenantId
+      ? query(
+          purchasesRef,
+          where('tenantId', '==', tenantId),
+          where('status', '==', 'paid_unclaimed')
+        )
+      : query(purchasesRef, where('status', '==', 'paid_unclaimed'));
+    const snap = await getDocs(q);
+    return mapSnapshotDocsToUnclaimedRows(
+      snap.docs.map((d) => ({ id: d.id, data: () => d.data() as Record<string, unknown> })),
+      tenantId
+    );
+  } catch (error) {
+    throw new Error(formatUnclaimedFirestoreErrorBn(error));
+  }
 }
 
 export function subscribePaymentAudits(
@@ -2396,8 +2690,9 @@ export async function markPurchasePaidManually(
 export interface CheckoutCreateResult {
   purchaseId: string;
   reference: string;
-  type: 'plan' | 'topup';
+  type: 'plan' | 'topup' | 'package';
   planName: string | null;
+  packageName?: string | null;
   smsCount: number;
   amountBdt: number;
   status: 'payment_pending';
@@ -2407,7 +2702,10 @@ export interface CheckoutCreateResult {
 }
 
 export async function createCustomerCheckout(
-  payload: { type: 'plan'; planId: string } | { type: 'topup'; smsCount: number }
+  payload:
+    | { type: 'plan'; planId: string }
+    | { type: 'topup'; smsCount: number }
+    | { type: 'package'; packageId: string }
 ): Promise<CheckoutCreateResult> {
   const token = await getAuthBearerToken();
   const res = await tenantFetch('/api/payments/create-checkout', {
